@@ -9,7 +9,7 @@
   "scripts": {
     "dev": "tsx server.ts",
     "dev:next": "next dev next-app -p 3001",
-    "build": "vite build",
+    "build": "vite build && npm run build:next",
     "build:next": "NODE_ENV=production next build next-app",
     "start": "NODE_ENV=production node server.ts",
     "start:next": "NODE_ENV=production next start next-app -p 3001",
@@ -36,7 +36,7 @@
     "exceljs": "^4.4.0",
     "express": "^4.21.2",
     "firebase": "^13.4.0",
-    "firebase-admin": "^14.5.1",
+    "firebase-admin": "^13.10.0",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
     "next": "^16.5.1",
