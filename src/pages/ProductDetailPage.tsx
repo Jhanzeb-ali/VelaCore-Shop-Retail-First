@@ -1,0 +1,1018 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  Archive,
+  ArrowLeft,
+  CheckCircle2,
+  Package,
+  RotateCcw,
+  SlidersHorizontal,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import { useAuth } from '../context/AuthContext.tsx';
+import { apiFetch } from '../lib/api.ts';
+import { formatDateKarachi, formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
+import { PRODUCT_UNITS, parsePkrToPaisaStrict } from '../shared/catalog.ts';
+
+interface ProductDetailData {
+  product: {
+    id: number;
+    sku: string;
+    barcode: string | null;
+    name: string;
+    categoryId: number | null;
+    categoryName: string | null;
+    categoryStatus?: string | null;
+    brand: string | null;
+    imageUrl: string | null;
+    imageStorageKey: string | null;
+    description: string | null;
+    unit: string;
+    purchasePricePaisa?: number;
+    weightedAverageCostPaisa?: number;
+    inventoryValuationPaisa?: number;
+    openingStockInitialized?: boolean;
+    sellingPricePaisa: number;
+    currentQty: number;
+    onHandQty?: number;
+    saleableQty?: number;
+    expiredOnHandQty?: number;
+    quarantinedQty?: number;
+    activeBatchCount?: number;
+    nearestExpiryDate?: string | null;
+    minStockLevel: number;
+    targetStockLevel?: number;
+    batchTrackingEnabled?: boolean;
+    expiryTrackingEnabled?: boolean;
+    defaultExpiryAlertDays?: number;
+    preferredSupplierId?: number | null;
+    preferredSupplierName?: string | null;
+    status: string;
+    createdAt: string;
+    updatedAt: string;
+  };
+  priceHistory: Array<{
+    id: number;
+    priceType: string;
+    previousPricePaisa: number;
+    newPricePaisa: number;
+    reason: string | null;
+    changedByName: string | null;
+    createdAt: string;
+  }>;
+  stockHistory: Array<{
+    id: number;
+    batchId?: number | null;
+    batchNumberSnapshot?: string | null;
+    movementType: string;
+    quantityChange: number;
+    previousQty: number;
+    newQty: number;
+    reason: string;
+    userName: string | null;
+    createdAt: string;
+  }>;
+  batches?: Array<{
+    id: number;
+    batchNumber: string;
+    purchaseId: number | null;
+    purchaseNumber: string | null;
+    supplierName: string | null;
+    manufacturingDate: string | null;
+    expiryDate: string | null;
+    receivedDate: string;
+    initialQuantity: number;
+    remainingQuantity: number;
+    unitCostSnapshotPaisa: number;
+    remainingCostValuePaisa: number;
+    status: string;
+    effectiveStatus: string;
+    daysUntilExpiry: number | null;
+    isLegacy: boolean;
+  }>;
+}
+
+interface CategoryOption {
+  id: number;
+  name: string;
+  status: string;
+}
+
+interface SupplierOption {
+  id: number;
+  name: string;
+  status: string;
+}
+
+export const ProductDetailPage: React.FC<{
+  productId: number;
+  onNavigate: (path: string) => void;
+}> = ({ productId, onNavigate }) => {
+  const { user } = useAuth();
+  const isOwner = user?.role === 'owner';
+  const backPath = isOwner ? '/owner/products' : '/seller/products';
+
+  const [data, setData] = useState<ProductDetailData | null>(null);
+  const [categories, setCategories] = useState<CategoryOption[]>([]);
+  const [suppliers, setSuppliers] = useState<SupplierOption[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [savedMsg, setSavedMsg] = useState<string | null>(null);
+  const [confirmArchive, setConfirmArchive] = useState(false);
+
+  // Editable owner form state
+  const [name, setName] = useState('');
+  const [sku, setSku] = useState('');
+  const [barcode, setBarcode] = useState('');
+  const [categoryId, setCategoryId] = useState('');
+  const [preferredSupplierId, setPreferredSupplierId] = useState('');
+  const [brand, setBrand] = useState('');
+  const [unit, setUnit] = useState('Piece');
+  const [description, setDescription] = useState('');
+  const [purchasePricePkr, setPurchasePricePkr] = useState('');
+  const [sellingPricePkr, setSellingPricePkr] = useState('');
+  const [minStockLevel, setMinStockLevel] = useState('5');
+  const [targetStockLevel, setTargetStockLevel] = useState('0');
+  const [batchTrackingEnabled, setBatchTrackingEnabled] = useState(true);
+  const [expiryTrackingEnabled, setExpiryTrackingEnabled] = useState(false);
+  const [defaultExpiryAlertDays, setDefaultExpiryAlertDays] = useState('30');
+  const [priceChangeReason, setPriceChangeReason] = useState('');
+  const [imageUrl, setImageUrl] = useState('');
+  const [imageStorageKey, setImageStorageKey] = useState('');
+
+  const loadProduct = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [detail, cats, sups] = await Promise.all([
+        apiFetch<ProductDetailData>(`/api/products/${productId}`),
+        isOwner
+          ? apiFetch<{ categories: CategoryOption[] }>('/api/categories?status=all')
+          : Promise.resolve(null),
+        isOwner
+          ? apiFetch<{ suppliers: SupplierOption[] }>('/api/suppliers?status=all')
+          : Promise.resolve(null),
+      ]);
+      setData(detail);
+      if (cats) {
+        setCategories(cats.categories);
+      }
+      if (sups) {
+        setSuppliers(sups.suppliers);
+      }
+
+      const p = detail.product;
+      setName(p.name);
+      setSku(p.sku);
+      setBarcode(p.barcode || '');
+      setCategoryId(p.categoryId ? String(p.categoryId) : '');
+      setPreferredSupplierId(p.preferredSupplierId ? String(p.preferredSupplierId) : '');
+      setBrand(p.brand || '');
+      setUnit(p.unit);
+      setDescription(p.description || '');
+      setPurchasePricePkr(((p.purchasePricePaisa ?? 0) / 100).toFixed(2));
+      setSellingPricePkr((p.sellingPricePaisa / 100).toFixed(2));
+      setMinStockLevel(String(p.minStockLevel));
+      setTargetStockLevel(String(p.targetStockLevel ?? 0));
+      setBatchTrackingEnabled(p.batchTrackingEnabled ?? true);
+      setExpiryTrackingEnabled(Boolean(p.expiryTrackingEnabled));
+      setDefaultExpiryAlertDays(String(p.defaultExpiryAlertDays ?? 30));
+      setImageUrl(p.imageUrl || '');
+      setImageStorageKey(p.imageStorageKey || '');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to load product');
+    } finally {
+      setLoading(false);
+    }
+  }, [isOwner, productId]);
+
+  useEffect(() => {
+    loadProduct();
+  }, [loadProduct]);
+
+  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      setError('Only JPEG, PNG, or WebP images are allowed.');
+      return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      setError('Image size must be 2 MB or less.');
+      return;
+    }
+    setUploading(true);
+    setError(null);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(new Error('Failed to read image'));
+        reader.readAsDataURL(file);
+      });
+      const res = await apiFetch<{ url: string; storageKey: string }>(
+        '/api/products/upload-image',
+        {
+          method: 'POST',
+          body: JSON.stringify({ fileName: file.name, mimeType: file.type, dataBase64: dataUrl }),
+        }
+      );
+      setImageUrl(res.url);
+      setImageStorageKey(res.storageKey);
+      setSavedMsg('New image uploaded. Click "Save Product Changes" to apply it.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Image upload failed');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleRemoveImage = async () => {
+    if (!data) return;
+    setError(null);
+    setSavedMsg(null);
+    try {
+      if (imageStorageKey === data.product.imageStorageKey && data.product.imageStorageKey) {
+        await apiFetch(`/api/products/${productId}/image`, { method: 'DELETE' });
+        setSavedMsg('Product image removed.');
+        await loadProduct();
+      } else if (imageStorageKey) {
+        await apiFetch(`/api/products/images/${encodeURIComponent(imageStorageKey)}`, {
+          method: 'DELETE',
+        });
+        setImageUrl('');
+        setImageStorageKey('');
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to remove product image');
+    }
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (saving || uploading) return;
+    setError(null);
+    setSavedMsg(null);
+
+    if (!name.trim() || !sku.trim()) {
+      setError('Product name and SKU are required.');
+      return;
+    }
+
+    try {
+      parsePkrToPaisaStrict(purchasePricePkr || '0');
+      parsePkrToPaisaStrict(sellingPricePkr || '0');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Invalid PKR price');
+      return;
+    }
+
+    setSaving(true);
+    try {
+      await apiFetch(`/api/products/${productId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          name: name.trim(),
+          sku: sku.trim(),
+          barcode: barcode.trim() || null,
+          categoryId: categoryId ? Number(categoryId) : null,
+          brand: brand.trim() || null,
+          unit,
+          description: description.trim() || null,
+          purchasePricePkr: purchasePricePkr.trim() || '0',
+          sellingPricePkr: sellingPricePkr.trim() || '0',
+          minStockLevel: parseInt(minStockLevel || '0', 10),
+          targetStockLevel: parseInt(targetStockLevel || '0', 10),
+          batchTrackingEnabled,
+          expiryTrackingEnabled,
+          defaultExpiryAlertDays: Math.min(365, Math.max(1, parseInt(defaultExpiryAlertDays || '30', 10) || 30)),
+          preferredSupplierId: preferredSupplierId ? Number(preferredSupplierId) : null,
+          priceChangeReason: priceChangeReason.trim() || undefined,
+          imageUrl: imageUrl || null,
+          imageStorageKey: imageStorageKey || null,
+        }),
+      });
+      setPriceChangeReason('');
+      setSavedMsg('Product updated. Historical invoices retain original transaction prices.');
+      await loadProduct();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Update failed');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleArchiveOrRestore = async (target: 'archive' | 'restore') => {
+    setError(null);
+    setSavedMsg(null);
+    try {
+      await apiFetch(`/api/products/${productId}/${target}`, { method: 'POST' });
+      setConfirmArchive(false);
+      setSavedMsg(
+        target === 'archive'
+          ? 'Product archived. It is hidden from active Seller/POS views.'
+          : 'Product restored to active catalog.'
+      );
+      await loadProduct();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to update product status');
+    }
+  };
+
+  if (loading) {
+    return (
+      <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
+        Loading product...
+      </div>
+    );
+  }
+
+  if (!data) {
+    return (
+      <div className="space-y-4">
+        <button
+          type="button"
+          onClick={() => onNavigate(backPath)}
+          className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-slate-900"
+        >
+          <ArrowLeft className="h-4 w-4" />
+          Back to Products
+        </button>
+        <div className="rounded-xl border border-rose-200 bg-rose-50 p-6 text-sm text-rose-700">
+          {error || 'Product not found'}
+        </div>
+      </div>
+    );
+  }
+
+  const p = data.product;
+
+  // Read-only Seller Detail View (never displays purchase cost or price history)
+  if (!isOwner) {
+    return (
+      <div className="max-w-3xl space-y-5">
+        <button
+          type="button"
+          onClick={() => onNavigate(backPath)}
+          className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-slate-900"
+        >
+          <ArrowLeft className="h-4 w-4" />
+          Back to Products
+        </button>
+
+        <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-6">
+          <div className="flex flex-col sm:flex-row gap-5 items-start">
+            {p.imageUrl ? (
+              <img
+                src={p.imageUrl}
+                alt={p.name}
+                referrerPolicy="no-referrer"
+                className="h-28 w-28 rounded-xl object-cover border border-slate-200 shrink-0"
+              />
+            ) : (
+              <div className="h-28 w-28 rounded-xl bg-slate-100 border border-slate-200 flex items-center justify-center shrink-0">
+                <Package className="h-8 w-8 text-slate-400" />
+              </div>
+            )}
+            <div className="space-y-2 flex-1 min-w-0">
+              <div className="text-xs font-medium text-emerald-700 uppercase tracking-wide">
+                Active Product
+              </div>
+              <h2 className="font-display text-xl font-bold text-slate-900">{p.name}</h2>
+              <div className="text-sm text-slate-600">
+                {p.categoryName || 'Uncategorized'}
+                {p.brand ? ` · ${p.brand}` : ''} · Unit: {p.unit}
+              </div>
+              <div className="font-mono text-2xl font-bold text-blue-700 pt-1">
+                {formatPKR(p.sellingPricePaisa)}
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-4 border-t border-slate-100 text-sm">
+            <div>
+              <div className="text-xs text-slate-500">SKU</div>
+              <div className="font-mono font-medium text-slate-900 mt-0.5">{p.sku}</div>
+            </div>
+            <div>
+              <div className="text-xs text-slate-500">Barcode</div>
+              <div className="font-mono font-medium text-slate-900 mt-0.5">{p.barcode || '—'}</div>
+            </div>
+            <div>
+              <div className="text-xs text-slate-500">Saleable Stock Availability</div>
+              <div className="font-mono font-semibold text-slate-900 mt-0.5">
+                {(p.saleableQty ?? p.currentQty) > 0
+                  ? `${p.saleableQty ?? p.currentQty} ${p.unit} available`
+                  : 'Out of stock'}
+              </div>
+            </div>
+          </div>
+
+          {p.description && (
+            <div className="pt-4 border-t border-slate-100">
+              <div className="text-xs font-medium text-slate-500 mb-1">Description</div>
+              <p className="text-sm text-slate-700 whitespace-pre-line">{p.description}</p>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // Owner View (Full Edit + Pricing + Price History + Stock Movements + Archive/Restore)
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <button
+          type="button"
+          onClick={() => onNavigate(backPath)}
+          className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-slate-900"
+        >
+          <ArrowLeft className="h-4 w-4" />
+          Back to Products
+        </button>
+
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => onNavigate(`/owner/inventory/adjust?productId=${p.id}`)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            Adjust Stock
+          </button>
+          {p.status === 'archived' ? (
+            <button
+              type="button"
+              onClick={() => handleArchiveOrRestore('restore')}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-800 hover:bg-emerald-100"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Restore Product
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmArchive(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <Archive className="h-3.5 w-3.5" />
+              Archive Product
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Owner-only Inventory Valuation & Stock Summary Strip */}
+      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+        <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+          <div className="text-xs text-slate-500">Saleable / On Hand</div>
+          <div className="mt-1 font-mono text-base font-semibold text-slate-900">
+            {p.saleableQty ?? p.currentQty}{' '}
+            <span className="text-xs font-normal text-slate-500">
+              / {p.onHandQty ?? p.currentQty} {p.unit}
+            </span>
+          </div>
+          {((p.expiredOnHandQty || 0) > 0 || (p.quarantinedQty || 0) > 0) && (
+            <div className="text-[11px] font-mono text-rose-700 mt-0.5">
+              Exp: {p.expiredOnHandQty || 0} · Quar: {p.quarantinedQty || 0}
+            </div>
+          )}
+        </div>
+        <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+          <div className="text-xs text-slate-500">Weighted Avg Cost</div>
+          <div className="mt-1 font-mono text-base font-semibold text-slate-900">
+            {formatPKR(p.weightedAverageCostPaisa ?? p.purchasePricePaisa ?? 0)}
+          </div>
+        </div>
+        <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+          <div className="text-xs text-slate-500">Inventory Cost Value</div>
+          <div className="mt-1 font-mono text-base font-semibold text-blue-700">
+            {formatPKR(
+              p.inventoryValuationPaisa ??
+                p.currentQty * (p.weightedAverageCostPaisa ?? p.purchasePricePaisa ?? 0)
+            )}
+          </div>
+        </div>
+        <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+          <div className="text-xs text-slate-500">Batches &amp; Nearest Expiry</div>
+          <div className="mt-1 font-mono text-sm font-semibold text-slate-900">
+            {p.activeBatchCount ?? 0} active
+          </div>
+          <div className="text-[11px] font-mono text-slate-500 mt-0.5">
+            {p.nearestExpiryDate ? formatDateKarachi(p.nearestExpiryDate) : 'No expiry tracked'}
+          </div>
+        </div>
+        <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+          <div className="text-xs text-slate-500">Catalog &amp; Stock Status</div>
+          <div className="mt-1 text-sm font-semibold">
+            {(p.saleableQty ?? p.currentQty) <= 0 ? (
+              <span className="text-rose-700">Out of Stock</span>
+            ) : (p.saleableQty ?? p.currentQty) <= p.minStockLevel ? (
+              <span className="text-amber-700">Low Stock</span>
+            ) : (
+              <span className="text-emerald-700">In Stock</span>
+            )}
+            <span className="mx-1.5 text-slate-300">·</span>
+            <span className="capitalize text-slate-600 font-medium">{p.status}</span>
+          </div>
+        </div>
+      </div>
+
+      {error && (
+        <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-sm text-rose-700">
+          {error}
+        </div>
+      )}
+      {savedMsg && (
+        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm text-emerald-800 flex items-center gap-2">
+          <CheckCircle2 className="h-4 w-4 shrink-0" />
+          {savedMsg}
+        </div>
+      )}
+
+      <form
+        onSubmit={handleSave}
+        noValidate
+        className="rounded-xl border border-slate-200 bg-white p-6 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="font-display text-base font-semibold text-slate-900">
+            Edit Product & Pricing
+          </h2>
+          <div className="text-xs text-slate-400">
+            Last updated: {formatDateTimeKarachi(p.updatedAt)}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="sm:col-span-2">
+            <label className="block text-xs font-medium text-slate-700 mb-1">Product Name</label>
+            <input
+              type="text"
+              required
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">SKU</label>
+            <input
+              type="text"
+              required
+              value={sku}
+              onChange={(e) => setSku(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">Barcode</label>
+            <input
+              type="text"
+              value={barcode}
+              onChange={(e) => setBarcode(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">Category</label>
+            <select
+              value={categoryId}
+              onChange={(e) => setCategoryId(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+            >
+              <option value="">Uncategorized</option>
+              {categories
+                .filter((c) => c.status === 'active' || String(c.id) === String(p.categoryId))
+                .map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                    {c.status === 'archived' ? ' (Archived - Historical)' : ''}
+                  </option>
+                ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">Brand / Unit</label>
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                type="text"
+                value={brand}
+                onChange={(e) => setBrand(e.target.value)}
+                placeholder="Brand"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+              <select
+                value={unit}
+                onChange={(e) => setUnit(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 bg-white px-2 py-2 text-sm"
+              >
+                {PRODUCT_UNITS.map((u) => (
+                  <option key={u} value={u}>
+                    {u}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Purchase Price (PKR)
+            </label>
+            <input
+              type="number"
+              required
+              min={0}
+              step="0.01"
+              value={purchasePricePkr}
+              onChange={(e) => setPurchasePricePkr(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Selling Price (PKR)
+            </label>
+            <input
+              type="number"
+              required
+              min={0}
+              step="0.01"
+              value={sellingPricePkr}
+              onChange={(e) => setSellingPricePkr(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Min Stock Alert Level
+            </label>
+            <input
+              type="number"
+              min={0}
+              step="1"
+              value={minStockLevel}
+              onChange={(e) => setMinStockLevel(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Target / Par Stock Level
+            </label>
+            <input
+              type="number"
+              min={0}
+              step="1"
+              value={targetStockLevel}
+              onChange={(e) => setTargetStockLevel(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Preferred Supplier
+            </label>
+            <select
+              value={preferredSupplierId}
+              onChange={(e) => setPreferredSupplierId(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+            >
+              <option value="">None / Auto-detect</option>
+              {suppliers
+                .filter((s) => s.status === 'active' || String(s.id) === String(p.preferredSupplierId))
+                .map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                    {s.status !== 'active' ? ` (${s.status})` : ''}
+                  </option>
+                ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Expiry Alert Window (Days)
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={365}
+              step="1"
+              value={defaultExpiryAlertDays}
+              onChange={(e) => setDefaultExpiryAlertDays(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
+            />
+          </div>
+
+          <div className="sm:col-span-2 flex flex-wrap items-center gap-5 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+            <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={batchTrackingEnabled}
+                onChange={(e) => setBatchTrackingEnabled(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-slate-300 text-blue-700"
+              />
+              Batch Tracking Enabled
+            </label>
+            <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={expiryTrackingEnabled}
+                onChange={(e) => setExpiryTrackingEnabled(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-slate-300 text-blue-700"
+              />
+              Require Expiry Date on Purchase Receipt
+            </label>
+          </div>
+
+          <div className="sm:col-span-2">
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Price Change Reason (optional)
+            </label>
+            <input
+              type="text"
+              value={priceChangeReason}
+              onChange={(e) => setPriceChangeReason(e.target.value)}
+              placeholder="e.g. Supplier revision or seasonal pricing"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            />
+          </div>
+
+          <div className="flex items-end gap-2">
+            <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer">
+              <Upload className="h-3.5 w-3.5" />
+              {uploading ? 'Uploading...' : imageUrl ? 'Replace Image' : 'Upload Image'}
+              <input
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                disabled={uploading || saving}
+                onChange={handleImageUpload}
+                className="hidden"
+              />
+            </label>
+            {imageUrl && (
+              <>
+                <img
+                  src={imageUrl}
+                  alt={name}
+                  referrerPolicy="no-referrer"
+                  className="h-9 w-9 rounded object-cover border border-slate-200"
+                />
+                <button
+                  type="button"
+                  onClick={handleRemoveImage}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-2 text-xs text-slate-600 hover:bg-slate-50"
+                  title="Remove image"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </>
+            )}
+          </div>
+
+          <div className="sm:col-span-3">
+            <label className="block text-xs font-medium text-slate-700 mb-1">Description</label>
+            <textarea
+              rows={2}
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            />
+          </div>
+        </div>
+
+        <div className="flex justify-end pt-2">
+          <button
+            type="submit"
+            disabled={saving || uploading}
+            className="rounded-lg bg-blue-700 px-5 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-60"
+          >
+            {saving ? 'Saving...' : 'Save Product Changes'}
+          </button>
+        </div>
+      </form>
+
+      {/* Owner-only Stock Batches Table (FEFO) */}
+      <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+          <div>
+            <h3 className="font-display text-sm font-semibold text-slate-900">
+              Product Stock Batches — FEFO Order ({data.batches?.length || 0})
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Active non-expired batches are consumed earliest-expiry-first at POS.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('/owner/inventory/batches')}
+            className="text-xs font-medium text-blue-700 hover:underline"
+          >
+            Manage All Batches
+          </button>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm text-left">
+            <thead className="bg-slate-50 text-xs font-medium text-slate-500 border-b border-slate-200">
+              <tr>
+                <th className="px-5 py-2.5">Batch #</th>
+                <th className="px-4 py-2.5">Source / Supplier</th>
+                <th className="px-4 py-2.5">Expiry Date</th>
+                <th className="px-4 py-2.5 text-right">Remaining / Init</th>
+                <th className="px-4 py-2.5 text-right">Unit Cost</th>
+                <th className="px-5 py-2.5">Status</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 text-xs">
+              {!data.batches || data.batches.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-5 py-6 text-center text-slate-500">
+                    No batches recorded for this product yet.
+                  </td>
+                </tr>
+              ) : (
+                data.batches.map((b) => (
+                  <tr key={b.id} className="hover:bg-slate-50">
+                    <td className="px-5 py-2.5 font-mono font-semibold text-slate-900">
+                      {b.batchNumber}
+                      {b.isLegacy && (
+                        <span className="ml-1.5 text-[10px] font-sans text-slate-500">(Legacy)</span>
+                      )}
+                    </td>
+                    <td className="px-4 py-2.5 text-slate-600">
+                      {b.purchaseNumber || 'Opening / Manual'}
+                      {b.supplierName ? ` · ${b.supplierName}` : ''}
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-slate-700">
+                      {b.expiryDate ? formatDateKarachi(b.expiryDate) : '—'}
+                      {b.daysUntilExpiry !== null && b.remainingQuantity > 0 && (
+                        <span
+                          className={`ml-1.5 text-[11px] ${
+                            b.daysUntilExpiry < 0
+                              ? 'text-rose-700 font-semibold'
+                              : b.daysUntilExpiry <= 30
+                              ? 'text-amber-700 font-semibold'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          ({b.daysUntilExpiry < 0 ? `${Math.abs(b.daysUntilExpiry)}d ago` : `${b.daysUntilExpiry}d`})
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-4 py-2.5 text-right font-mono tabular-nums">
+                      <span className="font-semibold text-slate-900">{b.remainingQuantity}</span>
+                      <span className="text-slate-400"> / {b.initialQuantity}</span>
+                    </td>
+                    <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-700">
+                      {formatPKR(b.unitCostSnapshotPaisa)}
+                    </td>
+                    <td className="px-5 py-2.5 capitalize font-medium">
+                      <span
+                        className={
+                          b.effectiveStatus === 'expired'
+                            ? 'text-rose-700'
+                            : b.effectiveStatus === 'quarantined'
+                            ? 'text-amber-700'
+                            : b.effectiveStatus === 'active'
+                            ? 'text-emerald-700'
+                            : 'text-slate-500'
+                        }
+                      >
+                        {b.effectiveStatus.replace('_', ' ')}
+                      </span>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200">
+            <h3 className="font-display text-sm font-semibold text-slate-900">
+              Price Change History
+            </h3>
+          </div>
+          <div className="divide-y divide-slate-100 max-h-80 overflow-y-auto">
+            {data.priceHistory.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500">
+                No price changes recorded yet.
+              </div>
+            ) : (
+              data.priceHistory.map((ph) => (
+                <div key={ph.id} className="px-5 py-3 flex items-center justify-between text-xs">
+                  <div>
+                    <div className="font-medium text-slate-900 capitalize">
+                      {ph.priceType} Price · {ph.changedByName || 'Owner'}
+                    </div>
+                    <div className="text-slate-500">
+                      {ph.reason || 'Updated'} · {formatDateTimeKarachi(ph.createdAt)}
+                    </div>
+                  </div>
+                  <div className="text-right font-mono tabular-nums">
+                    <span className="text-slate-400 line-through mr-1.5">
+                      {formatPKR(ph.previousPricePaisa)}
+                    </span>
+                    <span className="font-semibold text-slate-900">
+                      {formatPKR(ph.newPricePaisa)}
+                    </span>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200">
+            <h3 className="font-display text-sm font-semibold text-slate-900">
+              Stock Movement History
+            </h3>
+          </div>
+          <div className="divide-y divide-slate-100 max-h-80 overflow-y-auto">
+            {data.stockHistory.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500">
+                No inventory movements recorded yet.
+              </div>
+            ) : (
+              data.stockHistory.map((m) => (
+                <div key={m.id} className="px-5 py-3 flex items-center justify-between text-xs">
+                  <div>
+                    <div className="font-medium text-slate-900 capitalize">
+                      {m.movementType.replace('_', ' ')} · {m.userName || 'System'}
+                    </div>
+                    <div className="text-slate-500">
+                      {m.reason} · {formatDateTimeKarachi(m.createdAt)}
+                    </div>
+                  </div>
+                  <div className="text-right font-mono tabular-nums">
+                    <div
+                      className={`font-semibold ${
+                        m.quantityChange > 0
+                          ? 'text-emerald-700'
+                          : m.quantityChange < 0
+                          ? 'text-rose-700'
+                          : 'text-slate-600'
+                      }`}
+                    >
+                      {m.quantityChange > 0 ? `+${m.quantityChange}` : m.quantityChange}
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      {m.previousQty} → {m.newQty}
+                    </div>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      </div>
+
+      {confirmArchive && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-lg space-y-4">
+            <h3 className="font-display text-base font-semibold text-slate-900">
+              Archive Product?
+            </h3>
+            <p className="text-sm text-slate-600">
+              Archiving <strong>{p.name}</strong> hides it from POS and Seller product listings
+              while preserving all historical orders, price logs, and stock history.
+            </p>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setConfirmArchive(false)}
+                className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => handleArchiveOrRestore('archive')}
+                className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800"
+              >
+                Confirm Archive
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

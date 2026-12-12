@@ -1,0 +1,43 @@
+import type { NextRequest } from 'next/server';
+import { getSupplierById } from '@velacore/server/services/supplier.service.ts';
+import {
+  apiError,
+  authenticateRequest,
+  handleApiError,
+  jsonOk,
+  parsePositiveIntId,
+} from '../../../../../lib/api/index.ts';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+export async function GET(
+  req: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  try {
+    const auth = await authenticateRequest(req, {
+      checkCsrf: false,
+      ownerOnly: true,
+      permission: 'purchases:manage',
+    });
+    if (!auth.ok) return auth.response;
+
+    const { id: rawId } = await params;
+    const id = parsePositiveIntId(rawId);
+    if (!id) {
+      return apiError(400, 'VALIDATION_ERROR', 'Invalid supplier ID');
+    }
+
+    const detail = await getSupplierById(id);
+    if (!detail) {
+      return apiError(404, 'NOT_FOUND', 'Supplier not found');
+    }
+
+    return jsonOk({ success: true, payments: detail.payments });
+  } catch (error) {
+    return handleApiError('Next.js GET /api/suppliers/[id]/payments error:', error, {
+      fallbackMessage: 'Failed to load supplier payments',
+    });
+  }
+}

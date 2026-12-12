@@ -1,11 +1,70 @@
-<div align="center">
+# VelaCore — Cosmetics & Beauty Retail Management System
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+**VelaCore** is a private, single-shop retail management system built for cosmetics and beauty stores operating in **PKR** (integer paisa precision) and **`Asia/Karachi` (`UTC+05:00`)** time.
 
-  <h1>Built with AI Studio</h2>
+## Architecture Overview
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+- **Backend / BFF:** Node.js + Express (`server.ts`, port `3000`) serving REST `/api/*` endpoints and modular server-only services (`src/server/services/*`).
+- **Frontend:** React 19 + TypeScript + Vite 8 + Tailwind CSS v4 + `lucide-react` SPA with role-aware routing (`src/App.tsx`).
+- **Database (Exclusive):** **Turso (libSQL / SQLite)** via `@libsql/client` + Drizzle ORM (`src/db/sqlite-schema.ts`, `src/db/turso-schema.ts`, `src/db/runtime.ts`), using `PRAGMA foreign_keys = ON`, serialized `BEGIN IMMEDIATE` write transactions, atomic database-backed sequence counters (`sequence_counters`), lease locks (`distributed_lock_leases`), and idempotency keys on financial and stock mutations.
+- **File & Backup Storage (Exclusive):** **Cloudflare R2** S3v4 object storage (`R2_*`) for all product images, shop/PDF logos, expense receipts, uploaded documents, and persistent backups (`503 R2_NOT_CONFIGURED` if unconfigured; zero database binary fallback). Strict magic-byte validation (`JPEG`, `PNG`, `WebP`, `PDF`), SHA-256 verification, and server-side RBAC enforcement on `/api/images/:storageKey`.
+- **Authentication & RBAC:** Firebase Authentication + Argon2id password hashing, DB-backed `HttpOnly` cookie sessions (`velacore_session`), CSRF/Origin validation, persistent Turso rate limiting, forced temporary-password change on onboarding, and strict Owner vs. Seller separation (`403` enforcement + complete cost/profit confidentiality for Sellers).
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+---
 
-</div>
+## Core Modules
+
+1. **Authentication, Sessions & Team Control:** One-time Owner bootstrap (`OWNER_BOOTSTRAP_SECRET`), Argon2id login, Firebase Google Sign-In verification, rate limiting, Seller provisioning, deactivation/session revocation, and audit logging.
+2. **Product & Category Catalog:** Normalized SKU/barcode/category uniqueness, retail cosmetics units, PKR price history tracking, and magic-byte verified Cloudflare R2 image uploads.
+3. **Inventory & Stock Purchases:** Weighted Average Cost (WAC) valuation ledger, immutable `inventory_movements`, Draft/Received/Cancelled stock purchases, and Supplier payment tracking.
+4. **Point of Sale (POS) & Sales:** Server-authoritative pricing, line/order discount policy, serialized atomic stock deduction, partial/unpaid sales, follow-up collections, and Owner order cancellation.
+5. **Invoicing, Receipts & PDF Generation:** Immutable `invoices` & `payment_receipts` snapshots, in-memory `pdf-lib` binary PDF exports (`58mm`, `80mm`, `A4`), and `classic`/`compact`/`modern` thermal & A4 browser print views.
+6. **Returns & Refunds:** 7 standardized return reasons, `restock` / `damaged` / `expired` dispositions, multi-payout `refunds` (`cash`, `bank_transfer`, `digital`, `store_credit`), and historical price fidelity.
+7. **Dashboards & Analytics:** Server-side PKT aggregation dashboards for Owner (sales, COGS, profit, sellers, products, inventory) and Seller (personal sales counter metrics without cost/profit exposure).
+8. **Double-Entry Accounting & Expenses:** 33-account Chart of Accounts, balanced `journal_entries` & `journal_entry_lines` across all operations, Operating Expenses with R2 receipt attachments & reversals, Cash/Bank management, Receivables Aging, Payables, P&L, Cash Flow, and Accounting Health checks.
+9. **Customer & Supplier CRM:** Normalized Pakistan phone dedupe, duplicate Customer merge, private Owner notes vs. counter notes, purchase/order/return/payment timelines, and CRM CSV reports.
+10. **Batch, FEFO & Expiry Management:** Batch/lot tracking, automatic FEFO POS allocation (with Owner-only batch override), quarantine split/release/write-offs, PKT expiry monitoring windows, reorder suggestions, and physical cycle stock counts.
+11. **Notifications & Business Automation:** In-app notification bell/center, event-driven triggers, and serverless cron endpoints protected by `CRON_SECRET` and Turso distributed lock leases.
+12. **Reports & Data Exports:** Unified Owner Reports Center spanning 18 report categories with CSV, Excel (`.xlsx`), Multi-Sheet Workbook, and PDF export formats.
+13. **System Settings, Security & Backup:** 12-section Owner Settings Hub with persistent Cloudflare R2 gzip/AES-256-GCM backups, SHA-256 verification, `dry_run` + isolated in-memory SQLite restore verification, guarded `controlled_apply` (`409` runbook gate), and retention pruning.
+
+---
+
+## Documentation
+
+- [`docs/PRODUCTION_ENVIRONMENT_SETUP.md`](docs/PRODUCTION_ENVIRONMENT_SETUP.md) — Production environment variable checklist, Turso & Cloudflare R2 setup, and verification commands
+- [`docs/SECURITY_AND_OPERATIONS.md`](docs/SECURITY_AND_OPERATIONS.md) — Security architecture, backup/restore runbook, and R2 operations
+
+---
+
+## Environment Variables
+
+Configure environment variables in your deployment environment (see `.env.example` for template keys):
+
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `PORT` | Optional (`3000`) | HTTP port for Express + Vite/SPA server |
+| `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` | **Yes (Required in Production)** | Exclusive Turso (libSQL) application database connection |
+| `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME` | **Yes (Required for Uploads & Backups)** | Exclusive Cloudflare R2 S3v4 object storage (`R2_ENDPOINT` and `R2_PUBLIC_URL` optional) |
+| `OWNER_BOOTSTRAP_SECRET` | **Yes (Production)** | Guards one-time `POST /api/auth/bootstrap-owner` setup |
+| `CRON_SECRET` | **Yes (Scheduled Automation)** | Guards `POST /api/internal/jobs/*` & `POST /api/cron/*` endpoints (`>= 16` chars) |
+| `BACKUP_ENCRYPTION_KEY` | **Yes (Production)** | Enables AES-256-GCM encryption at rest for persistent R2 backups (`>= 16` chars) |
+| `APP_URL` | **Yes (Production)** | Public HTTPS origin URL for CORS, receipts, and Firebase domain alignment |
+| `SMTP_HOST`, `RESEND_API_KEY`, `SMS_API_KEY`, `SMS_SENDER_ID`, `WHATSAPP_API_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID` | Optional | Optional external notification delivery adapters |
+
+---
+
+## Scripts
+
+```bash
+npm run dev                  # Run Express + Vite development server on port 3000
+npm run lint                 # Run TypeScript type check (tsc --noEmit)
+npm run build                # Build Vite production frontend bundle
+npm start                    # Run production server (NODE_ENV=production node server.ts)
+npm run env:check -- --strict # Validate production env readiness (without printing secrets)
+npm run turso:verify-parity  # Verify 48 business tables, 24 relations, and 168 indexes
+npm run turso:init-schema    # Initialize clean Turso schema (4 foundation + 48 business tables)
+npm run r2:verify-live       # Verify live Cloudflare R2 connectivity & RBAC workflows
+npm test                     # Run automated unit & integration suite
+npm run test:browser         # Run Playwright Chromium E2E against production build
+```

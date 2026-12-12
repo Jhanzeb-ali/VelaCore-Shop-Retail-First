@@ -1,0 +1,162 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-sans: "DM Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+@layer base {
+  body {
+    font-family: var(--font-sans);
+    background-color: #f8fafc;
+    color: #0f172a;
+  }
+
+  html.dark body {
+    background-color: #0b1120;
+    color: #f1f5f9;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  :focus-visible {
+    outline: 2px solid #1d4ed8;
+    outline-offset: 2px;
+  }
+
+  html.dark :focus-visible {
+    outline-color: #60a5fa;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}
+
+@media screen {
+  html.dark .bg-white {
+    background-color: #0f172a;
+  }
+  html.dark .bg-slate-50 {
+    background-color: #111827;
+  }
+  html.dark .bg-slate-100 {
+    background-color: #1e293b;
+  }
+  html.dark .border-slate-200,
+  html.dark .border-slate-300,
+  html.dark .border-slate-100 {
+    border-color: #334155;
+  }
+  html.dark .text-slate-900,
+  html.dark .text-slate-800 {
+    color: #f8fafc;
+  }
+  html.dark .text-slate-700 {
+    color: #e2e8f0;
+  }
+  html.dark .text-slate-600 {
+    color: #cbd5e1;
+  }
+  html.dark .text-slate-500,
+  html.dark .text-slate-400 {
+    color: #94a3b8;
+  }
+  html.dark input,
+  html.dark select,
+  html.dark textarea {
+    background-color: #0f172a;
+    color: #f1f5f9;
+    border-color: #334155;
+  }
+}
+
+/* Thermal & A4 Print Isolation */
+@media print {
+  @page {
+    margin: 4mm;
+  }
+
+  * {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+
+  main {
+    padding: 0 !important;
+    margin: 0 !important;
+    max-width: none !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only {
+    display: block !important;
+  }
+
+  .print-avoid-break {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  .print-sheet-58mm {
+    width: 54mm !important;
+    max-width: 54mm !important;
+    margin: 0 auto !important;
+    font-size: 9.5px !important;
+    line-height: 1.3 !important;
+    box-shadow: none !important;
+    border: none !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+
+  .print-sheet-80mm {
+    width: 74mm !important;
+    max-width: 74mm !important;
+    margin: 0 auto !important;
+    font-size: 10.5px !important;
+    line-height: 1.35 !important;
+    box-shadow: none !important;
+    border: none !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+
+  .print-sheet-a4 {
+    width: 100% !important;
+    max-width: 195mm !important;
+    margin: 0 auto !important;
+    font-size: 11.5px !important;
+    line-height: 1.45 !important;
+    box-shadow: none !important;
+    border: none !important;
+    padding: 2mm !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+}

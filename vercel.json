@@ -1,0 +1,41 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "nextjs",
+  "installCommand": "bun install --frozen-lockfile",
+  "buildCommand": "npm run build:next",
+  "outputDirectory": "next-app/.next",
+  "crons": [
+    {
+      "path": "/api/internal/jobs/daily-scan",
+      "schedule": "0 4 * * *"
+    },
+    {
+      "path": "/api/internal/jobs/expiry-scan",
+      "schedule": "15 4 * * *"
+    },
+    {
+      "path": "/api/internal/jobs/outstanding-balances",
+      "schedule": "0 13 * * *"
+    },
+    {
+      "path": "/api/internal/jobs/weekly-summary",
+      "schedule": "30 4 * * 1"
+    },
+    {
+      "path": "/api/internal/jobs/notification-cleanup",
+      "schedule": "0 21 * * 6"
+    },
+    {
+      "path": "/api/internal/jobs/daily-backup",
+      "schedule": "30 18 * * *"
+    },
+    {
+      "path": "/api/internal/jobs/weekly-backup",
+      "schedule": "45 18 * * 0"
+    },
+    {
+      "path": "/api/internal/jobs/backup-cleanup",
+      "schedule": "0 22 * * 6"
+    }
+  ]
+}

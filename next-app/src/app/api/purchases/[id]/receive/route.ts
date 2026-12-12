@@ -1,0 +1,63 @@
+import type { NextRequest } from 'next/server';
+import { receivePurchaseSchema } from '@velacore/server/lib/validations/inventory.ts';
+import { receivePurchase } from '@velacore/server/services/purchase.service.ts';
+import {
+  apiError,
+  authenticateRequest,
+  getClientIp,
+  handleApiError,
+  jsonOk,
+  parseJsonWithSchema,
+  parsePositiveIntId,
+} from '../../../../../lib/api/index.ts';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+export async function POST(
+  req: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  try {
+    const auth = await authenticateRequest(req, {
+      ownerOnly: true,
+      permission: 'purchases:manage',
+    });
+    if (!auth.ok) return auth.response;
+
+    const { id: rawId } = await params;
+    const id = parsePositiveIntId(rawId);
+    if (!id) {
+      return apiError(400, 'VALIDATION_ERROR', 'Invalid purchase ID');
+    }
+
+    const parsed = await parseJsonWithSchema(req, receivePurchaseSchema, {
+      allowEmpty: true,
+      fallbackMessage: 'Invalid receive options',
+    });
+    if (!parsed.ok) return parsed.response;
+
+    const result = await receivePurchase(
+      { id: auth.auth.user.id, role: auth.auth.user.role },
+      id,
+      parsed.data,
+      getClientIp(req)
+    );
+    if (!result.ok) {
+      return apiError(result.status, result.code, result.error);
+    }
+
+    return jsonOk(
+      {
+        success: true,
+        purchase: result.purchase,
+        deduplicated: result.deduplicated,
+      },
+      result.status
+    );
+  } catch (error) {
+    return handleApiError('Next.js POST /api/purchases/[id]/receive error:', error, {
+      fallbackMessage: 'Failed to receive stock purchase',
+    });
+  }
+}

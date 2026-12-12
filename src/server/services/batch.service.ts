@@ -1,0 +1,1776 @@
+import { and, asc, desc, eq, gt, inArray, or, sql, type SQL } from 'drizzle-orm';
+import {
+  executeRawRows,
+  getRuntimeDb,
+  getRuntimeTables,
+  runInRuntimeTransaction,
+  type RuntimeDb,
+} from '../../db/runtime.ts';
+import {
+  ciLike,
+  sqlCountAllInt,
+  sqlInIntList,
+  sqlNullsLastAsc,
+  toBool,
+  toDateValue,
+  toNullableDateValue,
+} from '../../db/dialect.ts';
+import { writeAuditLog } from '../security.ts';
+import {
+  diffKarachiDays,
+  isBatchExpiredYmd,
+  shiftKarachiDays,
+  todayKarachiYmd,
+} from '../format.ts';
+import { lockProductAndBalance } from './inventory.service.ts';
+import { postInventoryAdjustmentJournalInTx } from './accounting.service.ts';
+import {
+  triggerInventoryAdjustmentNotificationSafe,
+  triggerProductStockEvaluationsSafe,
+} from './notification-triggers.service.ts';
+
+type TxExecutor = RuntimeDb;
+
+let legacyEnsuredAtMs = 0;
+
+export function resetLegacyStockBatchThrottle() {
+  legacyEnsuredAtMs = 0;
+}
+
+export async function ensureLegacyStockBatches(force = false): Promise<number> {
+  const nowMs = Date.now();
+  if (!force && nowMs - legacyEnsuredAtMs < 1_000) {
+    return 0;
+  }
+
+  const db = getRuntimeDb();
+  const { inventoryBatches } = getRuntimeTables();
+
+  const missingRows = await executeRawRows<{
+    product_id: number;
+    sku: string;
+    qty: number;
+    wac_paisa: number | string;
+  }>(
+    db,
+    sql`
+      SELECT p.id AS product_id,
+             p.sku,
+             CAST(COALESCE(ib.quantity_on_hand, p.current_qty) AS INTEGER) AS qty,
+             CAST(COALESCE(ib.weighted_average_cost_paisa, p.purchase_price_paisa) AS INTEGER) AS wac_paisa
+      FROM products p
+      LEFT JOIN inventory_balances ib ON ib.product_id = p.id
+      WHERE COALESCE(ib.quantity_on_hand, p.current_qty) > 0
+        AND NOT EXISTS (
+          SELECT 1 FROM inventory_batches b WHERE b.product_id = p.id
+        )
+    `
+  );
+
+  if (missingRows.length === 0) {
+    legacyEnsuredAtMs = nowMs;
+    return 0;
+  }
+
+  let created = 0;
+  await runInRuntimeTransaction(async (tx) => {
+    for (const row of missingRows) {
+      const pid = Number(row.product_id);
+      const qty = Number(row.qty);
+      if (qty <= 0) continue;
+
+      const existing = await tx
+        .select({ id: inventoryBatches.id })
+        .from(inventoryBatches)
+        .where(eq(inventoryBatches.productId, pid))
+        .limit(1);
+      if (existing.length > 0) continue;
+
+      await tx.insert(inventoryBatches).values({
+        batchNumber: `LEGACY-${row.sku}`,
+        productId: pid,
+        manufacturingDate: null,
+        expiryDate: null,
+        receivedDate: new Date(),
+        initialQuantity: qty,
+        remainingQuantity: qty,
+        unitCostSnapshotPaisa: Number(row.wac_paisa || 0),
+        status: 'active',
+        isLegacy: true,
+        notes: 'Migrated existing pre-batch inventory balance without invented batch or expiry dates',
+      });
+      created += 1;
+    }
+  });
+
+  legacyEnsuredAtMs = Date.now();
+  return created;
+}
+
+export interface ProductStockBreakdown {
+  productId: number;
+  saleableQty: number;
+  expiredOnHandQty: number;
+  quarantinedQty: number;
+  totalOnHandQty: number;
+  activeBatchCount: number;
+  nearestExpiryDate: string | null;
+}
+
+export async function getProductStockBreakdownMap(
+  executor: RuntimeDb = getRuntimeDb(),
+  productIds?: number[]
+): Promise<Map<number, ProductStockBreakdown>> {
+  await ensureLegacyStockBatches();
+  const todayYmd = todayKarachiYmd();
+
+  if (productIds && productIds.length === 0) {
+    return new Map();
+  }
+
+  const filterSql =
+    productIds && productIds.length > 0
+      ? sql`WHERE ${sqlInIntList(sql`b.product_id`, productIds)}`
+      : sql``;
+
+  const rows = await executeRawRows<{
+    product_id: number;
+    saleable_qty: number;
+    expired_on_hand_qty: number;
+    quarantined_qty: number;
+    total_on_hand_qty: number;
+    active_batch_count: number;
+    nearest_expiry_date: string | null;
+  }>(
+    executor,
+    sql`
+      SELECT
+        b.product_id,
+        CAST(COALESCE(SUM(CASE
+          WHEN b.status = 'active' AND b.remaining_quantity > 0 AND (b.expiry_date IS NULL OR b.expiry_date >= ${todayYmd})
+          THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS saleable_qty,
+        CAST(COALESCE(SUM(CASE
+          WHEN b.remaining_quantity > 0 AND ((b.status = 'expired') OR (b.status = 'active' AND b.expiry_date IS NOT NULL AND b.expiry_date < ${todayYmd}))
+          THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS expired_on_hand_qty,
+        CAST(COALESCE(SUM(CASE
+          WHEN b.status = 'quarantined' AND b.remaining_quantity > 0
+          THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS quarantined_qty,
+        CAST(COALESCE(SUM(CASE
+          WHEN b.status IN ('active', 'quarantined', 'expired') AND b.remaining_quantity > 0
+          THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS total_on_hand_qty,
+        CAST(COUNT(*) FILTER (
+          WHERE b.status = 'active' AND b.remaining_quantity > 0 AND (b.expiry_date IS NULL OR b.expiry_date >= ${todayYmd})
+        ) AS INTEGER) AS active_batch_count,
+        MIN(CASE
+          WHEN b.status = 'active' AND b.remaining_quantity > 0 AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd}
+          THEN b.expiry_date ELSE NULL END) AS nearest_expiry_date
+      FROM inventory_batches b
+      ${filterSql}
+      GROUP BY b.product_id
+    `
+  );
+
+  const map = new Map<number, ProductStockBreakdown>();
+  for (const r of rows) {
+    const productId = Number(r.product_id);
+    map.set(productId, {
+      productId,
+      saleableQty: Number(r.saleable_qty || 0),
+      expiredOnHandQty: Number(r.expired_on_hand_qty || 0),
+      quarantinedQty: Number(r.quarantined_qty || 0),
+      totalOnHandQty: Number(r.total_on_hand_qty || 0),
+      activeBatchCount: Number(r.active_batch_count || 0),
+      nearestExpiryDate: r.nearest_expiry_date || null,
+    });
+  }
+  return map;
+}
+
+export function getEffectiveBatchStatus(
+  status: string,
+  remainingQuantity: number,
+  expiryDate: string | null,
+  todayYmd: string = todayKarachiYmd()
+): string {
+  if (status === 'written_off') return 'written_off';
+  if (remainingQuantity <= 0 || status === 'depleted') return 'depleted';
+  if (status === 'quarantined') return 'quarantined';
+  if (status === 'expired' || isBatchExpiredYmd(expiryDate, todayYmd)) return 'expired';
+  return 'active';
+}
+
+export function sanitizeBatchForRole<
+  T extends {
+    unitCostSnapshotPaisa?: number | null;
+    remainingCostValuePaisa?: number | null;
+    supplierId?: number | null;
+    supplierName?: string | null;
+    purchaseId?: number | null;
+    purchaseNumber?: string | null;
+  },
+>(row: T, role: 'owner' | 'seller') {
+  if (role === 'owner') return row;
+  const {
+    unitCostSnapshotPaisa: _cost,
+    remainingCostValuePaisa: _val,
+    supplierId: _supId,
+    supplierName: _supName,
+    purchaseId: _purId,
+    purchaseNumber: _purNum,
+    ...safe
+  } = row;
+  return safe;
+}
+
+export async function listBatches(params: {
+  q?: string;
+  productId?: number;
+  categoryId?: number;
+  supplierId?: number;
+  status: string;
+  expiryWindow: string;
+  page: number;
+  pageSize: number;
+  role: 'owner' | 'seller';
+}) {
+  const db = getRuntimeDb();
+  const { categories, inventoryBatches, products, stockPurchases, suppliers } = getRuntimeTables();
+
+  await ensureLegacyStockBatches();
+  const todayYmd = todayKarachiYmd();
+  const plus7 = shiftKarachiDays(todayYmd, 7);
+  const plus30 = shiftKarachiDays(todayYmd, 30);
+  const plus60 = shiftKarachiDays(todayYmd, 60);
+  const plus90 = shiftKarachiDays(todayYmd, 90);
+
+  const conditions: SQL[] = [];
+  if (params.productId) conditions.push(eq(inventoryBatches.productId, params.productId));
+  if (params.categoryId) conditions.push(eq(products.categoryId, params.categoryId));
+  if (params.supplierId) conditions.push(eq(inventoryBatches.supplierId, params.supplierId));
+
+  if (params.role !== 'owner') {
+    conditions.push(eq(inventoryBatches.status, 'active'));
+    conditions.push(sql`${inventoryBatches.remainingQuantity} > 0`);
+    conditions.push(
+      sql`(${inventoryBatches.expiryDate} IS NULL OR ${inventoryBatches.expiryDate} >= ${todayYmd})`
+    );
+  } else if (params.status === 'non_depleted') {
+    conditions.push(
+      sql`(${inventoryBatches.remainingQuantity} > 0 OR ${inventoryBatches.status} = 'written_off')`
+    );
+  } else if (params.status === 'expired') {
+    conditions.push(
+      sql`${inventoryBatches.remainingQuantity} > 0 AND (${inventoryBatches.status} = 'expired' OR (${inventoryBatches.status} = 'active' AND ${inventoryBatches.expiryDate} IS NOT NULL AND ${inventoryBatches.expiryDate} < ${todayYmd}))`
+    );
+  } else if (params.status === 'active') {
+    conditions.push(
+      sql`${inventoryBatches.status} = 'active' AND ${inventoryBatches.remainingQuantity} > 0 AND (${inventoryBatches.expiryDate} IS NULL OR ${inventoryBatches.expiryDate} >= ${todayYmd})`
+    );
+  } else if (params.status === 'depleted') {
+    conditions.push(
+      sql`(${inventoryBatches.status} = 'depleted' OR (${inventoryBatches.remainingQuantity} <= 0 AND ${inventoryBatches.status} != 'written_off'))`
+    );
+  } else if (params.status !== 'all') {
+    conditions.push(eq(inventoryBatches.status, params.status));
+  }
+
+  if (params.expiryWindow === 'expired') {
+    conditions.push(
+      sql`${inventoryBatches.expiryDate} IS NOT NULL AND ${inventoryBatches.expiryDate} < ${todayYmd}`
+    );
+  } else if (params.expiryWindow === '7') {
+    conditions.push(
+      sql`${inventoryBatches.expiryDate} IS NOT NULL AND ${inventoryBatches.expiryDate} >= ${todayYmd} AND ${inventoryBatches.expiryDate} <= ${plus7}`
+    );
+  } else if (params.expiryWindow === '30') {
+    conditions.push(
+      sql`${inventoryBatches.expiryDate} IS NOT NULL AND ${inventoryBatches.expiryDate} >= ${todayYmd} AND ${inventoryBatches.expiryDate} <= ${plus30}`
+    );
+  } else if (params.expiryWindow === '60') {
+    conditions.push(
+      sql`${inventoryBatches.expiryDate} IS NOT NULL AND ${inventoryBatches.expiryDate} >= ${todayYmd} AND ${inventoryBatches.expiryDate} <= ${plus60}`
+    );
+  } else if (params.expiryWindow === '90') {
+    conditions.push(
+      sql`${inventoryBatches.expiryDate} IS NOT NULL AND ${inventoryBatches.expiryDate} >= ${todayYmd} AND ${inventoryBatches.expiryDate} <= ${plus90}`
+    );
+  } else if (params.expiryWindow === 'missing') {
+    conditions.push(
+      sql`${inventoryBatches.expiryDate} IS NULL AND ${products.expiryTrackingEnabled} = TRUE`
+    );
+  }
+
+  if (params.q && params.q.trim()) {
+    const pattern = `%${params.q.trim()}%`;
+    conditions.push(
+      or(
+        ciLike(inventoryBatches.batchNumber, pattern),
+        ciLike(products.name, pattern),
+        ciLike(products.sku, pattern),
+        ciLike(products.brand, pattern)
+      )!
+    );
+  }
+
+  const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
+  const offset = (params.page - 1) * params.pageSize;
+
+  const [countRes, rows] = await Promise.all([
+    db
+      .select({ total: sqlCountAllInt() })
+      .from(inventoryBatches)
+      .innerJoin(products, eq(inventoryBatches.productId, products.id))
+      .where(whereClause),
+    db
+      .select({
+        id: inventoryBatches.id,
+        batchNumber: inventoryBatches.batchNumber,
+        productId: inventoryBatches.productId,
+        productName: products.name,
+        sku: products.sku,
+        unit: products.unit,
+        categoryId: products.categoryId,
+        categoryName: categories.name,
+        expiryTrackingEnabled: products.expiryTrackingEnabled,
+        batchTrackingEnabled: products.batchTrackingEnabled,
+        defaultExpiryAlertDays: products.defaultExpiryAlertDays,
+        sellingPricePaisa: products.sellingPricePaisa,
+        purchaseId: inventoryBatches.purchaseId,
+        purchaseNumber: stockPurchases.purchaseNumber,
+        supplierId: inventoryBatches.supplierId,
+        supplierName: suppliers.name,
+        manufacturingDate: inventoryBatches.manufacturingDate,
+        expiryDate: inventoryBatches.expiryDate,
+        receivedDate: inventoryBatches.receivedDate,
+        initialQuantity: inventoryBatches.initialQuantity,
+        remainingQuantity: inventoryBatches.remainingQuantity,
+        unitCostSnapshotPaisa: inventoryBatches.unitCostSnapshotPaisa,
+        status: inventoryBatches.status,
+        isLegacy: inventoryBatches.isLegacy,
+        quarantineReason: inventoryBatches.quarantineReason,
+        quarantinedAt: inventoryBatches.quarantinedAt,
+        writtenOffQty: inventoryBatches.writtenOffQty,
+        writtenOffReason: inventoryBatches.writtenOffReason,
+        writtenOffType: inventoryBatches.writtenOffType,
+        writtenOffAt: inventoryBatches.writtenOffAt,
+        notes: inventoryBatches.notes,
+        createdAt: inventoryBatches.createdAt,
+      })
+      .from(inventoryBatches)
+      .innerJoin(products, eq(inventoryBatches.productId, products.id))
+      .leftJoin(categories, eq(products.categoryId, categories.id))
+      .leftJoin(stockPurchases, eq(inventoryBatches.purchaseId, stockPurchases.id))
+      .leftJoin(suppliers, eq(inventoryBatches.supplierId, suppliers.id))
+      .where(whereClause)
+      .orderBy(
+        sqlNullsLastAsc(inventoryBatches.expiryDate),
+        asc(inventoryBatches.receivedDate),
+        asc(inventoryBatches.id)
+      )
+      .limit(params.pageSize)
+      .offset(offset),
+  ]);
+
+  const total = countRes[0]?.total ?? 0;
+
+  return {
+    batches: rows.map((r) => {
+      const effectiveStatus = getEffectiveBatchStatus(
+        r.status,
+        r.remainingQuantity,
+        r.expiryDate,
+        todayYmd
+      );
+      const daysUntilExpiry = r.expiryDate ? diffKarachiDays(todayYmd, r.expiryDate) : null;
+      const remainingCostValuePaisa = Number(
+        BigInt(Math.max(0, r.remainingQuantity)) * BigInt(Math.max(0, r.unitCostSnapshotPaisa))
+      );
+      return sanitizeBatchForRole(
+        {
+          ...r,
+          effectiveStatus,
+          daysUntilExpiry,
+          remainingCostValuePaisa,
+        },
+        params.role
+      );
+    }),
+    pagination: {
+      total,
+      page: params.page,
+      pageSize: params.pageSize,
+      totalPages: Math.max(1, Math.ceil(total / params.pageSize)),
+    },
+  };
+}
+
+export async function getBatchDetail(batchId: number, role: 'owner' | 'seller') {
+  const db = getRuntimeDb();
+  const {
+    categories,
+    inventoryBatches,
+    inventoryMovements,
+    products,
+    stockPurchases,
+    suppliers,
+    users,
+  } = getRuntimeTables();
+
+  await ensureLegacyStockBatches();
+  const todayYmd = todayKarachiYmd();
+
+  const rows = await db
+    .select({
+      id: inventoryBatches.id,
+      batchNumber: inventoryBatches.batchNumber,
+      productId: inventoryBatches.productId,
+      productName: products.name,
+      sku: products.sku,
+      unit: products.unit,
+      categoryName: categories.name,
+      sellingPricePaisa: products.sellingPricePaisa,
+      purchaseId: inventoryBatches.purchaseId,
+      purchaseNumber: stockPurchases.purchaseNumber,
+      supplierId: inventoryBatches.supplierId,
+      supplierName: suppliers.name,
+      manufacturingDate: inventoryBatches.manufacturingDate,
+      expiryDate: inventoryBatches.expiryDate,
+      receivedDate: inventoryBatches.receivedDate,
+      initialQuantity: inventoryBatches.initialQuantity,
+      remainingQuantity: inventoryBatches.remainingQuantity,
+      unitCostSnapshotPaisa: inventoryBatches.unitCostSnapshotPaisa,
+      status: inventoryBatches.status,
+      isLegacy: inventoryBatches.isLegacy,
+      parentBatchId: inventoryBatches.parentBatchId,
+      quarantineReason: inventoryBatches.quarantineReason,
+      quarantinedAt: inventoryBatches.quarantinedAt,
+      writtenOffQty: inventoryBatches.writtenOffQty,
+      writtenOffReason: inventoryBatches.writtenOffReason,
+      writtenOffType: inventoryBatches.writtenOffType,
+      writtenOffAt: inventoryBatches.writtenOffAt,
+      notes: inventoryBatches.notes,
+      createdAt: inventoryBatches.createdAt,
+    })
+    .from(inventoryBatches)
+    .innerJoin(products, eq(inventoryBatches.productId, products.id))
+    .leftJoin(categories, eq(products.categoryId, categories.id))
+    .leftJoin(stockPurchases, eq(inventoryBatches.purchaseId, stockPurchases.id))
+    .leftJoin(suppliers, eq(inventoryBatches.supplierId, suppliers.id))
+    .where(eq(inventoryBatches.id, batchId))
+    .limit(1);
+
+  if (rows.length === 0) return null;
+  const r = rows[0];
+  const effectiveStatus = getEffectiveBatchStatus(r.status, r.remainingQuantity, r.expiryDate, todayYmd);
+  if (role !== 'owner' && effectiveStatus !== 'active') {
+    return null;
+  }
+
+  const daysUntilExpiry = r.expiryDate ? diffKarachiDays(todayYmd, r.expiryDate) : null;
+  const remainingCostValuePaisa = Number(
+    BigInt(Math.max(0, r.remainingQuantity)) * BigInt(Math.max(0, r.unitCostSnapshotPaisa))
+  );
+
+  const movements =
+    role === 'owner'
+      ? await db
+          .select({
+            id: inventoryMovements.id,
+            movementType: inventoryMovements.movementType,
+            quantityChange: inventoryMovements.quantityChange,
+            previousQty: inventoryMovements.previousQty,
+            newQty: inventoryMovements.newQty,
+            reason: inventoryMovements.reason,
+            notes: inventoryMovements.notes,
+            userName: users.fullName,
+            createdAt: inventoryMovements.createdAt,
+          })
+          .from(inventoryMovements)
+          .leftJoin(users, eq(inventoryMovements.userId, users.id))
+          .where(eq(inventoryMovements.batchId, batchId))
+          .orderBy(desc(inventoryMovements.createdAt), desc(inventoryMovements.id))
+          .limit(100)
+      : [];
+
+  return {
+    batch: sanitizeBatchForRole(
+      {
+        ...r,
+        effectiveStatus,
+        daysUntilExpiry,
+        remainingCostValuePaisa,
+      },
+      role
+    ),
+    movements,
+  };
+}
+
+export async function getActiveSaleableBatchesForProduct(
+  productId: number,
+  role: 'owner' | 'seller'
+) {
+  const db = getRuntimeDb();
+  const { inventoryBatches } = getRuntimeTables();
+
+  await ensureLegacyStockBatches();
+  const todayYmd = todayKarachiYmd();
+  const rows = await db
+    .select({
+      id: inventoryBatches.id,
+      batchNumber: inventoryBatches.batchNumber,
+      manufacturingDate: inventoryBatches.manufacturingDate,
+      expiryDate: inventoryBatches.expiryDate,
+      receivedDate: inventoryBatches.receivedDate,
+      remainingQuantity: inventoryBatches.remainingQuantity,
+      isLegacy: inventoryBatches.isLegacy,
+      unitCostSnapshotPaisa: inventoryBatches.unitCostSnapshotPaisa,
+    })
+    .from(inventoryBatches)
+    .where(
+      and(
+        eq(inventoryBatches.productId, productId),
+        eq(inventoryBatches.status, 'active'),
+        sql`${inventoryBatches.remainingQuantity} > 0`,
+        sql`(${inventoryBatches.expiryDate} IS NULL OR ${inventoryBatches.expiryDate} >= ${todayYmd})`
+      )
+    )
+    .orderBy(
+      sqlNullsLastAsc(inventoryBatches.expiryDate),
+      asc(inventoryBatches.receivedDate),
+      asc(inventoryBatches.id)
+    );
+
+  return rows.map((b, idx) => {
+    const daysUntilExpiry = b.expiryDate ? diffKarachiDays(todayYmd, b.expiryDate) : null;
+    const base = {
+      id: b.id,
+      batchNumber: b.batchNumber,
+      manufacturingDate: b.manufacturingDate,
+      expiryDate: b.expiryDate,
+      receivedDate: b.receivedDate,
+      remainingQuantity: b.remainingQuantity,
+      isLegacy: b.isLegacy,
+      daysUntilExpiry,
+      fefoRank: idx + 1,
+    };
+    return role === 'owner'
+      ? { ...base, unitCostSnapshotPaisa: b.unitCostSnapshotPaisa }
+      : base;
+  });
+}
+
+export interface BatchSaleAllocationResult {
+  batchId: number;
+  batchNumber: string;
+  expiryDate: string | null;
+  quantityAllocated: number;
+  unitCostSnapshotPaisa: number;
+}
+
+/**
+ * Allocates sale quantity across valid active, non-quarantined, non-expired batches in FEFO order
+ * inside an active transaction, locking all candidate batches FOR UPDATE.
+ */
+export async function allocateSaleBatchesFefoInTx(
+  tx: TxExecutor,
+  params: {
+    productId: number;
+    productName: string;
+    quantity: number;
+    preferredBatchId?: number | null;
+    allowManualOverride: boolean;
+    todayYmd?: string;
+  }
+): Promise<
+  | { ok: true; allocations: BatchSaleAllocationResult[] }
+  | { ok: false; status: number; code: string; error: string }
+> {
+  const { inventoryBatches } = getRuntimeTables();
+  const todayYmd = params.todayYmd || todayKarachiYmd();
+
+  if (params.preferredBatchId && !params.allowManualOverride) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'BATCH_OVERRIDE_FORBIDDEN',
+      error: 'Only the shop owner can override automatic FEFO batch selection',
+    };
+  }
+
+  const lockedRows = await tx
+    .select({
+      id: inventoryBatches.id,
+      batchNumber: inventoryBatches.batchNumber,
+      expiryDate: inventoryBatches.expiryDate,
+      remainingQuantity: inventoryBatches.remainingQuantity,
+      status: inventoryBatches.status,
+      unitCostSnapshotPaisa: inventoryBatches.unitCostSnapshotPaisa,
+      receivedDate: inventoryBatches.receivedDate,
+    })
+    .from(inventoryBatches)
+    .where(
+      and(
+        eq(inventoryBatches.productId, params.productId),
+        gt(inventoryBatches.remainingQuantity, 0)
+      )
+    )
+    .orderBy(
+      sqlNullsLastAsc(inventoryBatches.expiryDate),
+      asc(inventoryBatches.receivedDate),
+      asc(inventoryBatches.id)
+    );
+
+  const lockedBatches = lockedRows.map((r) => ({
+    id: Number(r.id),
+    batchNumber: r.batchNumber,
+    expiryDate: r.expiryDate || null,
+    remainingQuantity: Number(r.remainingQuantity),
+    status: r.status,
+    unitCostSnapshotPaisa: Number(r.unitCostSnapshotPaisa || 0),
+  }));
+
+  let expiredQty = 0;
+  let quarantinedQty = 0;
+  const saleableBatches: typeof lockedBatches = [];
+
+  for (const b of lockedBatches) {
+    if (b.status === 'quarantined') {
+      quarantinedQty += b.remainingQuantity;
+    } else if (b.status === 'expired' || (b.status === 'active' && isBatchExpiredYmd(b.expiryDate, todayYmd))) {
+      expiredQty += b.remainingQuantity;
+    } else if (b.status === 'active') {
+      saleableBatches.push(b);
+    }
+  }
+
+  const totalSaleable = saleableBatches.reduce((sum, b) => sum + b.remainingQuantity, 0);
+
+  if (params.preferredBatchId) {
+    const target = lockedBatches.find((b) => b.id === params.preferredBatchId);
+    if (!target) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'BATCH_NOT_FOUND',
+        error: `Selected batch #${params.preferredBatchId} for ${params.productName} has no remaining stock`,
+      };
+    }
+    if (target.status === 'quarantined') {
+      return {
+        ok: false,
+        status: 400,
+        code: 'BATCH_QUARANTINED',
+        error: `Batch ${target.batchNumber} for ${params.productName} is quarantined and cannot be sold`,
+      };
+    }
+    if (target.status === 'expired' || isBatchExpiredYmd(target.expiryDate, todayYmd)) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'BATCH_EXPIRED',
+        error: `Batch ${target.batchNumber} for ${params.productName} expired on ${target.expiryDate} and cannot be sold`,
+      };
+    }
+    if (target.status !== 'active') {
+      return {
+        ok: false,
+        status: 400,
+        code: 'BATCH_NOT_SALEABLE',
+        error: `Batch ${target.batchNumber} is not active for sale`,
+      };
+    }
+    if (target.remainingQuantity < params.quantity) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'INSUFFICIENT_BATCH_STOCK',
+        error: `Selected batch ${target.batchNumber} only has ${target.remainingQuantity} units remaining for ${params.productName}`,
+      };
+    }
+
+    const nextRem = target.remainingQuantity - params.quantity;
+    await tx
+      .update(inventoryBatches)
+      .set({
+        remainingQuantity: nextRem,
+        status: nextRem === 0 ? 'depleted' : 'active',
+        updatedAt: new Date(),
+      })
+      .where(eq(inventoryBatches.id, target.id));
+
+    return {
+      ok: true,
+      allocations: [
+        {
+          batchId: target.id,
+          batchNumber: target.batchNumber,
+          expiryDate: target.expiryDate,
+          quantityAllocated: params.quantity,
+          unitCostSnapshotPaisa: target.unitCostSnapshotPaisa,
+        },
+      ],
+    };
+  }
+
+  if (totalSaleable < params.quantity) {
+    const blockedDetails: string[] = [];
+    if (expiredQty > 0) blockedDetails.push(`${expiredQty} expired`);
+    if (quarantinedQty > 0) blockedDetails.push(`${quarantinedQty} quarantined`);
+    const extraMsg = blockedDetails.length > 0 ? ` (${blockedDetails.join(', ')} blocked)` : '';
+    return {
+      ok: false,
+      status: 400,
+      code: 'INSUFFICIENT_SALEABLE_STOCK',
+      error: `Insufficient saleable stock for ${params.productName}. Saleable: ${totalSaleable}${extraMsg}, Requested: ${params.quantity}`,
+    };
+  }
+
+  let needed = params.quantity;
+  const allocations: BatchSaleAllocationResult[] = [];
+  const now = new Date();
+
+  for (const b of saleableBatches) {
+    if (needed <= 0) break;
+    const take = Math.min(needed, b.remainingQuantity);
+    const nextRem = b.remainingQuantity - take;
+    await tx
+      .update(inventoryBatches)
+      .set({
+        remainingQuantity: nextRem,
+        status: nextRem === 0 ? 'depleted' : 'active',
+        updatedAt: now,
+      })
+      .where(eq(inventoryBatches.id, b.id));
+
+    allocations.push({
+      batchId: b.id,
+      batchNumber: b.batchNumber,
+      expiryDate: b.expiryDate,
+      quantityAllocated: take,
+      unitCostSnapshotPaisa: b.unitCostSnapshotPaisa,
+    });
+    needed -= take;
+  }
+
+  return { ok: true, allocations };
+}
+
+export async function quarantineBatch(
+  actor: { id: number; role: string },
+  batchId: number,
+  input: {
+    quantity?: number;
+    reason: string;
+    notes?: string | null;
+    idempotencyKey?: string;
+  },
+  ipAddress?: string | null
+) {
+  const db = getRuntimeDb();
+  const { inventoryBatches, inventoryMovements } = getRuntimeTables();
+
+  if (input.idempotencyKey) {
+    const dup = await db
+      .select()
+      .from(inventoryMovements)
+      .where(eq(inventoryMovements.idempotencyKey, input.idempotencyKey))
+      .limit(1);
+    if (dup.length > 0) {
+      return { ok: true as const, status: 200 as const, deduplicated: true, movement: dup[0] };
+    }
+  }
+
+  const txRes = await runInRuntimeTransaction(async (tx) => {
+    const batchRows = await tx
+      .select()
+      .from(inventoryBatches)
+      .where(eq(inventoryBatches.id, batchId))
+      .limit(1);
+    if (batchRows.length === 0) {
+      return { ok: false as const, status: 404, code: 'BATCH_NOT_FOUND', error: 'Batch not found' };
+    }
+    const raw = batchRows[0];
+
+    const remainingQty = Number(raw.remainingQuantity);
+    if (remainingQty <= 0 || raw.status === 'depleted' || raw.status === 'written_off') {
+      return {
+        ok: false as const,
+        status: 409,
+        code: 'BATCH_NOT_QUARANTINABLE',
+        error: `Batch ${raw.batchNumber} cannot be quarantined in status "${raw.status}"`,
+      };
+    }
+    if (raw.status === 'quarantined') {
+      return {
+        ok: false as const,
+        status: 409,
+        code: 'BATCH_ALREADY_QUARANTINED',
+        error: `Batch ${raw.batchNumber} is already quarantined`,
+      };
+    }
+
+    const qty = input.quantity ?? remainingQty;
+    if (qty > remainingQty) {
+      return {
+        ok: false as const,
+        status: 400,
+        code: 'EXCEEDS_REMAINING_QTY',
+        error: `Cannot quarantine ${qty} units; only ${remainingQty} units remain in batch ${raw.batchNumber}`,
+      };
+    }
+
+    const locked = await lockProductAndBalance(tx, Number(raw.productId));
+    if (!locked) {
+      return { ok: false as const, status: 404, code: 'PRODUCT_NOT_FOUND', error: 'Product not found' };
+    }
+
+    const now = new Date();
+    let quarantinedBatchId = Number(raw.id);
+    let quarantinedBatchNumber = raw.batchNumber;
+
+    if (qty === remainingQty) {
+      await tx
+        .update(inventoryBatches)
+        .set({
+          status: 'quarantined',
+          quarantineReason: input.reason.trim(),
+          quarantinedAt: now,
+          quarantinedBy: actor.id,
+          notes: input.notes?.trim() || null,
+          updatedAt: now,
+        })
+        .where(eq(inventoryBatches.id, Number(raw.id)));
+    } else {
+      const splitCountRows = await tx
+        .select({ cnt: sqlCountAllInt() })
+        .from(inventoryBatches)
+        .where(eq(inventoryBatches.parentBatchId, Number(raw.id)));
+      const splitIdx = Number(splitCountRows[0]?.cnt || 0) + 1;
+      quarantinedBatchNumber = `${raw.batchNumber}-Q${splitIdx}`;
+
+      await tx
+        .update(inventoryBatches)
+        .set({
+          remainingQuantity: remainingQty - qty,
+          updatedAt: now,
+        })
+        .where(eq(inventoryBatches.id, Number(raw.id)));
+
+      const [child] = await tx
+        .insert(inventoryBatches)
+        .values({
+          batchNumber: quarantinedBatchNumber,
+          productId: Number(raw.productId),
+          purchaseId: raw.purchaseId ? Number(raw.purchaseId) : null,
+          purchaseItemId: raw.purchaseItemId ? Number(raw.purchaseItemId) : null,
+          supplierId: raw.supplierId ? Number(raw.supplierId) : null,
+          manufacturingDate: raw.manufacturingDate,
+          expiryDate: raw.expiryDate,
+          receivedDate: toDateValue(raw.receivedDate),
+          initialQuantity: qty,
+          remainingQuantity: qty,
+          unitCostSnapshotPaisa: Number(raw.unitCostSnapshotPaisa || 0),
+          status: 'quarantined',
+          isLegacy: toBool(raw.isLegacy),
+          parentBatchId: Number(raw.id),
+          quarantineReason: input.reason.trim(),
+          quarantinedAt: now,
+          quarantinedBy: actor.id,
+          notes: input.notes?.trim() || `Split quarantined from batch ${raw.batchNumber}`,
+          createdBy: actor.id,
+        })
+        .returning();
+      quarantinedBatchId = child.id;
+    }
+
+    const onHand = locked.balance.quantityOnHand;
+    const [movement] = await tx
+      .insert(inventoryMovements)
+      .values({
+        productId: Number(raw.productId),
+        batchId: quarantinedBatchId,
+        batchNumberSnapshot: quarantinedBatchNumber,
+        movementType: 'quarantine',
+        quantityChange: 0,
+        previousQty: onHand,
+        newQty: onHand,
+        unitCostSnapshotPaisa: Number(raw.unitCostSnapshotPaisa || 0),
+        totalCostPaisa: 0,
+        referenceType: 'batch_quarantine',
+        referenceId: quarantinedBatchId,
+        reason: `${qty} unit(s) quarantined: ${input.reason.trim()}`,
+        notes: input.notes?.trim() || null,
+        idempotencyKey: input.idempotencyKey || null,
+        userId: actor.id,
+      })
+      .returning();
+
+    await writeAuditLog(
+      {
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'BATCH_QUARANTINED',
+        entityType: 'inventory_batch',
+        entityId: quarantinedBatchId,
+        previousValues: { batchId: Number(raw.id), status: raw.status, remainingQuantity: remainingQty },
+        newValues: {
+          quarantinedBatchId,
+          batchNumber: quarantinedBatchNumber,
+          quarantinedQuantity: qty,
+          reason: input.reason.trim(),
+        },
+        ipAddress,
+      },
+      tx
+    );
+
+    return {
+      ok: true as const,
+      status: 200 as const,
+      batchId: quarantinedBatchId,
+      batchNumber: quarantinedBatchNumber,
+      quarantinedQuantity: qty,
+      movement,
+      deduplicated: false,
+      _productId: Number(raw.productId),
+    };
+  });
+
+  if (txRes.ok && !txRes.deduplicated && '_productId' in txRes) {
+    await triggerProductStockEvaluationsSafe([txRes._productId]);
+    const { _productId: _omitted, ...clean } = txRes;
+    void _omitted;
+    return clean;
+  }
+  return txRes;
+}
+
+export async function releaseBatchFromQuarantine(
+  actor: { id: number; role: string },
+  batchId: number,
+  input: {
+    quantity?: number;
+    reason: string;
+    notes?: string | null;
+    idempotencyKey?: string;
+  },
+  ipAddress?: string | null
+) {
+  const db = getRuntimeDb();
+  const { inventoryBatches, inventoryMovements } = getRuntimeTables();
+
+  if (input.idempotencyKey) {
+    const dup = await db
+      .select()
+      .from(inventoryMovements)
+      .where(eq(inventoryMovements.idempotencyKey, input.idempotencyKey))
+      .limit(1);
+    if (dup.length > 0) {
+      return { ok: true as const, status: 200 as const, deduplicated: true, movement: dup[0] };
+    }
+  }
+
+  const todayYmd = todayKarachiYmd();
+
+  const txRes = await runInRuntimeTransaction(async (tx) => {
+    const batchRows = await tx
+      .select()
+      .from(inventoryBatches)
+      .where(eq(inventoryBatches.id, batchId))
+      .limit(1);
+    if (batchRows.length === 0) {
+      return { ok: false as const, status: 404, code: 'BATCH_NOT_FOUND', error: 'Batch not found' };
+    }
+    const raw = batchRows[0];
+
+    if (raw.status !== 'quarantined') {
+      return {
+        ok: false as const,
+        status: 409,
+        code: 'BATCH_NOT_QUARANTINED',
+        error: `Batch ${raw.batchNumber} is not currently quarantined`,
+      };
+    }
+    if (isBatchExpiredYmd(raw.expiryDate, todayYmd)) {
+      return {
+        ok: false as const,
+        status: 400,
+        code: 'CANNOT_RELEASE_EXPIRED_BATCH',
+        error: `Batch ${raw.batchNumber} expired on ${raw.expiryDate} and cannot be released to saleable stock. Use Write Off instead.`,
+      };
+    }
+
+    const remainingQty = Number(raw.remainingQuantity);
+    const qty = input.quantity ?? remainingQty;
+    if (qty > remainingQty) {
+      return {
+        ok: false as const,
+        status: 400,
+        code: 'EXCEEDS_REMAINING_QTY',
+        error: `Cannot release ${qty} units; only ${remainingQty} units are in quarantine`,
+      };
+    }
+
+    const locked = await lockProductAndBalance(tx, Number(raw.productId));
+    if (!locked) {
+      return { ok: false as const, status: 404, code: 'PRODUCT_NOT_FOUND', error: 'Product not found' };
+    }
+
+    const now = new Date();
+    let releasedBatchId = Number(raw.id);
+    let releasedBatchNumber = raw.batchNumber;
+
+    if (qty === remainingQty) {
+      await tx
+        .update(inventoryBatches)
+        .set({
+          status: 'active',
+          notes: input.notes?.trim() || `Released: ${input.reason.trim()}`,
+          updatedAt: now,
+        })
+        .where(eq(inventoryBatches.id, Number(raw.id)));
+    } else {
+      const splitRows = await tx
+        .select({ cnt: sqlCountAllInt() })
+        .from(inventoryBatches)
+        .where(eq(inventoryBatches.parentBatchId, Number(raw.id)));
+      const idx = Number(splitRows[0]?.cnt || 0) + 1;
+      releasedBatchNumber = `${raw.batchNumber}-R${idx}`;
+
+      await tx
+        .update(inventoryBatches)
+        .set({ remainingQuantity: remainingQty - qty, updatedAt: now })
+        .where(eq(inventoryBatches.id, Number(raw.id)));
+
+      const [released] = await tx
+        .insert(inventoryBatches)
+        .values({
+          batchNumber: releasedBatchNumber,
+          productId: Number(raw.productId),
+          purchaseId: raw.purchaseId ? Number(raw.purchaseId) : null,
+          purchaseItemId: raw.purchaseItemId ? Number(raw.purchaseItemId) : null,
+          supplierId: raw.supplierId ? Number(raw.supplierId) : null,
+          manufacturingDate: raw.manufacturingDate,
+          expiryDate: raw.expiryDate,
+          receivedDate: toDateValue(raw.receivedDate),
+          initialQuantity: qty,
+          remainingQuantity: qty,
+          unitCostSnapshotPaisa: Number(raw.unitCostSnapshotPaisa || 0),
+          status: 'active',
+          isLegacy: toBool(raw.isLegacy),
+          parentBatchId: Number(raw.id),
+          notes: input.notes?.trim() || `Released from quarantine (${raw.batchNumber}): ${input.reason.trim()}`,
+          createdBy: actor.id,
+        })
+        .returning();
+      releasedBatchId = released.id;
+    }
+
+    const onHand = locked.balance.quantityOnHand;
+    const [movement] = await tx
+      .insert(inventoryMovements)
+      .values({
+        productId: Number(raw.productId),
+        batchId: releasedBatchId,
+        batchNumberSnapshot: releasedBatchNumber,
+        movementType: 'quarantine_release',
+        quantityChange: 0,
+        previousQty: onHand,
+        newQty: onHand,
+        unitCostSnapshotPaisa: Number(raw.unitCostSnapshotPaisa || 0),
+        totalCostPaisa: 0,
+        referenceType: 'batch_release',
+        referenceId: releasedBatchId,
+        reason: `${qty} unit(s) released from quarantine: ${input.reason.trim()}`,
+        notes: input.notes?.trim() || null,
+        idempotencyKey: input.idempotencyKey || null,
+        userId: actor.id,
+      })
+      .returning();
+
+    await writeAuditLog(
+      {
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'BATCH_RELEASED_FROM_QUARANTINE',
+        entityType: 'inventory_batch',
+        entityId: releasedBatchId,
+        previousValues: { batchId: Number(raw.id), status: 'quarantined', remainingQuantity: remainingQty },
+        newValues: {
+          releasedBatchId,
+          batchNumber: releasedBatchNumber,
+          releasedQuantity: qty,
+          reason: input.reason.trim(),
+        },
+        ipAddress,
+      },
+      tx
+    );
+
+    return {
+      ok: true as const,
+      status: 200 as const,
+      batchId: releasedBatchId,
+      batchNumber: releasedBatchNumber,
+      releasedQuantity: qty,
+      movement,
+      deduplicated: false,
+      _productId: Number(raw.productId),
+    };
+  });
+
+  if (txRes.ok && !txRes.deduplicated && '_productId' in txRes) {
+    await triggerProductStockEvaluationsSafe([txRes._productId]);
+    const { _productId: _omitted, ...clean } = txRes;
+    void _omitted;
+    return clean;
+  }
+  return txRes;
+}
+
+export async function writeOffBatch(
+  actor: { id: number; role: string },
+  batchId: number,
+  input: {
+    writeOffType: 'expired' | 'damaged' | 'lost';
+    quantity?: number;
+    reason: string;
+    notes?: string | null;
+    idempotencyKey?: string;
+  },
+  ipAddress?: string | null
+) {
+  const db = getRuntimeDb();
+  const { inventoryBalances, inventoryBatches, inventoryMovements, products } = getRuntimeTables();
+
+  if (input.idempotencyKey) {
+    const dup = await db
+      .select()
+      .from(inventoryMovements)
+      .where(eq(inventoryMovements.idempotencyKey, input.idempotencyKey))
+      .limit(1);
+    if (dup.length > 0) {
+      return { ok: true as const, status: 200 as const, deduplicated: true, movement: dup[0] };
+    }
+  }
+
+  const txRes = await runInRuntimeTransaction(async (tx) => {
+    if (input.idempotencyKey) {
+      const dupTx = await tx
+        .select()
+        .from(inventoryMovements)
+        .where(eq(inventoryMovements.idempotencyKey, input.idempotencyKey))
+        .limit(1);
+      if (dupTx.length > 0) {
+        return { ok: true as const, status: 200 as const, deduplicated: true, movement: dupTx[0] };
+      }
+    }
+
+    const batchRows = await tx
+      .select({
+        id: inventoryBatches.id,
+        batchNumber: inventoryBatches.batchNumber,
+        productId: inventoryBatches.productId,
+        remainingQuantity: inventoryBatches.remainingQuantity,
+        writtenOffQty: inventoryBatches.writtenOffQty,
+        unitCostSnapshotPaisa: inventoryBatches.unitCostSnapshotPaisa,
+        status: inventoryBatches.status,
+      })
+      .from(inventoryBatches)
+      .where(eq(inventoryBatches.id, batchId))
+      .limit(1);
+    if (batchRows.length === 0) {
+      return { ok: false as const, status: 404, code: 'BATCH_NOT_FOUND', error: 'Batch not found' };
+    }
+    const raw = batchRows[0];
+
+    const remainingQty = Number(raw.remainingQuantity);
+    if (raw.status === 'written_off' || raw.status === 'depleted' || remainingQty <= 0) {
+      return {
+        ok: false as const,
+        status: 409,
+        code: 'BATCH_ALREADY_WRITTEN_OFF',
+        error: `Batch ${raw.batchNumber} has no remaining stock to write off (status: ${raw.status})`,
+      };
+    }
+
+    const qty = input.quantity ?? remainingQty;
+    if (qty > remainingQty) {
+      return {
+        ok: false as const,
+        status: 400,
+        code: 'NEGATIVE_STOCK_NOT_ALLOWED',
+        error: `Cannot write off ${qty} units; batch ${raw.batchNumber} only has ${remainingQty} units remaining`,
+      };
+    }
+
+    const locked = await lockProductAndBalance(tx, Number(raw.productId));
+    if (!locked) {
+      return { ok: false as const, status: 404, code: 'PRODUCT_NOT_FOUND', error: 'Product not found' };
+    }
+
+    const previousQty = locked.balance.quantityOnHand;
+    const newQty = previousQty - qty;
+    if (newQty < 0) {
+      return {
+        ok: false as const,
+        status: 400,
+        code: 'NEGATIVE_STOCK_NOT_ALLOWED',
+        error: `Write-off rejected: balance cannot drop below zero (current: ${previousQty}, requested write-off: ${qty})`,
+      };
+    }
+
+    const nextBatchRemaining = remainingQty - qty;
+    const currentWac =
+      locked.balance.weightedAverageCostPaisa > 0
+        ? locked.balance.weightedAverageCostPaisa
+        : Number(raw.unitCostSnapshotPaisa || locked.product.purchasePricePaisa);
+    const totalCostPaisa = Number(BigInt(qty) * BigInt(currentWac));
+    const now = new Date();
+
+    await tx
+      .update(inventoryBatches)
+      .set({
+        remainingQuantity: nextBatchRemaining,
+        writtenOffQty: Number(raw.writtenOffQty || 0) + qty,
+        writtenOffType: input.writeOffType,
+        writtenOffReason: input.reason.trim(),
+        writtenOffAt: now,
+        writtenOffBy: actor.id,
+        status: nextBatchRemaining === 0 ? 'written_off' : raw.status,
+        updatedAt: now,
+      })
+      .where(eq(inventoryBatches.id, Number(raw.id)));
+
+    await tx
+      .update(inventoryBalances)
+      .set({ quantityOnHand: newQty, updatedAt: now })
+      .where(eq(inventoryBalances.productId, Number(raw.productId)));
+
+    await tx
+      .update(products)
+      .set({ currentQty: newQty, updatedAt: now })
+      .where(eq(products.id, Number(raw.productId)));
+
+    const [movement] = await tx
+      .insert(inventoryMovements)
+      .values({
+        productId: Number(raw.productId),
+        batchId: Number(raw.id),
+        batchNumberSnapshot: raw.batchNumber,
+        movementType: input.writeOffType,
+        quantityChange: -qty,
+        previousQty,
+        newQty,
+        unitCostSnapshotPaisa: currentWac,
+        totalCostPaisa,
+        referenceType: 'batch_write_off',
+        referenceId: Number(raw.id),
+        reason: input.reason.trim(),
+        notes: input.notes?.trim() || `Write-off from batch ${raw.batchNumber}`,
+        idempotencyKey: input.idempotencyKey || null,
+        userId: actor.id,
+      })
+      .returning();
+
+    await postInventoryAdjustmentJournalInTx(tx, {
+      movementId: movement.id,
+      productName: locked.product.name,
+      sku: locked.product.sku,
+      movementType: input.writeOffType,
+      quantityChange: -qty,
+      totalCostPaisa,
+      reason: `${raw.batchNumber}: ${input.reason.trim()}`,
+      createdAt: now,
+      createdBy: actor.id,
+    });
+
+    await writeAuditLog(
+      {
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'BATCH_WRITTEN_OFF',
+        entityType: 'inventory_batch',
+        entityId: Number(raw.id),
+        previousValues: {
+          batchNumber: raw.batchNumber,
+          batchRemainingQty: remainingQty,
+          quantityOnHand: previousQty,
+          status: raw.status,
+        },
+        newValues: {
+          writeOffType: input.writeOffType,
+          writtenOffQty: qty,
+          batchRemainingQty: nextBatchRemaining,
+          quantityOnHand: newQty,
+          totalCostPaisa,
+          reason: input.reason.trim(),
+        },
+        ipAddress,
+      },
+      tx
+    );
+
+    return {
+      ok: true as const,
+      status: 201 as const,
+      movement,
+      newQty,
+      batchRemainingQuantity: nextBatchRemaining,
+      totalCostPaisa,
+      deduplicated: false,
+      _productId: Number(raw.productId),
+      _productName: locked.product.name,
+      _sku: locked.product.sku,
+      _batchNumber: raw.batchNumber,
+    };
+  });
+
+  if (
+    txRes.ok &&
+    !txRes.deduplicated &&
+    '_productId' in txRes &&
+    txRes._productId !== undefined &&
+    txRes._productName !== undefined &&
+    txRes._sku !== undefined &&
+    txRes.totalCostPaisa !== undefined
+  ) {
+    await triggerInventoryAdjustmentNotificationSafe({
+      productId: txRes._productId,
+      productName: txRes._productName,
+      sku: txRes._sku,
+      movementId: txRes.movement.id,
+      movementType: input.writeOffType,
+      quantityChange: txRes.movement.quantityChange,
+      totalCostPaisa: txRes.totalCostPaisa,
+      reason: input.reason.trim(),
+      batchNumber: txRes._batchNumber ?? null,
+    });
+    const { _productId: _p, _productName: _pn, _sku: _s, _batchNumber: _bn, ...clean } = txRes;
+    void _p;
+    void _pn;
+    void _s;
+    void _bn;
+    return clean;
+  }
+  return txRes;
+}
+
+export async function getExpirySummaryAndList(params: {
+  window: 'all' | 'expired' | '7' | '30' | '60' | '90' | 'missing';
+  q?: string;
+  categoryId?: number;
+  supplierId?: number;
+  status: string;
+  page: number;
+  pageSize: number;
+}) {
+  const db = getRuntimeDb();
+  await ensureLegacyStockBatches();
+  const todayYmd = todayKarachiYmd();
+  const plus7 = shiftKarachiDays(todayYmd, 7);
+  const plus30 = shiftKarachiDays(todayYmd, 30);
+  const plus60 = shiftKarachiDays(todayYmd, 60);
+  const plus90 = shiftKarachiDays(todayYmd, 90);
+
+  const summaryRows = await executeRawRows<Record<string, number | string>>(
+    db,
+    sql`
+      SELECT
+        CAST(COUNT(*) FILTER (WHERE b.remaining_quantity > 0 AND b.status != 'written_off' AND b.expiry_date IS NOT NULL AND b.expiry_date < ${todayYmd}) AS INTEGER) AS expired_batches,
+        CAST(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status != 'written_off' AND b.expiry_date IS NOT NULL AND b.expiry_date < ${todayYmd} THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS expired_units,
+        CAST(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status != 'written_off' AND b.expiry_date IS NOT NULL AND b.expiry_date < ${todayYmd} THEN CAST(b.remaining_quantity AS INTEGER) * CAST(b.unit_cost_snapshot_paisa AS INTEGER) ELSE 0 END), 0) AS INTEGER) AS expired_cost_paisa,
+
+        CAST(COUNT(*) FILTER (WHERE b.remaining_quantity > 0 AND b.status IN ('active', 'quarantined') AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus7}) AS INTEGER) AS exp7_batches,
+        CAST(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status IN ('active', 'quarantined') AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus7} THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS exp7_units,
+        CAST(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status IN ('active', 'quarantined') AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus7} THEN CAST(b.remaining_quantity AS INTEGER) * CAST(b.unit_cost_snapshot_paisa AS INTEGER) ELSE 0 END), 0) AS INTEGER) AS exp7_cost_paisa,
+
+        CAST(COUNT(*) FILTER (WHERE b.remaining_quantity > 0 AND b.status IN ('active', 'quarantined') AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus30}) AS INTEGER) AS exp30_batches,
+        CAST(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status IN ('active', 'quarantined') AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus30} THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS exp30_units,
+        CAST(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status IN ('active', 'quarantined') AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus30} THEN CAST(b.remaining_quantity AS INTEGER) * CAST(b.unit_cost_snapshot_paisa AS INTEGER) ELSE 0 END), 0) AS INTEGER) AS exp30_cost_paisa,
+
+        CAST(COUNT(*) FILTER (WHERE b.remaining_quantity > 0 AND b.status IN ('active', 'quarantined') AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus60}) AS INTEGER) AS exp60_batches,
+        CAST(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status IN ('active', 'quarantined') AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus60} THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS exp60_units,
+
+        CAST(COUNT(*) FILTER (WHERE b.remaining_quantity > 0 AND b.status IN ('active', 'quarantined') AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus90}) AS INTEGER) AS exp90_batches,
+        CAST(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status IN ('active', 'quarantined') AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus90} THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS exp90_units,
+
+        CAST(COUNT(*) FILTER (WHERE b.remaining_quantity > 0 AND b.status != 'written_off' AND b.expiry_date IS NULL AND p.expiry_tracking_enabled = TRUE) AS INTEGER) AS missing_expiry_batches
+      FROM inventory_batches b
+      INNER JOIN products p ON p.id = b.product_id
+      WHERE p.status = 'active'
+    `
+  );
+
+  const sr = summaryRows[0] || {};
+
+  const batchList = await listBatches({
+    q: params.q,
+    categoryId: params.categoryId,
+    supplierId: params.supplierId,
+    status: params.status === 'all' ? 'non_depleted' : params.status,
+    expiryWindow: params.window,
+    page: params.page,
+    pageSize: params.pageSize,
+    role: 'owner',
+  });
+
+  return {
+    todayYmd,
+    summary: {
+      expiredBatches: Number(sr.expired_batches || 0),
+      expiredUnits: Number(sr.expired_units || 0),
+      expiredCostPaisa: Number(sr.expired_cost_paisa || 0),
+      within7DaysBatches: Number(sr.exp7_batches || 0),
+      within7DaysUnits: Number(sr.exp7_units || 0),
+      within7DaysCostPaisa: Number(sr.exp7_cost_paisa || 0),
+      within30DaysBatches: Number(sr.exp30_batches || 0),
+      within30DaysUnits: Number(sr.exp30_units || 0),
+      within30DaysCostPaisa: Number(sr.exp30_cost_paisa || 0),
+      within60DaysBatches: Number(sr.exp60_batches || 0),
+      within60DaysUnits: Number(sr.exp60_units || 0),
+      within90DaysBatches: Number(sr.exp90_batches || 0),
+      within90DaysUnits: Number(sr.exp90_units || 0),
+      missingExpiryBatches: Number(sr.missing_expiry_batches || 0),
+    },
+    items: batchList.batches,
+    pagination: batchList.pagination,
+  };
+}
+
+export async function getReorderSuggestions(params: {
+  q?: string;
+  categoryId?: number;
+  supplierId?: number;
+  urgency: 'all' | 'out_of_stock' | 'low_stock' | 'below_target';
+}) {
+  const db = getRuntimeDb();
+  const { categories, inventoryBalances, products, suppliers } = getRuntimeTables();
+
+  await ensureLegacyStockBatches();
+
+  const conditions: SQL[] = [eq(products.status, 'active')];
+  if (params.categoryId) conditions.push(eq(products.categoryId, params.categoryId));
+  if (params.supplierId) conditions.push(eq(products.preferredSupplierId, params.supplierId));
+  if (params.q && params.q.trim()) {
+    const pattern = `%${params.q.trim()}%`;
+    conditions.push(
+      or(
+        ciLike(products.name, pattern),
+        ciLike(products.sku, pattern),
+        ciLike(products.brand, pattern)
+      )!
+    );
+  }
+
+  const [prodRows, breakdownMap, lastPurchaseRows] = await Promise.all([
+    db
+      .select({
+        id: products.id,
+        sku: products.sku,
+        name: products.name,
+        brand: products.brand,
+        unit: products.unit,
+        categoryId: products.categoryId,
+        categoryName: categories.name,
+        minStockLevel: products.minStockLevel,
+        targetStockLevel: products.targetStockLevel,
+        preferredSupplierId: products.preferredSupplierId,
+        preferredSupplierName: suppliers.name,
+        preferredSupplierPhone: suppliers.phone,
+        purchasePricePaisa: products.purchasePricePaisa,
+        sellingPricePaisa: products.sellingPricePaisa,
+        balanceQty: inventoryBalances.quantityOnHand,
+        currentQty: products.currentQty,
+        wacPaisa: inventoryBalances.weightedAverageCostPaisa,
+      })
+      .from(products)
+      .leftJoin(categories, eq(products.categoryId, categories.id))
+      .leftJoin(suppliers, eq(products.preferredSupplierId, suppliers.id))
+      .leftJoin(inventoryBalances, eq(products.id, inventoryBalances.productId))
+      .where(and(...conditions))
+      .orderBy(asc(products.name)),
+    getProductStockBreakdownMap(),
+    executeRawRows<{
+      product_id: number;
+      last_purchase_price_paisa: number | string;
+      last_purchase_number: string;
+      last_supplier_id: number | null;
+      last_supplier_name: string | null;
+      last_received_at: unknown;
+    }>(
+      db,
+      sql`
+        SELECT
+          product_id,
+          last_purchase_price_paisa,
+          last_purchase_id,
+          last_purchase_number,
+          last_supplier_id,
+          last_supplier_name,
+          last_received_at
+        FROM (
+          SELECT
+            spi.product_id,
+            spi.purchase_price_paisa AS last_purchase_price_paisa,
+            sp.id AS last_purchase_id,
+            sp.purchase_number AS last_purchase_number,
+            sp.supplier_id AS last_supplier_id,
+            sp.supplier_name AS last_supplier_name,
+            sp.received_at AS last_received_at,
+            ROW_NUMBER() OVER (
+              PARTITION BY spi.product_id
+              ORDER BY CASE WHEN sp.received_at IS NULL THEN 1 ELSE 0 END ASC, sp.received_at DESC, sp.id DESC
+            ) AS rn
+          FROM stock_purchase_items spi
+          INNER JOIN stock_purchases sp ON sp.id = spi.purchase_id
+          WHERE sp.purchase_status = 'received'
+        ) ranked
+        WHERE rn = 1
+      `
+    ),
+  ]);
+
+  const lastByProduct = new Map<
+    number,
+    {
+      lastPurchasePricePaisa: number;
+      lastPurchaseNumber: string;
+      lastSupplierId: number | null;
+      lastSupplierName: string | null;
+      lastReceivedAt: Date | null;
+    }
+  >();
+  for (const r of lastPurchaseRows) {
+    lastByProduct.set(Number(r.product_id), {
+      lastPurchasePricePaisa: Number(r.last_purchase_price_paisa || 0),
+      lastPurchaseNumber: r.last_purchase_number,
+      lastSupplierId: r.last_supplier_id ? Number(r.last_supplier_id) : null,
+      lastSupplierName: r.last_supplier_name || null,
+      lastReceivedAt: toNullableDateValue(r.last_received_at),
+    });
+  }
+
+  const suggestions = [];
+  let outOfStockCount = 0;
+  let lowStockCount = 0;
+  let belowTargetCount = 0;
+  let totalSuggestedUnits = 0;
+  let estimatedOrderCostBigInt = 0n;
+
+  for (const p of prodRows) {
+    const bd = breakdownMap.get(p.id);
+    const onHandQty = p.balanceQty ?? p.currentQty;
+    const saleableQty = bd ? bd.saleableQty : Math.max(0, onHandQty);
+    const expiredOnHandQty = bd?.expiredOnHandQty || 0;
+    const quarantinedQty = bd?.quarantinedQty || 0;
+
+    const isOut = saleableQty <= 0;
+    const isLow = saleableQty > 0 && saleableQty <= p.minStockLevel;
+    const isBelowTarget =
+      !isOut && !isLow && p.targetStockLevel > 0 && saleableQty < p.targetStockLevel;
+
+    if (!isOut && !isLow && !isBelowTarget) continue;
+
+    const urgency: 'out_of_stock' | 'low_stock' | 'below_target' = isOut
+      ? 'out_of_stock'
+      : isLow
+      ? 'low_stock'
+      : 'below_target';
+
+    if (params.urgency !== 'all' && params.urgency !== urgency) continue;
+
+    const effectiveTarget =
+      p.targetStockLevel > 0 ? p.targetStockLevel : Math.max(p.minStockLevel * 2, 10);
+    const suggestedOrderQty = Math.max(1, effectiveTarget - saleableQty);
+
+    const lastPur = lastByProduct.get(p.id);
+    const referenceUnitCostPaisa =
+      lastPur?.lastPurchasePricePaisa || Number(p.wacPaisa || p.purchasePricePaisa || 0);
+    const estimatedLineCostPaisa = Number(
+      BigInt(suggestedOrderQty) * BigInt(Math.max(0, referenceUnitCostPaisa))
+    );
+
+    if (urgency === 'out_of_stock') outOfStockCount += 1;
+    else if (urgency === 'low_stock') lowStockCount += 1;
+    else belowTargetCount += 1;
+
+    totalSuggestedUnits += suggestedOrderQty;
+    estimatedOrderCostBigInt += BigInt(estimatedLineCostPaisa);
+
+    suggestions.push({
+      productId: p.id,
+      sku: p.sku,
+      name: p.name,
+      brand: p.brand,
+      unit: p.unit,
+      categoryId: p.categoryId,
+      categoryName: p.categoryName,
+      saleableQty,
+      onHandQty,
+      expiredOnHandQty,
+      quarantinedQty,
+      minStockLevel: p.minStockLevel,
+      targetStockLevel: p.targetStockLevel,
+      effectiveTarget,
+      suggestedOrderQty,
+      urgency,
+      preferredSupplierId: p.preferredSupplierId ?? lastPur?.lastSupplierId ?? null,
+      preferredSupplierName: p.preferredSupplierName ?? lastPur?.lastSupplierName ?? null,
+      preferredSupplierPhone: p.preferredSupplierPhone ?? null,
+      lastPurchasePricePaisa: lastPur?.lastPurchasePricePaisa ?? null,
+      lastPurchaseNumber: lastPur?.lastPurchaseNumber ?? null,
+      referenceUnitCostPaisa,
+      estimatedLineCostPaisa,
+      sellingPricePaisa: p.sellingPricePaisa,
+    });
+  }
+
+  return {
+    summary: {
+      totalItemsNeedingReorder: suggestions.length,
+      outOfStockCount,
+      lowStockCount,
+      belowTargetCount,
+      totalSuggestedUnits,
+      estimatedOrderCostPaisa: Number(estimatedOrderCostBigInt),
+    },
+    suggestions,
+  };
+}
+
+export async function getBatchAndInventoryReports() {
+  const db = getRuntimeDb();
+  const {
+    inventoryBatches,
+    products,
+    returnItems,
+    returns,
+    stockCounts,
+    stockPurchaseBatchAllocations,
+    stockPurchaseItems,
+    stockPurchases,
+    suppliers,
+    users,
+  } = getRuntimeTables();
+
+  await ensureLegacyStockBatches();
+  const todayYmd = todayKarachiYmd();
+
+  const [stockByBatch, expiryReport, nonSaleableBatches, damagedExpiredReturns, recentCounts, batchPurchases] =
+    await Promise.all([
+      listBatches({ status: 'non_depleted', expiryWindow: 'all', page: 1, pageSize: 200, role: 'owner' }),
+      getExpirySummaryAndList({ window: '90', status: 'non_depleted', page: 1, pageSize: 200 }),
+      db
+        .select({
+          id: inventoryBatches.id,
+          batchNumber: inventoryBatches.batchNumber,
+          productId: inventoryBatches.productId,
+          productName: products.name,
+          sku: products.sku,
+          unit: products.unit,
+          supplierName: suppliers.name,
+          expiryDate: inventoryBatches.expiryDate,
+          remainingQuantity: inventoryBatches.remainingQuantity,
+          writtenOffQty: inventoryBatches.writtenOffQty,
+          writtenOffType: inventoryBatches.writtenOffType,
+          writtenOffReason: inventoryBatches.writtenOffReason,
+          writtenOffAt: inventoryBatches.writtenOffAt,
+          quarantineReason: inventoryBatches.quarantineReason,
+          quarantinedAt: inventoryBatches.quarantinedAt,
+          unitCostSnapshotPaisa: inventoryBatches.unitCostSnapshotPaisa,
+          status: inventoryBatches.status,
+        })
+        .from(inventoryBatches)
+        .innerJoin(products, eq(inventoryBatches.productId, products.id))
+        .leftJoin(suppliers, eq(inventoryBatches.supplierId, suppliers.id))
+        .where(
+          or(
+            inArray(inventoryBatches.status, ['quarantined', 'expired', 'written_off']),
+            sql`(${inventoryBatches.status} = 'active' AND ${inventoryBatches.remainingQuantity} > 0 AND ${inventoryBatches.expiryDate} IS NOT NULL AND ${inventoryBatches.expiryDate} < ${todayYmd})`
+          )!
+        )
+        .orderBy(desc(inventoryBatches.updatedAt), desc(inventoryBatches.id))
+        .limit(200),
+      db
+        .select({
+          id: returnItems.id,
+          returnId: returns.id,
+          returnNumber: returns.returnNumber,
+          productId: returnItems.productId,
+          productName: returnItems.productNameSnapshot,
+          sku: returnItems.skuSnapshot,
+          quantity: returnItems.quantity,
+          disposition: returnItems.disposition,
+          unitPurchaseCostPaisa: returnItems.unitPurchaseCostPaisa,
+          createdAt: returns.createdAt,
+        })
+        .from(returnItems)
+        .innerJoin(returns, eq(returnItems.returnId, returns.id))
+        .where(inArray(returnItems.disposition, ['damaged', 'expired']))
+        .orderBy(desc(returns.createdAt))
+        .limit(100),
+      db
+        .select({
+          id: stockCounts.id,
+          countNumber: stockCounts.countNumber,
+          status: stockCounts.status,
+          scopeType: stockCounts.scopeType,
+          startedAt: stockCounts.startedAt,
+          completedAt: stockCounts.completedAt,
+          startedByName: users.fullName,
+          itemCount: sql<number>`(SELECT CAST(COUNT(*) AS INTEGER) FROM stock_count_items sci WHERE sci.stock_count_id = ${stockCounts.id})`,
+          varianceUnits: sql<number>`COALESCE((SELECT CAST(SUM(ABS(sci.difference_quantity)) AS INTEGER) FROM stock_count_items sci WHERE sci.stock_count_id = ${stockCounts.id}), 0)`,
+        })
+        .from(stockCounts)
+        .leftJoin(users, eq(stockCounts.startedBy, users.id))
+        .orderBy(desc(stockCounts.createdAt))
+        .limit(50),
+      db
+        .select({
+          allocationId: stockPurchaseBatchAllocations.id,
+          purchaseId: stockPurchases.id,
+          purchaseNumber: stockPurchases.purchaseNumber,
+          purchaseDate: stockPurchases.purchaseDate,
+          purchaseStatus: stockPurchases.purchaseStatus,
+          supplierName: stockPurchases.supplierName,
+          productId: stockPurchaseBatchAllocations.productId,
+          productName: products.name,
+          sku: products.sku,
+          batchId: stockPurchaseBatchAllocations.batchId,
+          batchNumber: stockPurchaseBatchAllocations.batchNumber,
+          manufacturingDate: stockPurchaseBatchAllocations.manufacturingDate,
+          expiryDate: stockPurchaseBatchAllocations.expiryDate,
+          quantity: stockPurchaseBatchAllocations.quantity,
+          unitCostPaisa: stockPurchaseItems.purchasePricePaisa,
+        })
+        .from(stockPurchaseBatchAllocations)
+        .innerJoin(stockPurchases, eq(stockPurchaseBatchAllocations.purchaseId, stockPurchases.id))
+        .innerJoin(
+          stockPurchaseItems,
+          eq(stockPurchaseBatchAllocations.purchaseItemId, stockPurchaseItems.id)
+        )
+        .innerJoin(products, eq(stockPurchaseBatchAllocations.productId, products.id))
+        .orderBy(desc(stockPurchases.purchaseDate), desc(stockPurchaseBatchAllocations.id))
+        .limit(150),
+    ]);
+
+  return {
+    stockByBatch: stockByBatch.batches,
+    expirySummary: expiryReport.summary,
+    expiryBatches: expiryReport.items,
+    nonSaleableBatches: nonSaleableBatches.map((b) => ({
+      ...b,
+      effectiveStatus: getEffectiveBatchStatus(b.status, b.remainingQuantity, b.expiryDate, todayYmd),
+      affectedUnits: b.status === 'written_off' ? b.writtenOffQty : b.remainingQuantity,
+      affectedCostPaisa: Number(
+        BigInt(b.status === 'written_off' ? b.writtenOffQty : b.remainingQuantity) *
+          BigInt(Math.max(0, b.unitCostSnapshotPaisa))
+      ),
+    })),
+    damagedExpiredReturns,
+    recentStockCounts: recentCounts,
+    batchWisePurchases: batchPurchases,
+  };
+}

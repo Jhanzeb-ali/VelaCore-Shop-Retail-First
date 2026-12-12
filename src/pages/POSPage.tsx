@@ -1,0 +1,1515 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CheckCircle2,
+  Eye,
+  Minus,
+  Package,
+  Plus,
+  Search,
+  ShoppingCart,
+  Trash2,
+  UserPlus,
+  X,
+} from 'lucide-react';
+import { apiFetch } from '../lib/api.ts';
+import { formatDateKarachi, formatPKR, makeIdempotencyKey } from '../lib/format.ts';
+import { useAuth } from '../context/AuthContext.tsx';
+import {
+  SalesInvoicePrint,
+  type PrintableOrder,
+  type PrintableOrderItem,
+} from '../components/PrintViews.tsx';
+
+interface PosProduct {
+  id: number;
+  sku: string;
+  barcode: string | null;
+  name: string;
+  brand: string | null;
+  categoryId: number | null;
+  categoryName: string | null;
+  imageUrl: string | null;
+  unit: string;
+  sellingPricePaisa: number;
+  availableQty: number;
+  currentQty: number;
+  expiredQty?: number;
+  quarantinedQty?: number;
+  activeBatchCount?: number;
+  nearestExpiryDate?: string | null;
+  minStockLevel: number;
+  stockStatus: 'in' | 'low' | 'out';
+  status: string;
+}
+
+interface PosBatchOption {
+  id: number;
+  batchNumber: string;
+  expiryDate: string | null;
+  remainingQuantity: number;
+  daysUntilExpiry: number | null;
+  fefoRank: number;
+  isLegacy: boolean;
+}
+
+interface PosCategory {
+  id: number;
+  name: string;
+}
+
+interface PosCustomer {
+  id: number;
+  customerCode: string | null;
+  name: string;
+  phone: string | null;
+  city: string | null;
+  status?: 'active' | 'inactive';
+  isWalkIn: boolean;
+  orderCount?: number;
+  outstandingBalancePaisa?: number;
+  lastPurchaseDate?: string | null;
+}
+
+interface PosCustomerPreview {
+  customerId: number;
+  statsScope: 'store_wide' | 'seller_own';
+  orderCount: number;
+  netPurchasesPaisa: number;
+  outstandingBalancePaisa: number;
+  lastPurchaseDate: string | null;
+  notes: Array<{ id: number; noteType: string; note: string; createdAt: string }>;
+}
+
+interface CartLine {
+  product: PosProduct;
+  quantity: number;
+  lineDiscountPkr: string;
+  overrideSellingPricePkr: string;
+  selectedBatchId?: number | null;
+}
+
+export const POSPage: React.FC<{
+  initialQuery?: string;
+  onNavigate?: (path: string) => void;
+}> = ({ initialQuery = '', onNavigate }) => {
+  const { user, settings } = useAuth();
+  const isOwner = user?.role === 'owner';
+  const sellerMaxDiscountPercent = settings?.sellerMaxDiscountPercent ?? 0;
+  const canApplyDiscounts = isOwner || sellerMaxDiscountPercent > 0;
+  const canOverridePrice = isOwner || Boolean(settings?.allowSellerPriceOverride);
+
+  const [products, setProducts] = useState<PosProduct[]>([]);
+  const [categories, setCategories] = useState<PosCategory[]>([]);
+  const [customers, setCustomers] = useState<PosCustomer[]>([]);
+
+  const [search, setSearch] = useState(initialQuery);
+  const [categoryFilter, setCategoryFilter] = useState<string>('all');
+  const [inStockOnly, setInStockOnly] = useState(false);
+
+  const [selectedCustomerId, setSelectedCustomerId] = useState<number | ''>('');
+  const [customerSearch, setCustomerSearch] = useState('');
+  const [cart, setCart] = useState<CartLine[]>([]);
+  const [productBatchesById, setProductBatchesById] = useState<Record<number, PosBatchOption[]>>({});
+
+  const [discountPkr, setDiscountPkr] = useState<string>('0');
+  const [discountReason, setDiscountReason] = useState<string>('');
+  const [extraChargesPkr, setExtraChargesPkr] = useState<string>('0');
+  const [paymentMethod, setPaymentMethod] = useState<string>('Cash');
+  const [paidMode, setPaidMode] = useState<'full' | 'partial' | 'unpaid'>('full');
+  const [customPaidPkr, setCustomPaidPkr] = useState<string>('');
+  const [referenceNumber, setReferenceNumber] = useState<string>('');
+  const [notes, setNotes] = useState('');
+
+  const [loading, setLoading] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
+  const [showReviewModal, setShowReviewModal] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [idempotencyKey, setIdempotencyKey] = useState<string>(() => makeIdempotencyKey('pos'));
+
+  // Quick New Customer modal
+  const [showNewCustomer, setShowNewCustomer] = useState(false);
+  const [newCustName, setNewCustName] = useState('');
+  const [newCustPhone, setNewCustPhone] = useState('');
+  const [newCustAltPhone, setNewCustAltPhone] = useState('');
+  const [newCustCity, setNewCustCity] = useState('');
+  const [newCustEmail, setNewCustEmail] = useState('');
+  const [newCustAddress, setNewCustAddress] = useState('');
+  const [newCustNotes, setNewCustNotes] = useState('');
+  const [creatingCustomer, setCreatingCustomer] = useState(false);
+  const [customerPreview, setCustomerPreview] = useState<PosCustomerPreview | null>(null);
+
+  // Completed sale summary & optional invoice preview
+  const [completedSale, setCompletedSale] = useState<{
+    orderId: number;
+    invoiceId: number | null;
+    order: PrintableOrder;
+    items: PrintableOrderItem[];
+    paymentMethod: string;
+    showReceipt: boolean;
+  } | null>(null);
+
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const loadData = async () => {
+    setLoading(true);
+    try {
+      const [prodRes, catRes, custRes] = await Promise.all([
+        apiFetch<{ products: PosProduct[] }>('/api/pos/products'),
+        apiFetch<{ categories: PosCategory[] }>('/api/pos/categories'),
+        apiFetch<{ customers: PosCustomer[] }>('/api/customers?status=active&pageSize=200'),
+      ]);
+      setProducts(prodRes.products);
+      setCategories(catRes.categories);
+      setCustomers(custRes.customers);
+      if (!selectedCustomerId) {
+        const allowDefaultWalkIn =
+          (settings?.customerSelectionOptional ?? true) &&
+          (settings?.defaultWalkInCustomerEnabled ?? true);
+        if (allowDefaultWalkIn) {
+          const walkIn = custRes.customers.find((c) => c.isWalkIn) || custRes.customers[0];
+          if (walkIn) setSelectedCustomerId(walkIn.id);
+        }
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to load POS catalog');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadData();
+  }, []);
+
+  useEffect(() => {
+    const id = Number(selectedCustomerId);
+    const chosen = customers.find((c) => c.id === id);
+    if (!id || !chosen || chosen.isWalkIn) {
+      setCustomerPreview(null);
+      return;
+    }
+    let cancelled = false;
+    apiFetch<{
+      statsScope: 'store_wide' | 'seller_own';
+      summary: {
+        orderCount: number;
+        netPurchasesPaisa: number;
+        outstandingBalancePaisa: number;
+        lastPurchaseDate: string | null;
+      };
+      notes: Array<{ id: number; noteType: string; note: string; createdAt: string }>;
+    }>(`/api/customers/${id}`)
+      .then((res) => {
+        if (cancelled) return;
+        setCustomerPreview({
+          customerId: id,
+          statsScope: res.statsScope,
+          orderCount: res.summary.orderCount,
+          netPurchasesPaisa: res.summary.netPurchasesPaisa,
+          outstandingBalancePaisa: res.summary.outstandingBalancePaisa,
+          lastPurchaseDate: res.summary.lastPurchaseDate,
+          notes: (res.notes || []).slice(0, 2),
+        });
+      })
+      .catch(() => {
+        if (!cancelled) setCustomerPreview(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedCustomerId, customers]);
+
+  useEffect(() => {
+    const methods = settings?.paymentMethods;
+    if (methods?.length) {
+      setPaymentMethod(
+        settings?.defaultPaymentMethod && methods.includes(settings.defaultPaymentMethod)
+          ? settings.defaultPaymentMethod
+          : methods[0]
+      );
+    }
+  }, [settings]);
+
+  // Fast keyboard shortcut '/' to focus search input
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (e.key === '/' && tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const filteredProducts = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return products.filter((p) => {
+      if (categoryFilter !== 'all' && String(p.categoryId || '') !== categoryFilter) {
+        return false;
+      }
+      if (inStockOnly && p.availableQty <= 0) {
+        return false;
+      }
+      if (!q) return true;
+      return `${p.name} ${p.sku} ${p.barcode || ''} ${p.brand || ''}`.toLowerCase().includes(q);
+    });
+  }, [products, search, categoryFilter, inStockOnly]);
+
+  const filteredCustomers = useMemo(() => {
+    const q = customerSearch.trim().toLowerCase();
+    if (!q) return customers;
+    return customers.filter(
+      (c) =>
+        c.id === Number(selectedCustomerId) ||
+        `${c.customerCode || ''} ${c.name} ${c.phone || ''} ${c.city || ''}`
+          .toLowerCase()
+          .includes(q)
+    );
+  }, [customers, customerSearch, selectedCustomerId]);
+
+  const loadOwnerBatchesForProduct = (productId: number) => {
+    if (!isOwner) return;
+    apiFetch<{ batches: PosBatchOption[] }>(`/api/pos/products/${productId}/batches`)
+      .then((res) => {
+        setProductBatchesById((prev) => ({ ...prev, [productId]: res.batches || [] }));
+      })
+      .catch(() => {});
+  };
+
+  const addToCart = (product: PosProduct) => {
+    setError(null);
+    if (product.availableQty <= 0) {
+      setError(`"${product.name}" is out of stock.`);
+      return;
+    }
+    if (isOwner) {
+      loadOwnerBatchesForProduct(product.id);
+    }
+    setCart((prev) => {
+      const idx = prev.findIndex((c) => c.product.id === product.id);
+      if (idx >= 0) {
+        const existing = prev[idx];
+        if (existing.quantity + 1 > product.availableQty) {
+          setError(
+            `Only ${product.availableQty} ${product.unit}(s) of "${product.name}" available in stock.`
+          );
+          return prev;
+        }
+        const next = [...prev];
+        next[idx] = { ...existing, quantity: existing.quantity + 1 };
+        return next;
+      }
+      return [
+        ...prev,
+        {
+          product,
+          quantity: 1,
+          lineDiscountPkr: '0',
+          overrideSellingPricePkr: '',
+          selectedBatchId: null,
+        },
+      ];
+    });
+  };
+
+  const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter' && search.trim()) {
+      e.preventDefault();
+      const q = search.trim().toLowerCase();
+      const exact = products.find(
+        (p) => p.sku.toLowerCase() === q || (p.barcode && p.barcode.toLowerCase() === q)
+      );
+      if (exact) {
+        addToCart(exact);
+        setSearch('');
+      } else if (filteredProducts.length === 1) {
+        addToCart(filteredProducts[0]);
+        setSearch('');
+      }
+    }
+  };
+
+  const updateCartQty = (productId: number, nextQty: number) => {
+    setError(null);
+    if (nextQty <= 0) {
+      setCart((prev) => prev.filter((c) => c.product.id !== productId));
+      return;
+    }
+    setCart((prev) =>
+      prev.map((c) => {
+        if (c.product.id !== productId) return c;
+        if (nextQty > c.product.availableQty) {
+          setError(
+            `Maximum available stock for "${c.product.name}" is ${c.product.availableQty} ${c.product.unit}.`
+          );
+          return { ...c, quantity: c.product.availableQty };
+        }
+        return { ...c, quantity: nextQty };
+      })
+    );
+  };
+
+  const updateCartLineField = (
+    productId: number,
+    field: 'lineDiscountPkr' | 'overrideSellingPricePkr',
+    val: string
+  ) => {
+    setCart((prev) =>
+      prev.map((c) => (c.product.id === productId ? { ...c, [field]: val } : c))
+    );
+  };
+
+  const getEffectiveUnitPricePaisa = (line: CartLine) => {
+    if (canOverridePrice && line.overrideSellingPricePkr.trim() !== '') {
+      const parsed = Math.round(Number(line.overrideSellingPricePkr) * 100);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+    return line.product.sellingPricePaisa;
+  };
+
+  const getLineDiscountPaisa = (line: CartLine) => {
+    if (!canApplyDiscounts) return 0;
+    return Math.max(0, Math.round((Number(line.lineDiscountPkr) || 0) * 100));
+  };
+
+  const subtotalPaisa = useMemo(
+    () => cart.reduce((s, c) => s + getEffectiveUnitPricePaisa(c) * c.quantity, 0),
+    [cart, canOverridePrice]
+  );
+
+  const totalLineDiscountPaisa = useMemo(
+    () => cart.reduce((s, c) => s + getLineDiscountPaisa(c), 0),
+    [cart, canApplyDiscounts]
+  );
+
+  const orderDiscountPaisa = canApplyDiscounts
+    ? Math.max(0, Math.round((Number(discountPkr) || 0) * 100))
+    : 0;
+
+  const totalDiscountPaisa = totalLineDiscountPaisa + orderDiscountPaisa;
+  const extraChargesPaisa = Math.max(0, Math.round((Number(extraChargesPkr) || 0) * 100));
+  const grandTotalPaisa = Math.max(0, subtotalPaisa - totalDiscountPaisa + extraChargesPaisa);
+
+  const effectivePaidPaisa =
+    paidMode === 'full'
+      ? grandTotalPaisa
+      : paidMode === 'unpaid'
+      ? 0
+      : Math.min(grandTotalPaisa, Math.max(0, Math.round((Number(customPaidPkr) || 0) * 100)));
+
+  const remainingBalancePaisa = Math.max(0, grandTotalPaisa - effectivePaidPaisa);
+
+  const clearCart = () => {
+    setCart([]);
+    setDiscountPkr('0');
+    setDiscountReason('');
+    setExtraChargesPkr('0');
+    setPaidMode('full');
+    setCustomPaidPkr('');
+    setReferenceNumber('');
+    setNotes('');
+    setError(null);
+  };
+
+  const handleCreateCustomer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setCreatingCustomer(true);
+    try {
+      const res = await apiFetch<{ customer: PosCustomer }>('/api/customers', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: newCustName,
+          phone: newCustPhone.trim() || null,
+          alternatePhone: newCustAltPhone.trim() || null,
+          city: newCustCity.trim() || null,
+          email: newCustEmail.trim() || null,
+          address: newCustAddress.trim() || null,
+          notes: newCustNotes.trim() || null,
+        }),
+      });
+      setCustomers((prev) => [...prev, res.customer]);
+      setSelectedCustomerId(res.customer.id);
+      setNewCustName('');
+      setNewCustPhone('');
+      setNewCustAltPhone('');
+      setNewCustCity('');
+      setNewCustEmail('');
+      setNewCustAddress('');
+      setNewCustNotes('');
+      setShowNewCustomer(false);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to create customer');
+    } finally {
+      setCreatingCustomer(false);
+    }
+  };
+
+  const openCheckoutReview = () => {
+    setError(null);
+    if (cart.length === 0) {
+      setError('Add at least one product to the cart before completing the sale.');
+      return;
+    }
+    if (
+      (!settings?.customerSelectionOptional || !settings?.defaultWalkInCustomerEnabled) &&
+      !selectedCustomerId
+    ) {
+      setError('Customer selection is required by shop settings. Please select or add a customer.');
+      return;
+    }
+    for (const line of cart) {
+      const lineSub = getEffectiveUnitPricePaisa(line) * line.quantity;
+      const lineDisc = getLineDiscountPaisa(line);
+      if (lineDisc > lineSub) {
+        setError(`Line discount for "${line.product.name}" cannot exceed its line subtotal.`);
+        return;
+      }
+    }
+    if (totalDiscountPaisa > subtotalPaisa) {
+      setError('Total discount cannot exceed order subtotal.');
+      return;
+    }
+    if (!isOwner && totalDiscountPaisa > 0) {
+      const maxDisc = Math.floor((subtotalPaisa * sellerMaxDiscountPercent) / 100);
+      if (totalDiscountPaisa > maxDisc) {
+        setError(
+          sellerMaxDiscountPercent === 0
+            ? 'Discounts require Shop Owner authorization.'
+            : `Discount exceeds your ${sellerMaxDiscountPercent}% seller allowance.`
+        );
+        return;
+      }
+    }
+    setShowReviewModal(true);
+  };
+
+  const handleConfirmCheckout = async () => {
+    setError(null);
+    setSubmitting(true);
+    try {
+      const res = await apiFetch<{
+        order: {
+          id: number;
+          orderNumber: string;
+          invoiceNumber: string;
+          customerNameSnapshot?: string;
+          customerPhoneSnapshot?: string | null;
+          subtotalPaisa: number;
+          discountPaisa: number;
+          extraChargesPaisa: number;
+          grandTotalPaisa: number;
+          paidAmountPaisa: number;
+          paymentStatus: string;
+          createdAt: string;
+        };
+        invoice?: { id: number; invoiceNumber: string } | null;
+        items: PrintableOrderItem[];
+      }>('/api/pos/checkout', {
+        method: 'POST',
+        body: JSON.stringify({
+          idempotencyKey,
+          customerId: selectedCustomerId ? Number(selectedCustomerId) : undefined,
+          items: cart.map((c) => ({
+            productId: c.product.id,
+            quantity: c.quantity,
+            lineDiscountPkr: getLineDiscountPaisa(c) / 100,
+            ...(canOverridePrice &&
+            c.overrideSellingPricePkr.trim() !== '' &&
+            Number(c.overrideSellingPricePkr) > 0
+              ? { overrideSellingPricePkr: Number(c.overrideSellingPricePkr) }
+              : {}),
+            ...(isOwner && c.selectedBatchId ? { batchId: c.selectedBatchId } : {}),
+          })),
+          discountPkr: orderDiscountPaisa / 100,
+          discountReason: discountReason.trim() || null,
+          extraChargesPkr: extraChargesPaisa / 100,
+          paymentMethod,
+          paidAmountPkr: effectivePaidPaisa / 100,
+          referenceNumber: referenceNumber.trim() || null,
+          notes: notes.trim() || null,
+        }),
+      });
+
+      const cust = customers.find((c) => c.id === Number(selectedCustomerId));
+      setCompletedSale({
+        orderId: res.order.id,
+        invoiceId: res.invoice?.id ?? null,
+        order: {
+          orderNumber: res.order.orderNumber,
+          invoiceNumber: res.order.invoiceNumber,
+          customerName: res.order.customerNameSnapshot || cust?.name || 'Walk-in Customer',
+          customerPhone: res.order.customerPhoneSnapshot ?? cust?.phone ?? null,
+          sellerName: user?.fullName || 'Counter',
+          subtotalPaisa: res.order.subtotalPaisa,
+          discountPaisa: res.order.discountPaisa,
+          extraChargesPaisa: res.order.extraChargesPaisa,
+          grandTotalPaisa: res.order.grandTotalPaisa,
+          paidAmountPaisa: res.order.paidAmountPaisa,
+          paymentStatus: res.order.paymentStatus,
+          createdAt: res.order.createdAt,
+        },
+        items: res.items,
+        paymentMethod,
+        showReceipt: Boolean(settings?.autoPrintReceipt),
+      });
+
+      setShowReviewModal(false);
+      clearCart();
+      setIdempotencyKey(makeIdempotencyKey('pos'));
+      await loadData();
+    } catch (err: unknown) {
+      setShowReviewModal(false);
+      setError(err instanceof Error ? err.message : 'Checkout failed');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const selectedCustomerObj = customers.find((c) => c.id === Number(selectedCustomerId));
+
+  return (
+    <div className="space-y-4">
+      {error && (
+        <div className="no-print rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 flex items-center justify-between">
+          <span>{error}</span>
+          <button type="button" onClick={() => setError(null)} className="text-rose-700">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      <div className="no-print grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        {/* Product Catalog (Left 7 cols) */}
+        <div className="lg:col-span-7 space-y-4">
+          <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+            <div className="flex flex-col sm:flex-row gap-3">
+              <div className="relative flex-1">
+                <Search className="h-4 w-4 text-slate-400 absolute left-3 top-3" />
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  onKeyDown={handleSearchKeyDown}
+                  placeholder={
+                    settings?.posSearchMode === 'barcode_priority'
+                      ? 'Barcode scanner ready — scan SKU/barcode & press Enter to add...'
+                      : 'Scan barcode or search product name / SKU (Press / to focus, Enter to add)...'
+                  }
+                  className="w-full rounded-lg border border-slate-300 pl-9 pr-8 py-2.5 text-sm focus:border-blue-600 focus:outline-none"
+                />
+                {search && (
+                  <button
+                    type="button"
+                    onClick={() => setSearch('')}
+                    className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600"
+                    aria-label="Clear search"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                )}
+              </div>
+              <select
+                value={categoryFilter}
+                onChange={(e) => setCategoryFilter(e.target.value)}
+                className="rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-700 focus:border-blue-600 focus:outline-none"
+              >
+                <option value="all">All Categories</option>
+                {categories.map((c) => (
+                  <option key={c.id} value={String(c.id)}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+              <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={inStockOnly}
+                  onChange={(e) => setInStockOnly(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-slate-300 text-blue-700"
+                />
+                Hide out-of-stock products
+              </label>
+              <span className="font-mono tabular-nums">
+                {filteredProducts.length} active product(s)
+              </span>
+            </div>
+          </div>
+
+          {loading ? (
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+              {Array.from({ length: 6 }).map((_, i) => (
+                <div
+                  key={i}
+                  className="h-36 rounded-xl border border-slate-200 bg-white animate-pulse"
+                />
+              ))}
+            </div>
+          ) : filteredProducts.length === 0 ? (
+            <div className="rounded-xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-500">
+              No active products match your search or category filter.
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+              {filteredProducts.map((p) => {
+                const outOfStock = p.availableQty <= 0;
+                const lowStock = p.stockStatus === 'low';
+                const inCartLine = cart.find((c) => c.product.id === p.id);
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    disabled={outOfStock}
+                    onClick={() => addToCart(p)}
+                    className={`text-left rounded-xl border p-3 transition-colors flex flex-col justify-between min-h-[146px] ${
+                      outOfStock
+                        ? 'border-slate-200 bg-slate-100/70 opacity-60 cursor-not-allowed'
+                        : inCartLine
+                        ? 'border-blue-500 bg-blue-50/30 hover:bg-blue-50/50'
+                        : 'border-slate-200 bg-white hover:border-blue-500 hover:bg-blue-50/20'
+                    }`}
+                  >
+                    <div className="flex items-start gap-2.5">
+                      {p.imageUrl ? (
+                        <img
+                          src={p.imageUrl}
+                          alt={p.name}
+                          referrerPolicy="no-referrer"
+                          className="h-11 w-11 rounded-lg object-cover border border-slate-200 shrink-0"
+                        />
+                      ) : (
+                        <div className="h-11 w-11 rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center shrink-0">
+                          <Package className="h-5 w-5 text-slate-400" />
+                        </div>
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="text-sm font-semibold text-slate-900 line-clamp-2 leading-snug">
+                          {p.name}
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-500 truncate mt-0.5">
+                          {p.sku}
+                        </div>
+                        {p.categoryName && (
+                          <div className="text-[11px] text-slate-400 truncate">
+                            {p.categoryName}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="mt-3 pt-2 border-t border-slate-100 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-sm font-semibold text-blue-700 tabular-nums">
+                          {formatPKR(p.sellingPricePaisa)}
+                        </span>
+                        <span
+                          className={`text-xs font-mono tabular-nums ${
+                            outOfStock
+                              ? 'text-rose-700 font-semibold'
+                              : lowStock
+                              ? 'text-amber-700 font-semibold'
+                              : 'text-emerald-700'
+                          }`}
+                        >
+                          {outOfStock
+                            ? 'Out of stock'
+                            : `${p.availableQty} ${p.unit}${inCartLine ? ` (${inCartLine.quantity} in cart)` : ''}`}
+                        </span>
+                      </div>
+                      {((p.expiredQty || 0) > 0 || (p.quarantinedQty || 0) > 0) && (
+                        <div className="text-[10px] font-mono text-rose-700">
+                          Blocked: {p.expiredQty || 0} exp · {p.quarantinedQty || 0} quar
+                        </div>
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Cart & Checkout (Right 5 cols) */}
+        <div className="lg:col-span-5 rounded-xl border border-slate-200 bg-white p-4 sm:p-5 space-y-4 lg:sticky lg:top-20">
+          <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+            <div className="flex items-center gap-2">
+              <ShoppingCart className="h-4 w-4 text-blue-700" />
+              <h2 className="font-display text-base font-semibold text-slate-900">
+                Current Sale Cart
+              </h2>
+            </div>
+            <div className="flex items-center gap-3">
+              <span className="text-xs font-mono text-slate-500 tabular-nums">
+                {cart.reduce((s, c) => s + c.quantity, 0)} item(s)
+              </span>
+              {cart.length > 0 && (
+                <button
+                  type="button"
+                  onClick={clearCart}
+                  className="text-xs font-medium text-rose-700 hover:underline"
+                >
+                  Clear Cart
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Customer Selection & Quick Search */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between text-xs font-medium text-slate-600">
+              <span>Customer</span>
+              <button
+                type="button"
+                onClick={() => setShowNewCustomer(true)}
+                className="inline-flex items-center gap-1 text-blue-700 hover:underline"
+              >
+                <UserPlus className="h-3.5 w-3.5" />
+                Quick Add Customer
+              </button>
+            </div>
+            <input
+              type="text"
+              value={customerSearch}
+              onChange={(e) => setCustomerSearch(e.target.value)}
+              placeholder="Search customer by name, phone, code, or city..."
+              className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs focus:bg-white focus:border-blue-600 focus:outline-none"
+            />
+            <select
+              value={selectedCustomerId}
+              onChange={(e) =>
+                setSelectedCustomerId(e.target.value ? Number(e.target.value) : '')
+              }
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
+            >
+              {selectedCustomerId === '' && (
+                <option value="">-- Select Customer (Required) --</option>
+              )}
+              {filteredCustomers.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.customerCode ? `${c.customerCode} · ` : ''}
+                  {c.name}
+                  {c.phone ? ` (${c.phone})` : ''}
+                  {c.city ? ` — ${c.city}` : ''}
+                </option>
+              ))}
+            </select>
+
+            {selectedCustomerObj && !selectedCustomerObj.isWalkIn && (
+              <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-medium text-slate-800 truncate">
+                    {selectedCustomerObj.customerCode || `#${selectedCustomerObj.id}`}
+                    {selectedCustomerObj.city ? ` · ${selectedCustomerObj.city}` : ''}
+                  </div>
+                  {isOwner && onNavigate && (
+                    <button
+                      type="button"
+                      onClick={() => onNavigate(`/owner/customers/${selectedCustomerObj.id}`)}
+                      className="text-blue-700 hover:underline shrink-0 font-medium"
+                    >
+                      View Profile
+                    </button>
+                  )}
+                </div>
+                {customerPreview && customerPreview.customerId === selectedCustomerObj.id && (
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 font-mono tabular-nums">
+                      <span>
+                        {customerPreview.orderCount} order(s)
+                        {customerPreview.statsScope === 'seller_own' ? ' (your sales)' : ''}
+                      </span>
+                      <span
+                        className={
+                          customerPreview.outstandingBalancePaisa > 0
+                            ? 'text-amber-700 font-semibold'
+                            : 'text-slate-600'
+                        }
+                      >
+                        Due: {formatPKR(customerPreview.outstandingBalancePaisa)}
+                      </span>
+                      <span>Last: {formatDateKarachi(customerPreview.lastPurchaseDate)}</span>
+                    </div>
+                    {customerPreview.notes.length > 0 && (
+                      <div className="pt-1 border-t border-slate-200/80 space-y-0.5">
+                        {customerPreview.notes.map((n) => (
+                          <div key={n.id} className="text-[11px] text-slate-600 truncate">
+                            <span className="font-medium text-slate-700">Note:</span> {n.note}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Cart Items */}
+          <div className="max-h-72 overflow-y-auto divide-y divide-slate-100 border-y border-slate-100">
+            {cart.length === 0 ? (
+              <div className="py-8 text-center text-sm text-slate-400">
+                Tap products on the left or scan a barcode to start billing.
+              </div>
+            ) : (
+              cart.map((line) => {
+                const effUnitPrice = getEffectiveUnitPricePaisa(line);
+                const lineSub = effUnitPrice * line.quantity;
+                const lineDisc = getLineDiscountPaisa(line);
+                const lineNet = Math.max(0, lineSub - lineDisc);
+                return (
+                  <div key={line.product.id} className="py-2.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="text-sm font-medium text-slate-900 truncate">
+                          {line.product.name}
+                        </div>
+                        <div className="text-xs font-mono text-slate-500 tabular-nums">
+                          {formatPKR(effUnitPrice)} × {line.quantity}
+                          {lineDisc > 0 && (
+                            <span className="text-rose-700"> (-{formatPKR(lineDisc)})</span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => updateCartQty(line.product.id, line.quantity - 1)}
+                          className="h-8 w-8 rounded-lg border border-slate-200 flex items-center justify-center hover:bg-slate-100"
+                          aria-label="Decrease quantity"
+                        >
+                          <Minus className="h-3.5 w-3.5" />
+                        </button>
+                        <input
+                          type="number"
+                          min={1}
+                          max={line.product.availableQty}
+                          value={line.quantity}
+                          onChange={(e) =>
+                            updateCartQty(
+                              line.product.id,
+                              Math.max(1, Number(e.target.value) || 1)
+                            )
+                          }
+                          className="w-12 h-8 text-center font-mono text-sm border border-slate-200 rounded-lg tabular-nums"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => updateCartQty(line.product.id, line.quantity + 1)}
+                          className="h-8 w-8 rounded-lg border border-slate-200 flex items-center justify-center hover:bg-slate-100"
+                          aria-label="Increase quantity"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => updateCartQty(line.product.id, 0)}
+                          className="h-8 w-8 rounded-lg text-slate-400 hover:text-rose-600 flex items-center justify-center"
+                          aria-label="Remove item"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+
+                      <div className="w-24 text-right font-mono text-sm font-semibold tabular-nums shrink-0">
+                        {formatPKR(lineNet)}
+                      </div>
+                    </div>
+
+                    {(canApplyDiscounts || canOverridePrice) && (
+                      <div className="grid grid-cols-2 gap-2 pl-1">
+                        {canApplyDiscounts && (
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[11px] text-slate-500 whitespace-nowrap">
+                              Line Disc:
+                            </span>
+                            <input
+                              type="number"
+                              min={0}
+                              step="0.01"
+                              value={line.lineDiscountPkr}
+                              onChange={(e) =>
+                                updateCartLineField(
+                                  line.product.id,
+                                  'lineDiscountPkr',
+                                  e.target.value
+                                )
+                              }
+                              className="w-full rounded border border-slate-200 px-2 py-1 font-mono text-xs tabular-nums"
+                            />
+                          </div>
+                        )}
+                        {canOverridePrice && (
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[11px] text-slate-500 whitespace-nowrap">
+                              Rate (PKR):
+                            </span>
+                            <input
+                              type="number"
+                              min={1}
+                              step="0.01"
+                              placeholder={String(line.product.sellingPricePaisa / 100)}
+                              value={line.overrideSellingPricePkr}
+                              onChange={(e) =>
+                                updateCartLineField(
+                                  line.product.id,
+                                  'overrideSellingPricePkr',
+                                  e.target.value
+                                )
+                              }
+                              className="w-full rounded border border-slate-200 px-2 py-1 font-mono text-xs tabular-nums"
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {isOwner && (productBatchesById[line.product.id]?.length ?? 0) > 0 && (
+                      <div className="flex items-center gap-1.5 pl-1">
+                        <span className="text-[11px] text-slate-500 whitespace-nowrap">
+                          Batch (Owner):
+                        </span>
+                        <select
+                          value={line.selectedBatchId ?? ''}
+                          onChange={(e) => {
+                            const val = e.target.value ? Number(e.target.value) : null;
+                            setCart((prev) =>
+                              prev.map((c) =>
+                                c.product.id === line.product.id ? { ...c, selectedBatchId: val } : c
+                              )
+                            );
+                          }}
+                          className="w-full rounded border border-slate-200 bg-slate-50 px-2 py-1 font-mono text-[11px] text-slate-700"
+                        >
+                          <option value="">Auto FEFO (Earliest Expiry First)</option>
+                          {(productBatchesById[line.product.id] || []).map((b) => (
+                            <option key={b.id} value={b.id}>
+                              {b.batchNumber} · Qty: {b.remainingQuantity}
+                              {b.expiryDate ? ` · Exp: ${formatDateKarachi(b.expiryDate)}` : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {/* Discount & Extra Charges */}
+          <div className="grid grid-cols-2 gap-3">
+            {canApplyDiscounts ? (
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  Order Discount (PKR)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="0.01"
+                  value={discountPkr}
+                  onChange={(e) => setDiscountPkr(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-1.5 font-mono text-sm tabular-nums focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+            ) : (
+              <div>
+                <label className="block text-xs font-medium text-slate-500 mb-1">
+                  Discount Policy
+                </label>
+                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-500">
+                  Owner approval required
+                </div>
+              </div>
+            )}
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">
+                Extra Charges (PKR)
+              </label>
+              <input
+                type="number"
+                min={0}
+                step="0.01"
+                value={extraChargesPkr}
+                onChange={(e) => setExtraChargesPkr(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-1.5 font-mono text-sm tabular-nums focus:border-blue-600 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          {canApplyDiscounts && totalDiscountPaisa > 0 && (
+            <input
+              type="text"
+              value={discountReason}
+              onChange={(e) => setDiscountReason(e.target.value)}
+              placeholder="Discount reason (e.g. Loyalty discount, Seasonal offer)..."
+              className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs focus:border-blue-600 focus:outline-none"
+            />
+          )}
+
+          {/* Payment Method & Paid Amount */}
+          <div className="space-y-2.5 pt-1">
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  Payment Method
+                </label>
+                <select
+                  value={paymentMethod}
+                  onChange={(e) => setPaymentMethod(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
+                >
+                  {(settings?.paymentMethods || ['Cash', 'Bank Transfer', 'Digital Payment']).map(
+                    (m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    )
+                  )}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  Payment Settlement
+                </label>
+                <div className="flex rounded-lg border border-slate-200 p-0.5 bg-slate-100">
+                  {(['full', 'partial', 'unpaid'] as const).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setPaidMode(m)}
+                      className={`flex-1 py-1.5 text-xs font-medium rounded-md capitalize transition-colors ${
+                        paidMode === m ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                      }`}
+                    >
+                      {m}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {paidMode === 'partial' && (
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  Amount Received Now (PKR)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={grandTotalPaisa / 100}
+                  step="0.01"
+                  value={customPaidPkr}
+                  onChange={(e) => setCustomPaidPkr(e.target.value)}
+                  placeholder="Enter received PKR amount"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm tabular-nums focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {paidMode !== 'unpaid' && paymentMethod !== 'Cash' && (
+                <input
+                  type="text"
+                  value={referenceNumber}
+                  onChange={(e) => setReferenceNumber(e.target.value)}
+                  placeholder="Transaction / Slip Ref #"
+                  className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-mono focus:border-blue-600 focus:outline-none"
+                />
+              )}
+              <input
+                type="text"
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                placeholder="Optional order notes..."
+                className={`w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs focus:border-blue-600 focus:outline-none ${
+                  paidMode !== 'unpaid' && paymentMethod !== 'Cash' ? '' : 'sm:col-span-2'
+                }`}
+              />
+            </div>
+          </div>
+
+          {/* Totals Summary */}
+          <div className="rounded-lg bg-slate-50 border border-slate-200 p-3.5 space-y-1.5 text-sm">
+            <div className="flex justify-between text-slate-600">
+              <span>Subtotal</span>
+              <span className="font-mono tabular-nums">{formatPKR(subtotalPaisa)}</span>
+            </div>
+            {totalDiscountPaisa > 0 && (
+              <div className="flex justify-between text-rose-700">
+                <span>Total Discount</span>
+                <span className="font-mono tabular-nums">-{formatPKR(totalDiscountPaisa)}</span>
+              </div>
+            )}
+            {extraChargesPaisa > 0 && (
+              <div className="flex justify-between text-slate-600">
+                <span>Extra Charges</span>
+                <span className="font-mono tabular-nums">{formatPKR(extraChargesPaisa)}</span>
+              </div>
+            )}
+            <div className="flex justify-between text-base font-bold text-slate-900 pt-1.5 border-t border-slate-200">
+              <span>Grand Total</span>
+              <span className="font-mono tabular-nums text-blue-700">
+                {formatPKR(grandTotalPaisa)}
+              </span>
+            </div>
+            <div className="flex justify-between text-xs text-slate-500">
+              <span>Paid Now / Remaining Due</span>
+              <span className="font-mono tabular-nums">
+                {formatPKR(effectivePaidPaisa)} / {formatPKR(remainingBalancePaisa)}
+              </span>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={submitting || cart.length === 0}
+            onClick={openCheckoutReview}
+            className="w-full rounded-lg bg-blue-700 py-3 text-sm font-semibold text-white hover:bg-blue-800 disabled:opacity-50 transition-colors"
+          >
+            {submitting
+              ? 'Completing Sale...'
+              : `Review & Confirm Sale (${formatPKR(grandTotalPaisa)})`}
+          </button>
+        </div>
+      </div>
+
+      {/* Review Checkout Confirmation Modal */}
+      {showReviewModal && (
+        <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 space-y-4 shadow-xl">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <h3 className="font-display text-base font-semibold text-slate-900">
+                Confirm Sale Summary
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowReviewModal(false)}
+                className="text-slate-400 hover:text-slate-600"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2 text-sm">
+              <div className="flex justify-between">
+                <span className="text-slate-500">Customer</span>
+                <span className="font-medium text-slate-900">
+                  {selectedCustomerObj?.name || 'Walk-in Customer'}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">Cart Items</span>
+                <span className="font-mono tabular-nums">
+                  {cart.length} line(s) · {cart.reduce((s, c) => s + c.quantity, 0)} unit(s)
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">Subtotal</span>
+                <span className="font-mono tabular-nums">{formatPKR(subtotalPaisa)}</span>
+              </div>
+              {totalDiscountPaisa > 0 && (
+                <div className="flex justify-between text-rose-700">
+                  <span>Discount</span>
+                  <span className="font-mono tabular-nums">-{formatPKR(totalDiscountPaisa)}</span>
+                </div>
+              )}
+              {extraChargesPaisa > 0 && (
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Extra Charges</span>
+                  <span className="font-mono tabular-nums">{formatPKR(extraChargesPaisa)}</span>
+                </div>
+              )}
+              <div className="flex justify-between font-bold text-base border-t border-slate-200 pt-2">
+                <span>Grand Total</span>
+                <span className="font-mono tabular-nums text-blue-700">
+                  {formatPKR(grandTotalPaisa)}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">Payment Method</span>
+                <span>{effectivePaidPaisa > 0 ? paymentMethod : 'Unpaid / Credit'}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">Amount Received Now</span>
+                <span className="font-mono font-semibold text-emerald-700 tabular-nums">
+                  {formatPKR(effectivePaidPaisa)}
+                </span>
+              </div>
+              {remainingBalancePaisa > 0 && (
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Remaining Balance Due</span>
+                  <span className="font-mono font-semibold text-amber-700 tabular-nums">
+                    {formatPKR(remainingBalancePaisa)}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => setShowReviewModal(false)}
+                className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Back to Cart
+              </button>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={handleConfirmCheckout}
+                className="rounded-lg bg-blue-700 px-5 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
+              >
+                {submitting ? 'Processing...' : 'Complete Sale'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Add Customer Modal */}
+      {showNewCustomer && (
+        <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+          <form
+            onSubmit={handleCreateCustomer}
+            className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 space-y-3.5 shadow-lg"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-base font-semibold text-slate-900">
+                Add Customer Record
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowNewCustomer(false)}
+                className="text-slate-400 hover:text-slate-600"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Customer Name *
+              </label>
+              <input
+                type="text"
+                required
+                value={newCustName}
+                onChange={(e) => setNewCustName(e.target.value)}
+                placeholder="e.g. Ayesha Khan"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Phone Number
+                </label>
+                <input
+                  type="text"
+                  value={newCustPhone}
+                  onChange={(e) => setNewCustPhone(e.target.value)}
+                  placeholder="0300-1234567"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Alternate Phone
+                </label>
+                <input
+                  type="text"
+                  value={newCustAltPhone}
+                  onChange={(e) => setNewCustAltPhone(e.target.value)}
+                  placeholder="Optional"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+                />
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">City</label>
+                <input
+                  type="text"
+                  value={newCustCity}
+                  onChange={(e) => setNewCustCity(e.target.value)}
+                  placeholder="e.g. Lahore"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Email</label>
+                <input
+                  type="email"
+                  value={newCustEmail}
+                  onChange={(e) => setNewCustEmail(e.target.value)}
+                  placeholder="Optional"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Address</label>
+              <input
+                type="text"
+                value={newCustAddress}
+                onChange={(e) => setNewCustAddress(e.target.value)}
+                placeholder="Optional street / area"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Preference / Notes (optional)
+              </label>
+              <input
+                type="text"
+                value={newCustNotes}
+                onChange={(e) => setNewCustNotes(e.target.value)}
+                placeholder="Shade preferences or delivery note"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowNewCustomer(false)}
+                className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-medium text-slate-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={creatingCustomer}
+                className="rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white disabled:opacity-60"
+              >
+                {creatingCustomer ? 'Saving...' : 'Save Customer'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Post-Sale Confirmation Modal */}
+      {completedSale && (
+        <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/50 p-4 flex items-start justify-center">
+          <div className="w-full max-w-2xl rounded-xl border border-slate-200 bg-white p-6 my-6 shadow-xl space-y-5">
+            <div className="no-print flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-200">
+              <div className="flex items-center gap-2 text-emerald-700">
+                <CheckCircle2 className="h-5 w-5" />
+                <div>
+                  <div className="font-display text-base font-semibold text-slate-900">
+                    Sale Completed — {completedSale.order.orderNumber}
+                  </div>
+                  <div className="text-xs font-mono text-slate-500">
+                    Ref: {completedSale.order.invoiceNumber}
+                  </div>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {onNavigate && completedSale.invoiceId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const invId = completedSale.invoiceId;
+                      setCompletedSale(null);
+                      onNavigate(isOwner ? `/owner/invoices/${invId}` : `/seller/invoices/${invId}`);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100"
+                  >
+                    Open Invoice & PDF
+                  </button>
+                )}
+                {onNavigate && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetId = completedSale.orderId;
+                      setCompletedSale(null);
+                      onNavigate(
+                        isOwner ? `/owner/orders/${targetId}` : `/seller/orders/${targetId}`
+                      );
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    <Eye className="h-3.5 w-3.5" />
+                    View Order Details
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setCompletedSale(null)}
+                  className="rounded-lg bg-blue-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-blue-800"
+                >
+                  New Sale
+                </button>
+              </div>
+            </div>
+
+            <div className="no-print grid grid-cols-2 sm:grid-cols-4 gap-3 rounded-lg bg-slate-50 border border-slate-200 p-4 text-xs">
+              <div>
+                <div className="text-slate-500">Customer</div>
+                <div className="font-semibold text-slate-900 mt-0.5">
+                  {completedSale.order.customerName}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500">Grand Total</div>
+                <div className="font-mono font-semibold text-slate-900 mt-0.5 tabular-nums">
+                  {formatPKR(completedSale.order.grandTotalPaisa)}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500">Paid ({completedSale.paymentMethod})</div>
+                <div className="font-mono font-semibold text-emerald-700 mt-0.5 tabular-nums">
+                  {formatPKR(completedSale.order.paidAmountPaisa)}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500">Balance Due</div>
+                <div className="font-mono font-semibold text-amber-700 mt-0.5 tabular-nums">
+                  {formatPKR(
+                    Math.max(
+                      0,
+                      completedSale.order.grandTotalPaisa - completedSale.order.paidAmountPaisa
+                    )
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="no-print flex justify-between items-center">
+              <button
+                type="button"
+                onClick={() =>
+                  setCompletedSale((prev) =>
+                    prev ? { ...prev, showReceipt: !prev.showReceipt } : prev
+                  )
+                }
+                className="text-xs font-medium text-blue-700 hover:underline"
+              >
+                {completedSale.showReceipt ? 'Hide Receipt Preview' : 'Show Receipt / Print View'}
+              </button>
+            </div>
+
+            {completedSale.showReceipt && (
+              <SalesInvoicePrint
+                order={completedSale.order}
+                items={completedSale.items}
+                settings={settings}
+                paymentMethodLabel={completedSale.paymentMethod}
+              />
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

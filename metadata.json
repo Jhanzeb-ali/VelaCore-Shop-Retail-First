@@ -1,0 +1,6 @@
+{
+  "name": "VelaCore",
+  "description": "Production-oriented retail POS, inventory, sales, seller-authorized returns, and financial management system.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

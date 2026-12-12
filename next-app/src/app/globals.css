@@ -1,0 +1,5 @@
+@import "../../../src/index.css";
+@source "../**/*.{ts,tsx}";
+@source "../../../src/pages/**/*.{ts,tsx}";
+@source "../../../src/components/**/*.{ts,tsx}";
+@source "../../../src/context/**/*.{ts,tsx}";
