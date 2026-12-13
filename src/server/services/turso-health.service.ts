@@ -6,6 +6,12 @@ import {
   type TursoUrlMode,
 } from '../../db/turso.ts';
 import {
+  ALL_EXPECTED_SCHEMA_INDEXES,
+  ALL_EXPECTED_SCHEMA_TABLES,
+  EXPECTED_SCHEMA_VERSION,
+} from '../../db/sqlite-init.ts';
+import { checkTursoSchemaReadiness } from '../../db/turso-migrations.ts';
+import {
   initializeTursoFoundationSchema,
   inspectTursoFoundationSchema,
 } from '../../db/turso-schema.ts';
@@ -25,6 +31,14 @@ export interface TursoHealthCheckResult {
   foundationSchemaReady: boolean;
   existingFoundationTables: string[];
   missingFoundationTables: string[];
+  schemaReady: boolean;
+  schemaVersion: number | null;
+  expectedSchemaVersion: number;
+  schemaStatus: string | null;
+  existingSchemaTablesCount: number;
+  expectedSchemaTablesCount: number;
+  existingSchemaIndexesCount: number;
+  expectedSchemaIndexesCount: number;
   detail: string;
 }
 
@@ -65,6 +79,14 @@ export async function checkTursoHealth(options?: {
         'migration_metadata',
         'maintenance_job_runs',
       ],
+      schemaReady: false,
+      schemaVersion: null,
+      expectedSchemaVersion: EXPECTED_SCHEMA_VERSION,
+      schemaStatus: null,
+      existingSchemaTablesCount: 0,
+      expectedSchemaTablesCount: ALL_EXPECTED_SCHEMA_TABLES.length,
+      existingSchemaIndexesCount: 0,
+      expectedSchemaIndexesCount: ALL_EXPECTED_SCHEMA_INDEXES.length,
       detail:
         status.error ||
         'Turso credentials are not configured (TURSO_DATABASE_URL / TURSO_AUTH_TOKEN missing).',
@@ -78,6 +100,13 @@ export async function checkTursoHealth(options?: {
   let foundationSchemaReady = false;
   let existingFoundationTables: string[] = [];
   let missingFoundationTables: string[] = [];
+  let schemaReady = false;
+  let schemaVersion: number | null = null;
+  let schemaStatus: string | null = null;
+  let existingSchemaTablesCount = 0;
+  let expectedSchemaTablesCount = ALL_EXPECTED_SCHEMA_TABLES.length;
+  let existingSchemaIndexesCount = 0;
+  let expectedSchemaIndexesCount = ALL_EXPECTED_SCHEMA_INDEXES.length;
 
   try {
     const client = options?.clientOverride ?? getTursoClient();
@@ -103,7 +132,17 @@ export async function checkTursoHealth(options?: {
     existingFoundationTables = schemaInfo.existingTables;
     missingFoundationTables = schemaInfo.missingTables;
 
-    // 3. Non-destructive BEGIN IMMEDIATE write-tx readiness check (rolled back immediately)
+    // 3. Lightweight versioned schema readiness check (zero DDL)
+    const readiness = await checkTursoSchemaReadiness(client, { includeMissingDetails: false });
+    schemaReady = readiness.ready;
+    schemaVersion = readiness.recordedVersion;
+    schemaStatus = readiness.recordedStatus;
+    existingSchemaTablesCount = readiness.existingTablesCount;
+    expectedSchemaTablesCount = readiness.expectedTablesCount;
+    existingSchemaIndexesCount = readiness.existingIndexesCount;
+    expectedSchemaIndexesCount = readiness.expectedIndexesCount;
+
+    // 4. Non-destructive BEGIN IMMEDIATE write-tx readiness check (rolled back immediately)
     const tx = await client.transaction('write');
     try {
       const txRes = await tx.execute(
@@ -123,9 +162,12 @@ export async function checkTursoHealth(options?: {
     const healthy = queryCheckPassed && foreignKeysEnabled && transactionCheckPassed;
 
     const detail = healthy
-      ? foundationSchemaReady
-        ? 'Connected, foreign_keys=ON, write-transaction verified, and Phase B foundation schema ready.'
-        : `Connected and transaction verified; missing foundation table(s): ${missingFoundationTables.join(', ')}.`
+      ? schemaReady
+        ? `Connected, foreign_keys=ON, write-transaction verified, and schema v${schemaVersion} ready.`
+        : foundationSchemaReady
+          ? readiness.reason ||
+            'Connected and foundation tables ready; full business schema migration required.'
+          : `Connected and transaction verified; missing foundation table(s): ${missingFoundationTables.join(', ')}.`
       : 'Connected to Turso, but one or more compatibility checks did not pass.';
 
     return {
@@ -143,6 +185,14 @@ export async function checkTursoHealth(options?: {
       foundationSchemaReady,
       existingFoundationTables,
       missingFoundationTables,
+      schemaReady,
+      schemaVersion,
+      expectedSchemaVersion: EXPECTED_SCHEMA_VERSION,
+      schemaStatus,
+      existingSchemaTablesCount,
+      expectedSchemaTablesCount,
+      existingSchemaIndexesCount,
+      expectedSchemaIndexesCount,
       detail,
     };
   } catch (err) {
@@ -163,6 +213,14 @@ export async function checkTursoHealth(options?: {
       foundationSchemaReady,
       existingFoundationTables,
       missingFoundationTables,
+      schemaReady,
+      schemaVersion,
+      expectedSchemaVersion: EXPECTED_SCHEMA_VERSION,
+      schemaStatus,
+      existingSchemaTablesCount,
+      expectedSchemaTablesCount,
+      existingSchemaIndexesCount,
+      expectedSchemaIndexesCount,
       detail: `Turso target check failed: ${msg.slice(0, 200)}`,
     };
   }

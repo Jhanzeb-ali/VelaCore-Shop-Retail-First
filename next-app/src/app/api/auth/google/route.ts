@@ -1,7 +1,7 @@
 import type { NextRequest } from 'next/server';
 import { eq } from 'drizzle-orm';
 import { z } from 'zod';
-import { getRuntimeDb, getRuntimeTables } from '@velacore/db/runtime.ts';
+import { ensureRuntimeSchemaReady, getRuntimeDb, getRuntimeTables } from '@velacore/db/runtime.ts';
 import { writeAuditLog } from '@velacore/server/security.ts';
 import {
   getBearerToken,
@@ -30,6 +30,7 @@ const googleAuthBodySchema = z.object({
 
 export async function POST(req: NextRequest) {
   try {
+    await ensureRuntimeSchemaReady();
     const ipAddress = getClientIp(req);
 
     // Rate limit Google token verification attempts by IP

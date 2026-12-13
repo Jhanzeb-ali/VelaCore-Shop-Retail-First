@@ -6,21 +6,21 @@ import {
   requireTursoConfig,
 } from '../../db/turso.ts';
 import {
-  initializeTursoCompleteSchema,
   inspectTursoCompleteSchema,
   provisionCleanTursoDatabase,
 } from '../../db/sqlite-init.ts';
+import { runTursoSchemaMigrations } from '../../db/turso-migrations.ts';
 
 /**
- * VelaCore Phase C — Explicit Turso Schema Initialization & Clean DB Provisioning CLI
+ * VelaCore — Explicit Turso Schema Initialization & Clean DB Provisioning CLI
  *
  * Modes:
  * - Default (`npm run turso:init-schema`):
- *     Idempotently initializes Phase B foundation (4 tables) + Phase C business (48 tables)
- *     schema on `TURSO_DATABASE_URL` without touching existing data.
+ *     Acquires the schema migration lock and idempotently initializes foundation (4 tables)
+ *     + business (48 tables) schema on `TURSO_DATABASE_URL` without touching existing data.
  * - Clean empty target check (`--clean`):
  *     Explicitly verifies target business tables contain zero rows before initializing
- *     (for provisioning a brand-new empty Turso database; legacy PG test data is not migrated).
+ *     (for provisioning a brand-new empty Turso database).
  * - Inspect only (`--inspect`):
  *     Read-only inspection of foundation + business tables, indexes, and `PRAGMA foreign_keys`.
  */
@@ -99,14 +99,20 @@ async function main() {
       return;
     }
 
-    const inspection = await initializeTursoCompleteSchema(client);
+    const migration = await runTursoSchemaMigrations(client, {
+      holderLabel: `cli:init-turso-schema:${process.pid}`,
+    });
     console.log(
       JSON.stringify(
         {
           mode: 'idempotent_init',
           targetHost: config.targetHost,
           connectionMode: config.mode,
-          ...inspection,
+          applied: migration.applied,
+          noop: migration.noop,
+          schemaVersion: migration.schemaVersion,
+          versionKey: migration.versionKey,
+          readiness: migration.readiness,
         },
         null,
         2

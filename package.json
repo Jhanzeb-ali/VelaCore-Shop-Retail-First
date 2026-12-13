@@ -21,6 +21,8 @@
     "env:check": "tsx src/server/scripts/verify-production-env.ts",
     "r2:verify-live": "tsx src/server/scripts/verify-r2-live.ts",
     "maintenance:accounting-backfill": "tsx src/server/scripts/run-accounting-backfill.ts",
+    "turso:migrate": "tsx src/server/scripts/migrate-turso.ts",
+    "turso:migrate:status": "tsx src/server/scripts/migrate-turso.ts --status",
     "turso:init-schema": "tsx src/server/scripts/init-turso-schema.ts",
     "turso:verify-parity": "tsx src/server/scripts/verify-turso-schema-parity.ts"
   },

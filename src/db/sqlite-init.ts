@@ -1,13 +1,16 @@
-import type { Client } from '@libsql/client';
+import crypto from 'node:crypto';
+import type { Client, Transaction } from '@libsql/client';
 import {
   SQLITE_BUSINESS_DDL_STATEMENTS,
   SQLITE_EXPECTED_BUSINESS_INDEXES,
 } from './sqlite-ddl.ts';
 import { SQLITE_BUSINESS_TABLE_NAMES } from './sqlite-schema.ts';
 import {
+  TURSO_FOUNDATION_DDL_STATEMENTS,
   TURSO_FOUNDATION_TABLES,
   initializeTursoFoundationSchema,
   inspectTursoFoundationSchema,
+  nowUtcIso,
 } from './turso-schema.ts';
 
 export const TURSO_EXPECTED_FOUNDATION_INDEXES = [
@@ -20,6 +23,95 @@ export const TURSO_EXPECTED_FOUNDATION_INDEXES = [
   'maintenance_job_runs_run_key_uidx',
   'maintenance_job_runs_job_status_idx',
 ] as const;
+
+export const SCHEMA_MIGRATION_BATCH_KEY = 'velacore_schema';
+export const EXPECTED_SCHEMA_VERSION = 2;
+export const EXPECTED_SCHEMA_VERSION_KEY = 'v002_perf_indexes';
+
+export const ALL_EXPECTED_SCHEMA_TABLES: readonly string[] = [
+  ...TURSO_FOUNDATION_TABLES,
+  ...SQLITE_BUSINESS_TABLE_NAMES,
+];
+
+export const ALL_EXPECTED_SCHEMA_INDEXES: readonly string[] = [
+  ...TURSO_EXPECTED_FOUNDATION_INDEXES,
+  ...SQLITE_EXPECTED_BUSINESS_INDEXES,
+];
+
+export const EXPECTED_SCHEMA_DDL_CHECKSUM = crypto
+  .createHash('sha256')
+  .update([...TURSO_FOUNDATION_DDL_STATEMENTS, ...SQLITE_BUSINESS_DDL_STATEMENTS].join('\n;\n'))
+  .digest('hex');
+
+const DDL_BATCH_CHUNK_SIZE = 75;
+
+export async function executeBatchedDdl(
+  client: Client,
+  statements: readonly string[]
+): Promise<void> {
+  for (let i = 0; i < statements.length; i += DDL_BATCH_CHUNK_SIZE) {
+    const chunk = statements.slice(i, i + DDL_BATCH_CHUNK_SIZE);
+    if (chunk.length > 0) {
+      await client.batch([...chunk], 'write');
+    }
+  }
+}
+
+export async function recordSchemaVersionVerified(
+  executor: Pick<Client, 'execute'> | Pick<Transaction, 'execute'>,
+  options?: { attemptIncrement?: number; startedAt?: string }
+): Promise<void> {
+  const now = nowUtcIso();
+  const startedAt = options?.startedAt ?? now;
+  const inc = Math.max(0, Math.floor(options?.attemptIncrement ?? 1));
+
+  await executor.execute({
+    sql: `
+      INSERT INTO migration_metadata (
+        migration_batch_key,
+        table_name,
+        dependency_order,
+        status,
+        source_row_count,
+        migrated_row_count,
+        batch_size,
+        attempt_count,
+        target_checksum_sha256,
+        checksum_verified,
+        last_error,
+        started_at,
+        completed_at,
+        updated_at
+      )
+      VALUES (?, ?, ?, 'verified', ?, ?, 1, ?, ?, 1, NULL, ?, ?, ?)
+      ON CONFLICT(migration_batch_key, table_name) DO UPDATE SET
+        dependency_order = excluded.dependency_order,
+        status = 'verified',
+        source_row_count = excluded.source_row_count,
+        migrated_row_count = excluded.migrated_row_count,
+        attempt_count = migration_metadata.attempt_count + ?,
+        target_checksum_sha256 = excluded.target_checksum_sha256,
+        checksum_verified = 1,
+        last_error = NULL,
+        started_at = COALESCE(migration_metadata.started_at, excluded.started_at),
+        completed_at = excluded.completed_at,
+        updated_at = excluded.updated_at
+    `,
+    args: [
+      SCHEMA_MIGRATION_BATCH_KEY,
+      EXPECTED_SCHEMA_VERSION_KEY,
+      EXPECTED_SCHEMA_VERSION,
+      ALL_EXPECTED_SCHEMA_TABLES.length,
+      ALL_EXPECTED_SCHEMA_TABLES.length,
+      inc,
+      EXPECTED_SCHEMA_DDL_CHECKSUM,
+      startedAt,
+      now,
+      now,
+      inc,
+    ],
+  });
+}
 
 export class TursoSchemaInitializationError extends Error {
   readonly code: 'TURSO_SCHEMA_INCOMPLETE' | 'TURSO_DATABASE_NOT_EMPTY';
@@ -134,9 +226,7 @@ export async function initializeTursoBusinessSchema(
   client: Client
 ): Promise<TursoCompleteSchemaInspection> {
   await client.execute('PRAGMA foreign_keys = ON');
-  for (const statement of SQLITE_BUSINESS_DDL_STATEMENTS) {
-    await client.execute(statement);
-  }
+  await executeBatchedDdl(client, SQLITE_BUSINESS_DDL_STATEMENTS);
 
   const inspection = await inspectTursoCompleteSchema(client);
   if (!inspection.businessReady) {
@@ -156,9 +246,10 @@ export async function initializeTursoBusinessSchema(
 
 /**
  * Idempotently initializes the complete Turso schema:
- * - Phase B foundation tables (4)
- * - Phase C business tables (48)
+ * - Foundation tables (4)
+ * - Business tables (48)
  * - All constraints, foreign keys, unique indexes, and secondary indexes
+ * - Records verified schema version in `migration_metadata`
  *
  * Non-destructive and safe across repeated invocations.
  */
@@ -176,6 +267,7 @@ export async function initializeTursoCompleteSchema(
     );
   }
 
+  await recordSchemaVersionVerified(client);
   return inspection;
 }
 

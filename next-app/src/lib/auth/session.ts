@@ -1,4 +1,5 @@
 import type { NextRequest, NextResponse } from 'next/server';
+import { ensureRuntimeSchemaReady } from '@velacore/db/runtime.ts';
 import {
   createSessionRecord,
   generateSessionToken,
@@ -72,6 +73,7 @@ export async function resolveAuthFromRequest(
   req: NextRequest,
   options: { checkCsrf?: boolean; allowFirebaseBearer?: boolean } = {}
 ): Promise<AuthResolutionResult> {
+  await ensureRuntimeSchemaReady();
   const cookieToken = getSessionCookieToken(req);
   const bearerToken = getBearerToken(req);
 

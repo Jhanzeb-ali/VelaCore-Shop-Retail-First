@@ -4,11 +4,14 @@ import { sql, type SQL } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/libsql';
 import { sqliteBusinessSchema } from './sqlite-schema.ts';
 import {
+  TursoSchemaNotReadyError,
+  ensureTursoSchemaReadOnlyReady,
   getTursoClient,
   getTursoCompleteDb,
   tursoCompleteSchema,
   type TursoCompleteDatabase,
 } from './turso.ts';
+import { checkTursoSchemaReadiness } from './turso-migrations.ts';
 import {
   assertNoActiveTursoTransaction,
   withTursoImmediateTransaction,
@@ -38,6 +41,39 @@ export interface TursoExecutionContext {
 }
 
 const tursoContextStorage = new AsyncLocalStorage<TursoExecutionContext>();
+const verifiedScopedClients = new WeakSet<Client>();
+
+/**
+ * Verifies schema readiness using ONLY lightweight read queries (0 DDL).
+ * Warm connections execute 0 SQL statements.
+ */
+export async function ensureRuntimeSchemaReady(): Promise<void> {
+  const scoped = tursoContextStorage.getStore();
+  if (scoped) {
+    if (verifiedScopedClients.has(scoped.client)) {
+      return;
+    }
+    const readiness = await checkTursoSchemaReadiness(scoped.client, {
+      includeMissingDetails: true,
+    });
+    if (!readiness.ready) {
+      throw new TursoSchemaNotReadyError(
+        readiness.reason || 'Turso database schema is not ready.',
+        readiness
+      );
+    }
+    verifiedScopedClients.add(scoped.client);
+    return;
+  }
+
+  await ensureTursoSchemaReadOnlyReady();
+}
+
+export function invalidateScopedReadinessCache(client?: Client): void {
+  if (client) {
+    verifiedScopedClients.delete(client);
+  }
+}
 
 /**
  * Explicitly executes `fn` against a supplied Turso/libSQL connection & schema

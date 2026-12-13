@@ -128,8 +128,73 @@ function buildReturnConditions(
   return conds;
 }
 
-async function computePeriodHeadlineMetrics(
+interface PeriodHeadlineMetrics {
+  orderCount: number;
+  unitsSold: number;
+  grossSalesPaisa: number;
+  returnsPaisa: number;
+  returnCount: number;
+  returnedUnits: number;
+  netSalesPaisa: number;
+  paymentsReceivedPaisa: number;
+  averageOrderValuePaisa: number;
+  discountsPaisa: number;
+  totalRefundsPaidPaisa: number;
+  refundTransactionsCount: number;
+  grossCogsPaisa: number;
+  restockedCogsReversalPaisa: number;
+  damagedExpiredCostLossPaisa: number;
+  retainedCogsPaisa: number;
+  estimatedGrossProfitPaisa: number;
+}
+
+function finalizePeriodHeadlineMetrics(raw: {
+  orderCount: number;
+  grossSalesPaisa: number;
+  discountsPaisa: number;
+  grossCogsPaisa: number;
+  unitsSold: number;
+  returnCount: number;
+  returnsPaisa: number;
+  returnedUnits: number;
+  restockedCogsReversalPaisa: number;
+  damagedExpiredCostLossPaisa: number;
+  incomingPaisa: number;
+  reversedPaisa: number;
+  refundCount: number;
+  totalRefundsPaidPaisa: number;
+}): PeriodHeadlineMetrics {
+  const netSalesPaisa = raw.grossSalesPaisa - raw.returnsPaisa;
+  const paymentsReceivedPaisa = Math.max(0, raw.incomingPaisa - raw.reversedPaisa);
+  const totalRefundsPaidPaisa = raw.refundCount > 0 ? raw.totalRefundsPaidPaisa : 0;
+  const averageOrderValuePaisa = raw.orderCount > 0 ? Math.round(netSalesPaisa / raw.orderCount) : 0;
+  const retainedCogsPaisa = Math.max(0, raw.grossCogsPaisa - raw.restockedCogsReversalPaisa);
+  const estimatedGrossProfitPaisa = netSalesPaisa - retainedCogsPaisa;
+
+  return {
+    orderCount: raw.orderCount,
+    unitsSold: raw.unitsSold,
+    grossSalesPaisa: raw.grossSalesPaisa,
+    returnsPaisa: raw.returnsPaisa,
+    returnCount: raw.returnCount,
+    returnedUnits: raw.returnedUnits,
+    netSalesPaisa,
+    paymentsReceivedPaisa,
+    averageOrderValuePaisa,
+    discountsPaisa: raw.discountsPaisa,
+    totalRefundsPaidPaisa,
+    refundTransactionsCount: raw.refundCount,
+    grossCogsPaisa: raw.grossCogsPaisa,
+    restockedCogsReversalPaisa: raw.restockedCogsReversalPaisa,
+    damagedExpiredCostLossPaisa: raw.damagedExpiredCostLossPaisa,
+    retainedCogsPaisa,
+    estimatedGrossProfitPaisa,
+  };
+}
+
+async function computeCurrentAndPreviousHeadlineMetrics(
   bounds: DateRangeBounds,
+  prevBounds: DateRangeBounds,
   filters: {
     viewMode: AnalyticsViewMode;
     sellerId?: number;
@@ -137,21 +202,54 @@ async function computePeriodHeadlineMetrics(
     paymentMethod?: string;
     transactionStatus: 'all' | 'paid' | 'partial' | 'unpaid';
   }
-) {
+): Promise<{ currentPeriod: PeriodHeadlineMetrics; previousPeriod: PeriodHeadlineMetrics }> {
   const db = getRuntimeDb();
   const { orderItems, orders, payments, products, refunds, returnItems, returns } = getRuntimeTables();
-  const orderWhere = buildFilterSqlFragments(bounds, filters);
-  const returnWhere = buildReturnConditions(bounds, filters);
 
-  // Order & item aggregates
+  const spanBounds: DateRangeBounds = {
+    start: prevBounds.start,
+    end: bounds.end,
+    startYmd: prevBounds.startYmd,
+    endYmd: bounds.endYmd,
+    label: `${prevBounds.startYmd} to ${bounds.endYmd}`,
+  };
+
+  const orderWhere = buildFilterSqlFragments(spanBounds, filters);
+  const returnWhere = buildReturnConditions(spanBounds, filters);
+
+  const curOrderCond = gte(orders.soldAt, bounds.start);
+  const prevOrderCond = lte(orders.soldAt, prevBounds.end);
+
+  // Order & item aggregates across [prevBounds.start .. bounds.end]
   const orderSummaryPromise = filters.categoryId
     ? db
         .select({
-          orderCount: sql<number>`CAST(count(distinct ${orders.id}) AS INTEGER)`,
-          grossSalesPaisa: sqlCastInt(sql`coalesce(sum(${orderItems.netLineTotalPaisa}), 0)`),
-          discountsPaisa: sqlCastInt(sql`coalesce(sum(${orderItems.allocatedDiscountPaisa}), 0)`),
-          grossCogsPaisa: sqlCastInt(sql`coalesce(sum(${orderItems.totalCostSnapshotPaisa}), 0)`),
-          unitsSold: sqlCastInt(sql`coalesce(sum(${orderItems.quantity}), 0)`),
+          curOrderCount: sql<number>`CAST(count(distinct case when ${curOrderCond} then ${orders.id} else null end) AS INTEGER)`,
+          prevOrderCount: sql<number>`CAST(count(distinct case when ${prevOrderCond} then ${orders.id} else null end) AS INTEGER)`,
+          curGrossSalesPaisa: sqlCastInt(
+            sql`coalesce(sum(case when ${curOrderCond} then ${orderItems.netLineTotalPaisa} else 0 end), 0)`
+          ),
+          prevGrossSalesPaisa: sqlCastInt(
+            sql`coalesce(sum(case when ${prevOrderCond} then ${orderItems.netLineTotalPaisa} else 0 end), 0)`
+          ),
+          curDiscountsPaisa: sqlCastInt(
+            sql`coalesce(sum(case when ${curOrderCond} then ${orderItems.allocatedDiscountPaisa} else 0 end), 0)`
+          ),
+          prevDiscountsPaisa: sqlCastInt(
+            sql`coalesce(sum(case when ${prevOrderCond} then ${orderItems.allocatedDiscountPaisa} else 0 end), 0)`
+          ),
+          curGrossCogsPaisa: sqlCastInt(
+            sql`coalesce(sum(case when ${curOrderCond} then ${orderItems.totalCostSnapshotPaisa} else 0 end), 0)`
+          ),
+          prevGrossCogsPaisa: sqlCastInt(
+            sql`coalesce(sum(case when ${prevOrderCond} then ${orderItems.totalCostSnapshotPaisa} else 0 end), 0)`
+          ),
+          curUnitsSold: sqlCastInt(
+            sql`coalesce(sum(case when ${curOrderCond} then ${orderItems.quantity} else 0 end), 0)`
+          ),
+          prevUnitsSold: sqlCastInt(
+            sql`coalesce(sum(case when ${prevOrderCond} then ${orderItems.quantity} else 0 end), 0)`
+          ),
         })
         .from(orderItems)
         .innerJoin(orders, eq(orderItems.orderId, orders.id))
@@ -165,42 +263,89 @@ async function computePeriodHeadlineMetrics(
     : Promise.all([
         db
           .select({
-            orderCount: sqlCountAllInt(),
-            grossSalesPaisa: sqlCastInt(sql`coalesce(sum(${orders.grandTotalPaisa}), 0)`),
-            discountsPaisa: sqlCastInt(sql`coalesce(sum(${orders.discountPaisa}), 0)`),
+            curOrderCount: sqlCountFilterInt(curOrderCond),
+            prevOrderCount: sqlCountFilterInt(prevOrderCond),
+            curGrossSalesPaisa: sqlCastInt(
+              sql`coalesce(sum(case when ${curOrderCond} then ${orders.grandTotalPaisa} else 0 end), 0)`
+            ),
+            prevGrossSalesPaisa: sqlCastInt(
+              sql`coalesce(sum(case when ${prevOrderCond} then ${orders.grandTotalPaisa} else 0 end), 0)`
+            ),
+            curDiscountsPaisa: sqlCastInt(
+              sql`coalesce(sum(case when ${curOrderCond} then ${orders.discountPaisa} else 0 end), 0)`
+            ),
+            prevDiscountsPaisa: sqlCastInt(
+              sql`coalesce(sum(case when ${prevOrderCond} then ${orders.discountPaisa} else 0 end), 0)`
+            ),
           })
           .from(orders)
           .where(and(...orderWhere)),
         db
           .select({
-            grossCogsPaisa: sqlCastInt(sql`coalesce(sum(${orderItems.totalCostSnapshotPaisa}), 0)`),
-            unitsSold: sqlCastInt(sql`coalesce(sum(${orderItems.quantity}), 0)`),
+            curGrossCogsPaisa: sqlCastInt(
+              sql`coalesce(sum(case when ${curOrderCond} then ${orderItems.totalCostSnapshotPaisa} else 0 end), 0)`
+            ),
+            prevGrossCogsPaisa: sqlCastInt(
+              sql`coalesce(sum(case when ${prevOrderCond} then ${orderItems.totalCostSnapshotPaisa} else 0 end), 0)`
+            ),
+            curUnitsSold: sqlCastInt(
+              sql`coalesce(sum(case when ${curOrderCond} then ${orderItems.quantity} else 0 end), 0)`
+            ),
+            prevUnitsSold: sqlCastInt(
+              sql`coalesce(sum(case when ${prevOrderCond} then ${orderItems.quantity} else 0 end), 0)`
+            ),
           })
           .from(orderItems)
           .innerJoin(orders, eq(orderItems.orderId, orders.id))
           .where(and(...orderWhere)),
       ]).then(([oRows, iRows]) => [
         {
-          orderCount: oRows[0]?.orderCount ?? 0,
-          grossSalesPaisa: oRows[0]?.grossSalesPaisa ?? 0,
-          discountsPaisa: oRows[0]?.discountsPaisa ?? 0,
-          grossCogsPaisa: iRows[0]?.grossCogsPaisa ?? 0,
-          unitsSold: iRows[0]?.unitsSold ?? 0,
+          curOrderCount: oRows[0]?.curOrderCount ?? 0,
+          prevOrderCount: oRows[0]?.prevOrderCount ?? 0,
+          curGrossSalesPaisa: oRows[0]?.curGrossSalesPaisa ?? 0,
+          prevGrossSalesPaisa: oRows[0]?.prevGrossSalesPaisa ?? 0,
+          curDiscountsPaisa: oRows[0]?.curDiscountsPaisa ?? 0,
+          prevDiscountsPaisa: oRows[0]?.prevDiscountsPaisa ?? 0,
+          curGrossCogsPaisa: iRows[0]?.curGrossCogsPaisa ?? 0,
+          prevGrossCogsPaisa: iRows[0]?.prevGrossCogsPaisa ?? 0,
+          curUnitsSold: iRows[0]?.curUnitsSold ?? 0,
+          prevUnitsSold: iRows[0]?.prevUnitsSold ?? 0,
         },
       ]);
 
-  // Return & COGS reversal aggregates
+  const retDateCol = filters.viewMode === 'original_order' ? orders.soldAt : returns.createdAt;
+  const curRetCond = gte(retDateCol, bounds.start);
+  const prevRetCond = lte(retDateCol, prevBounds.end);
+
+  // Return & COGS reversal aggregates across [prevBounds.start .. bounds.end]
   const returnSummaryPromise = filters.categoryId
     ? db
         .select({
-          returnCount: sql<number>`CAST(count(distinct ${returns.id}) AS INTEGER)`,
-          returnsPaisa: sqlCastInt(sql`coalesce(sum(${returnItems.refundAmountPaisa}), 0)`),
-          returnedUnits: sqlCastInt(sql`coalesce(sum(${returnItems.quantity}), 0)`),
-          restockedCogsReversalPaisa: sqlCastInt(
-            sql`coalesce(sum(case when ${returnItems.disposition} = 'restock' then CAST(${returnItems.quantity} AS INTEGER) * CAST(${returnItems.unitPurchaseCostPaisa} AS INTEGER) else 0 end), 0)`
+          curReturnCount: sql<number>`CAST(count(distinct case when ${curRetCond} then ${returns.id} else null end) AS INTEGER)`,
+          prevReturnCount: sql<number>`CAST(count(distinct case when ${prevRetCond} then ${returns.id} else null end) AS INTEGER)`,
+          curReturnsPaisa: sqlCastInt(
+            sql`coalesce(sum(case when ${curRetCond} then ${returnItems.refundAmountPaisa} else 0 end), 0)`
           ),
-          damagedExpiredCostLossPaisa: sqlCastInt(
-            sql`coalesce(sum(case when ${returnItems.disposition} in ('damaged', 'expired') then CAST(${returnItems.quantity} AS INTEGER) * CAST(${returnItems.unitPurchaseCostPaisa} AS INTEGER) else 0 end), 0)`
+          prevReturnsPaisa: sqlCastInt(
+            sql`coalesce(sum(case when ${prevRetCond} then ${returnItems.refundAmountPaisa} else 0 end), 0)`
+          ),
+          curReturnedUnits: sqlCastInt(
+            sql`coalesce(sum(case when ${curRetCond} then ${returnItems.quantity} else 0 end), 0)`
+          ),
+          prevReturnedUnits: sqlCastInt(
+            sql`coalesce(sum(case when ${prevRetCond} then ${returnItems.quantity} else 0 end), 0)`
+          ),
+          curRestockedCogsReversalPaisa: sqlCastInt(
+            sql`coalesce(sum(case when ${curRetCond} and ${returnItems.disposition} = 'restock' then CAST(${returnItems.quantity} AS INTEGER) * CAST(${returnItems.unitPurchaseCostPaisa} AS INTEGER) else 0 end), 0)`
+          ),
+          prevRestockedCogsReversalPaisa: sqlCastInt(
+            sql`coalesce(sum(case when ${prevRetCond} and ${returnItems.disposition} = 'restock' then CAST(${returnItems.quantity} AS INTEGER) * CAST(${returnItems.unitPurchaseCostPaisa} AS INTEGER) else 0 end), 0)`
+          ),
+          curDamagedExpiredCostLossPaisa: sqlCastInt(
+            sql`coalesce(sum(case when ${curRetCond} and ${returnItems.disposition} in ('damaged', 'expired') then CAST(${returnItems.quantity} AS INTEGER) * CAST(${returnItems.unitPurchaseCostPaisa} AS INTEGER) else 0 end), 0)`
+          ),
+          prevDamagedExpiredCostLossPaisa: sqlCastInt(
+            sql`coalesce(sum(case when ${prevRetCond} and ${returnItems.disposition} in ('damaged', 'expired') then CAST(${returnItems.quantity} AS INTEGER) * CAST(${returnItems.unitPurchaseCostPaisa} AS INTEGER) else 0 end), 0)`
           ),
         })
         .from(returnItems)
@@ -217,20 +362,37 @@ async function computePeriodHeadlineMetrics(
     : Promise.all([
         db
           .select({
-            returnCount: sqlCountAllInt(),
-            returnsPaisa: sqlCastInt(sql`coalesce(sum(${returns.totalRefundPaisa}), 0)`),
+            curReturnCount: sqlCountFilterInt(curRetCond),
+            prevReturnCount: sqlCountFilterInt(prevRetCond),
+            curReturnsPaisa: sqlCastInt(
+              sql`coalesce(sum(case when ${curRetCond} then ${returns.totalRefundPaisa} else 0 end), 0)`
+            ),
+            prevReturnsPaisa: sqlCastInt(
+              sql`coalesce(sum(case when ${prevRetCond} then ${returns.totalRefundPaisa} else 0 end), 0)`
+            ),
           })
           .from(returns)
           .innerJoin(orders, eq(returns.orderId, orders.id))
           .where(and(...returnWhere)),
         db
           .select({
-            returnedUnits: sqlCastInt(sql`coalesce(sum(${returnItems.quantity}), 0)`),
-            restockedCogsReversalPaisa: sqlCastInt(
-              sql`coalesce(sum(case when ${returnItems.disposition} = 'restock' then CAST(${returnItems.quantity} AS INTEGER) * CAST(${returnItems.unitPurchaseCostPaisa} AS INTEGER) else 0 end), 0)`
+            curReturnedUnits: sqlCastInt(
+              sql`coalesce(sum(case when ${curRetCond} then ${returnItems.quantity} else 0 end), 0)`
             ),
-            damagedExpiredCostLossPaisa: sqlCastInt(
-              sql`coalesce(sum(case when ${returnItems.disposition} in ('damaged', 'expired') then CAST(${returnItems.quantity} AS INTEGER) * CAST(${returnItems.unitPurchaseCostPaisa} AS INTEGER) else 0 end), 0)`
+            prevReturnedUnits: sqlCastInt(
+              sql`coalesce(sum(case when ${prevRetCond} then ${returnItems.quantity} else 0 end), 0)`
+            ),
+            curRestockedCogsReversalPaisa: sqlCastInt(
+              sql`coalesce(sum(case when ${curRetCond} and ${returnItems.disposition} = 'restock' then CAST(${returnItems.quantity} AS INTEGER) * CAST(${returnItems.unitPurchaseCostPaisa} AS INTEGER) else 0 end), 0)`
+            ),
+            prevRestockedCogsReversalPaisa: sqlCastInt(
+              sql`coalesce(sum(case when ${prevRetCond} and ${returnItems.disposition} = 'restock' then CAST(${returnItems.quantity} AS INTEGER) * CAST(${returnItems.unitPurchaseCostPaisa} AS INTEGER) else 0 end), 0)`
+            ),
+            curDamagedExpiredCostLossPaisa: sqlCastInt(
+              sql`coalesce(sum(case when ${curRetCond} and ${returnItems.disposition} in ('damaged', 'expired') then CAST(${returnItems.quantity} AS INTEGER) * CAST(${returnItems.unitPurchaseCostPaisa} AS INTEGER) else 0 end), 0)`
+            ),
+            prevDamagedExpiredCostLossPaisa: sqlCastInt(
+              sql`coalesce(sum(case when ${prevRetCond} and ${returnItems.disposition} in ('damaged', 'expired') then CAST(${returnItems.quantity} AS INTEGER) * CAST(${returnItems.unitPurchaseCostPaisa} AS INTEGER) else 0 end), 0)`
             ),
           })
           .from(returnItems)
@@ -239,17 +401,22 @@ async function computePeriodHeadlineMetrics(
           .where(and(...returnWhere)),
       ]).then(([rRows, riRows]) => [
         {
-          returnCount: rRows[0]?.returnCount ?? 0,
-          returnsPaisa: rRows[0]?.returnsPaisa ?? 0,
-          returnedUnits: riRows[0]?.returnedUnits ?? 0,
-          restockedCogsReversalPaisa: riRows[0]?.restockedCogsReversalPaisa ?? 0,
-          damagedExpiredCostLossPaisa: riRows[0]?.damagedExpiredCostLossPaisa ?? 0,
+          curReturnCount: rRows[0]?.curReturnCount ?? 0,
+          prevReturnCount: rRows[0]?.prevReturnCount ?? 0,
+          curReturnsPaisa: rRows[0]?.curReturnsPaisa ?? 0,
+          prevReturnsPaisa: rRows[0]?.prevReturnsPaisa ?? 0,
+          curReturnedUnits: riRows[0]?.curReturnedUnits ?? 0,
+          prevReturnedUnits: riRows[0]?.prevReturnedUnits ?? 0,
+          curRestockedCogsReversalPaisa: riRows[0]?.curRestockedCogsReversalPaisa ?? 0,
+          prevRestockedCogsReversalPaisa: riRows[0]?.prevRestockedCogsReversalPaisa ?? 0,
+          curDamagedExpiredCostLossPaisa: riRows[0]?.curDamagedExpiredCostLossPaisa ?? 0,
+          prevDamagedExpiredCostLossPaisa: riRows[0]?.prevDamagedExpiredCostLossPaisa ?? 0,
         },
       ]);
 
-  // Actual customer payments received during period
+  // Actual customer payments received during [prevBounds.start .. bounds.end]
   const paymentWhere: SQL[] = [
-    gte(payments.receivedAt, bounds.start),
+    gte(payments.receivedAt, prevBounds.start),
     lte(payments.receivedAt, bounds.end),
     inArray(payments.transactionType, ['sale_payment', 'partial_payment', 'payment_reversal', 'adjustment']),
   ];
@@ -273,22 +440,32 @@ async function computePeriodHeadlineMetrics(
     );
   }
 
+  const curPayCond = gte(payments.receivedAt, bounds.start);
+  const prevPayCond = lte(payments.receivedAt, prevBounds.end);
+  const incomingPayCond = sql`(${payments.transactionType} in ('sale_payment', 'partial_payment') or (${payments.referenceType} = 'order' and ${payments.entryType} = 'adjustment'))`;
+
   const paymentSummaryPromise = db
     .select({
-      incomingPaisa: sqlCastInt(
-        sql`coalesce(sum(case when ${payments.transactionType} in ('sale_payment', 'partial_payment') or (${payments.referenceType} = 'order' and ${payments.entryType} = 'adjustment') then ${payments.amountPaisa} else 0 end), 0)`
+      curIncomingPaisa: sqlCastInt(
+        sql`coalesce(sum(case when ${curPayCond} and ${incomingPayCond} then ${payments.amountPaisa} else 0 end), 0)`
       ),
-      reversedPaisa: sqlCastInt(
-        sql`coalesce(sum(case when ${payments.transactionType} = 'payment_reversal' then ${payments.amountPaisa} else 0 end), 0)`
+      prevIncomingPaisa: sqlCastInt(
+        sql`coalesce(sum(case when ${prevPayCond} and ${incomingPayCond} then ${payments.amountPaisa} else 0 end), 0)`
+      ),
+      curReversedPaisa: sqlCastInt(
+        sql`coalesce(sum(case when ${curPayCond} and ${payments.transactionType} = 'payment_reversal' then ${payments.amountPaisa} else 0 end), 0)`
+      ),
+      prevReversedPaisa: sqlCastInt(
+        sql`coalesce(sum(case when ${prevPayCond} and ${payments.transactionType} = 'payment_reversal' then ${payments.amountPaisa} else 0 end), 0)`
       ),
     })
     .from(payments)
     .leftJoin(orders, eq(payments.orderId, orders.id))
     .where(and(...paymentWhere));
 
-  // Actual refunds paid out / credited during period
+  // Actual refunds paid out / credited during [prevBounds.start .. bounds.end]
   const refundWhere: SQL[] = [
-    gte(refunds.refundedAt, bounds.start),
+    gte(refunds.refundedAt, prevBounds.start),
     lte(refunds.refundedAt, bounds.end),
   ];
   if (filters.sellerId) {
@@ -309,10 +486,19 @@ async function computePeriodHeadlineMetrics(
     );
   }
 
+  const curRefCond = gte(refunds.refundedAt, bounds.start);
+  const prevRefCond = lte(refunds.refundedAt, prevBounds.end);
+
   const refundSummaryPromise = db
     .select({
-      refundCount: sqlCountAllInt(),
-      totalRefundsPaidPaisa: sqlCastInt(sql`coalesce(sum(${refunds.amountPaisa}), 0)`),
+      curRefundCount: sqlCountFilterInt(curRefCond),
+      prevRefundCount: sqlCountFilterInt(prevRefCond),
+      curTotalRefundsPaidPaisa: sqlCastInt(
+        sql`coalesce(sum(case when ${curRefCond} then ${refunds.amountPaisa} else 0 end), 0)`
+      ),
+      prevTotalRefundsPaidPaisa: sqlCastInt(
+        sql`coalesce(sum(case when ${prevRefCond} then ${refunds.amountPaisa} else 0 end), 0)`
+      ),
     })
     .from(refunds)
     .innerJoin(orders, eq(refunds.orderId, orders.id))
@@ -330,83 +516,111 @@ async function computePeriodHeadlineMetrics(
   const p = paymentSummaryRows[0];
   const rf = refundSummaryRows[0];
 
-  const orderCount = toInt(o?.orderCount);
-  const grossSalesPaisa = toInt(o?.grossSalesPaisa);
-  const discountsPaisa = toInt(o?.discountsPaisa);
-  const grossCogsPaisa = toInt(o?.grossCogsPaisa);
-  const unitsSold = toInt(o?.unitsSold);
-
-  const returnCount = toInt(r?.returnCount);
-  const returnsPaisa = toInt(r?.returnsPaisa);
-  const returnedUnits = toInt(r?.returnedUnits);
-  const restockedCogsReversalPaisa = toInt(r?.restockedCogsReversalPaisa);
-  const damagedExpiredCostLossPaisa = toInt(r?.damagedExpiredCostLossPaisa);
-
-  const netSalesPaisa = grossSalesPaisa - returnsPaisa;
-  const paymentsReceivedPaisa = Math.max(0, toInt(p?.incomingPaisa) - toInt(p?.reversedPaisa));
-  const totalRefundsPaidPaisa = toInt(rf?.refundCount) > 0 ? toInt(rf?.totalRefundsPaidPaisa) : 0;
-  const refundTransactionsCount = toInt(rf?.refundCount);
-  const averageOrderValuePaisa = orderCount > 0 ? Math.round(netSalesPaisa / orderCount) : 0;
-
-  const retainedCogsPaisa = Math.max(0, grossCogsPaisa - restockedCogsReversalPaisa);
-  const estimatedGrossProfitPaisa = netSalesPaisa - retainedCogsPaisa;
-
   return {
-    orderCount,
-    unitsSold,
-    grossSalesPaisa,
-    returnsPaisa,
-    returnCount,
-    returnedUnits,
-    netSalesPaisa,
-    paymentsReceivedPaisa,
-    averageOrderValuePaisa,
-    discountsPaisa,
-    totalRefundsPaidPaisa,
-    refundTransactionsCount,
-    grossCogsPaisa,
-    restockedCogsReversalPaisa,
-    damagedExpiredCostLossPaisa,
-    retainedCogsPaisa,
-    estimatedGrossProfitPaisa,
+    currentPeriod: finalizePeriodHeadlineMetrics({
+      orderCount: toInt(o?.curOrderCount),
+      grossSalesPaisa: toInt(o?.curGrossSalesPaisa),
+      discountsPaisa: toInt(o?.curDiscountsPaisa),
+      grossCogsPaisa: toInt(o?.curGrossCogsPaisa),
+      unitsSold: toInt(o?.curUnitsSold),
+      returnCount: toInt(r?.curReturnCount),
+      returnsPaisa: toInt(r?.curReturnsPaisa),
+      returnedUnits: toInt(r?.curReturnedUnits),
+      restockedCogsReversalPaisa: toInt(r?.curRestockedCogsReversalPaisa),
+      damagedExpiredCostLossPaisa: toInt(r?.curDamagedExpiredCostLossPaisa),
+      incomingPaisa: toInt(p?.curIncomingPaisa),
+      reversedPaisa: toInt(p?.curReversedPaisa),
+      refundCount: toInt(rf?.curRefundCount),
+      totalRefundsPaidPaisa: toInt(rf?.curTotalRefundsPaidPaisa),
+    }),
+    previousPeriod: finalizePeriodHeadlineMetrics({
+      orderCount: toInt(o?.prevOrderCount),
+      grossSalesPaisa: toInt(o?.prevGrossSalesPaisa),
+      discountsPaisa: toInt(o?.prevDiscountsPaisa),
+      grossCogsPaisa: toInt(o?.prevGrossCogsPaisa),
+      unitsSold: toInt(o?.prevUnitsSold),
+      returnCount: toInt(r?.prevReturnCount),
+      returnsPaisa: toInt(r?.prevReturnsPaisa),
+      returnedUnits: toInt(r?.prevReturnedUnits),
+      restockedCogsReversalPaisa: toInt(r?.prevRestockedCogsReversalPaisa),
+      damagedExpiredCostLossPaisa: toInt(r?.prevDamagedExpiredCostLossPaisa),
+      incomingPaisa: toInt(p?.prevIncomingPaisa),
+      reversedPaisa: toInt(p?.prevReversedPaisa),
+      refundCount: toInt(rf?.prevRefundCount),
+      totalRefundsPaidPaisa: toInt(rf?.prevTotalRefundsPaidPaisa),
+    }),
   };
+}
+
+async function computePeriodHeadlineMetrics(
+  bounds: DateRangeBounds,
+  filters: {
+    viewMode: AnalyticsViewMode;
+    sellerId?: number;
+    categoryId?: number;
+    paymentMethod?: string;
+    transactionStatus: 'all' | 'paid' | 'partial' | 'unpaid';
+  }
+): Promise<PeriodHeadlineMetrics> {
+  const { currentPeriod } = await computeCurrentAndPreviousHeadlineMetrics(bounds, bounds, filters);
+  return currentPeriod;
 }
 
 export async function getOwnerSummaryAnalytics(filters: OwnerAnalyticsFilters) {
   await ensureLegacyStockBatches();
   const db = getRuntimeDb();
-  const { categories, expenses, inventoryBalances, products, stockCounts, users } = getRuntimeTables();
+  const {
+    categories,
+    expenses,
+    inventoryBalances,
+    inventoryMovements,
+    products,
+    returns,
+    stockCounts,
+    users,
+  } = getRuntimeTables();
   const bounds = getDateRangeBounds(filters.preset, filters.start, filters.end);
   const prevBounds = getPreviousEquivalentBounds(bounds);
   const todayYmd = todayKarachiYmd();
   const plus30Ymd = shiftKarachiDays(todayYmd, 30);
+  const sevenDaysAgo = new Date(Date.now() - 7 * 86_400_000);
 
   const netOrdSql = sqlGreatestZero(sql`o.grand_total_paisa - o.returned_amount_paisa`);
   const effPaidSql = sqlGreatestZero(sql`o.paid_amount_paisa - coalesce(rf.refunded_out_paisa, 0)`);
   const balDueSql = sqlGreatestZero(sql`${netOrdSql} - ${effPaidSql}`);
 
+  const sellerCondSql = filters.sellerId ? sql`o.seller_id = ${filters.sellerId}` : null;
+  const catCondSql = filters.categoryId ? sql`p.category_id = ${filters.categoryId}` : null;
+
   const [
-    currentPeriod,
-    previousPeriod,
+    { currentPeriod, previousPeriod },
     outstandingRows,
-    activeProductsRows,
+    allActiveProductsRows,
     breakdownMap,
     batchHealthRows,
     pendingCountsRes,
     operatingExpenseRes,
-    alerts,
+    pendingRefundRows,
+    flaggedReturnRows,
+    unusualAdjRows,
     sellerOpts,
     categoryOpts,
   ] = await Promise.all([
-    computePeriodHeadlineMetrics(bounds, filters),
-    computePeriodHeadlineMetrics(prevBounds, filters),
-    // Live point-in-time outstanding customer balances across eligible completed orders
+    computeCurrentAndPreviousHeadlineMetrics(bounds, prevBounds, filters),
+    // Live point-in-time outstanding customer balances across eligible completed orders (shared for KPIs + shop-wide alert)
     executeRawRows(
       db,
       sql`
       SELECT
-        CAST(coalesce(sum(${balDueSql}), 0) AS INTEGER) AS outstanding_paisa,
-        CAST(count(*) FILTER (WHERE ${balDueSql} > 0) AS INTEGER) AS unpaid_orders_count
+        CAST(coalesce(sum(${balDueSql}), 0) AS INTEGER) AS all_outstanding_paisa,
+        CAST(count(*) FILTER (WHERE ${balDueSql} > 0) AS INTEGER) AS all_unpaid_orders_count
+        ${
+          sellerCondSql
+            ? sql`,
+        CAST(coalesce(sum(CASE WHEN ${sellerCondSql} THEN ${balDueSql} ELSE 0 END), 0) AS INTEGER) AS filtered_outstanding_paisa,
+        CAST(count(*) FILTER (WHERE ${sellerCondSql} AND ${balDueSql} > 0) AS INTEGER) AS filtered_unpaid_orders_count`
+            : sql``
+        }
       FROM orders o
       LEFT JOIN (
         SELECT order_id, CAST(coalesce(sum(amount_paisa), 0) AS INTEGER) AS refunded_out_paisa
@@ -415,13 +629,14 @@ export async function getOwnerSummaryAnalytics(filters: OwnerAnalyticsFilters) {
         GROUP BY order_id
       ) rf ON rf.order_id = o.id
       WHERE o.order_status = 'completed'
-      ${filters.sellerId ? sql`AND o.seller_id = ${filters.sellerId}` : sql``}
     `
     ),
-    // Active catalog products for saleable + WAC asset snapshot
+    // Single read of active catalog products shared between filtered KPIs and shop-wide stock alerts
     db
       .select({
         id: products.id,
+        name: products.name,
+        categoryId: products.categoryId,
         minStockLevel: products.minStockLevel,
         targetStockLevel: products.targetStockLevel,
         sellingPricePaisa: products.sellingPricePaisa,
@@ -432,29 +647,37 @@ export async function getOwnerSummaryAnalytics(filters: OwnerAnalyticsFilters) {
       })
       .from(products)
       .leftJoin(inventoryBalances, eq(products.id, inventoryBalances.productId))
-      .where(
-        and(
-          eq(products.status, 'active'),
-          filters.categoryId ? eq(products.categoryId, filters.categoryId) : undefined
-        )
-      ),
-    getProductStockBreakdownMap(),
+      .where(eq(products.status, 'active')),
+    getProductStockBreakdownMap(db, undefined, { skipEnsureLegacy: true }),
+    // Single scan of inventory_batches shared between filtered KPIs and shop-wide batch alerts
     executeRawRows(
       db,
       sql`
       SELECT
-        CAST(COUNT(*) FILTER (WHERE b.remaining_quantity > 0 AND b.status != 'written_off' AND b.expiry_date IS NOT NULL AND b.expiry_date < ${todayYmd}) AS INTEGER) AS expired_batches,
-        CAST(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status != 'written_off' AND b.expiry_date IS NOT NULL AND b.expiry_date < ${todayYmd} THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS expired_units,
+        CAST(COUNT(*) FILTER (WHERE b.remaining_quantity > 0 AND b.status != 'written_off' AND b.expiry_date IS NOT NULL AND b.expiry_date < ${todayYmd}) AS INTEGER) AS all_expired_batches,
+        CAST(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status != 'written_off' AND b.expiry_date IS NOT NULL AND b.expiry_date < ${todayYmd} THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS all_expired_units,
+        CAST(COUNT(*) FILTER (WHERE b.status = 'active' AND b.remaining_quantity > 0 AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus30Ymd}) AS INTEGER) AS all_exp30_batches,
+        CAST(COALESCE(SUM(CASE WHEN b.status = 'active' AND b.remaining_quantity > 0 AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus30Ymd} THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS all_exp30_units,
+        CAST(COALESCE(SUM(CASE WHEN b.status = 'quarantined' AND b.remaining_quantity > 0 THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS all_quarantined_units
+        ${
+          catCondSql
+            ? sql`,
+        CAST(COUNT(*) FILTER (WHERE ${catCondSql} AND b.remaining_quantity > 0 AND b.status != 'written_off' AND b.expiry_date IS NOT NULL AND b.expiry_date < ${todayYmd}) AS INTEGER) AS expired_batches,
+        CAST(COALESCE(SUM(CASE WHEN ${catCondSql} AND b.remaining_quantity > 0 AND b.status != 'written_off' AND b.expiry_date IS NOT NULL AND b.expiry_date < ${todayYmd} THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS expired_units,
+        CAST(COALESCE(SUM(CASE WHEN ${catCondSql} AND b.remaining_quantity > 0 AND b.status != 'written_off' AND b.expiry_date IS NOT NULL AND b.expiry_date < ${todayYmd} THEN CAST(b.remaining_quantity AS INTEGER) * CAST(b.unit_cost_snapshot_paisa AS INTEGER) ELSE 0 END), 0) AS INTEGER) AS expired_cost_paisa,
+        CAST(COUNT(*) FILTER (WHERE ${catCondSql} AND b.status = 'active' AND b.remaining_quantity > 0 AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus30Ymd}) AS INTEGER) AS exp30_batches,
+        CAST(COALESCE(SUM(CASE WHEN ${catCondSql} AND b.status = 'active' AND b.remaining_quantity > 0 AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus30Ymd} THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS exp30_units,
+        CAST(COALESCE(SUM(CASE WHEN ${catCondSql} AND b.status = 'active' AND b.remaining_quantity > 0 AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus30Ymd} THEN CAST(b.remaining_quantity AS INTEGER) * CAST(b.unit_cost_snapshot_paisa AS INTEGER) ELSE 0 END), 0) AS INTEGER) AS exp30_cost_paisa,
+        CAST(COALESCE(SUM(CASE WHEN ${catCondSql} AND b.status = 'quarantined' AND b.remaining_quantity > 0 THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS quarantined_units,
+        CAST(COALESCE(SUM(CASE WHEN ${catCondSql} AND b.status = 'quarantined' AND b.remaining_quantity > 0 THEN CAST(b.remaining_quantity AS INTEGER) * CAST(b.unit_cost_snapshot_paisa AS INTEGER) ELSE 0 END), 0) AS INTEGER) AS quarantined_cost_paisa`
+            : sql`,
         CAST(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status != 'written_off' AND b.expiry_date IS NOT NULL AND b.expiry_date < ${todayYmd} THEN CAST(b.remaining_quantity AS INTEGER) * CAST(b.unit_cost_snapshot_paisa AS INTEGER) ELSE 0 END), 0) AS INTEGER) AS expired_cost_paisa,
-        CAST(COUNT(*) FILTER (WHERE b.status = 'active' AND b.remaining_quantity > 0 AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus30Ymd}) AS INTEGER) AS exp30_batches,
-        CAST(COALESCE(SUM(CASE WHEN b.status = 'active' AND b.remaining_quantity > 0 AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus30Ymd} THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS exp30_units,
         CAST(COALESCE(SUM(CASE WHEN b.status = 'active' AND b.remaining_quantity > 0 AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus30Ymd} THEN CAST(b.remaining_quantity AS INTEGER) * CAST(b.unit_cost_snapshot_paisa AS INTEGER) ELSE 0 END), 0) AS INTEGER) AS exp30_cost_paisa,
-        CAST(COALESCE(SUM(CASE WHEN b.status = 'quarantined' AND b.remaining_quantity > 0 THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS quarantined_units,
-        CAST(COALESCE(SUM(CASE WHEN b.status = 'quarantined' AND b.remaining_quantity > 0 THEN CAST(b.remaining_quantity AS INTEGER) * CAST(b.unit_cost_snapshot_paisa AS INTEGER) ELSE 0 END), 0) AS INTEGER) AS quarantined_cost_paisa
+        CAST(COALESCE(SUM(CASE WHEN b.status = 'quarantined' AND b.remaining_quantity > 0 THEN CAST(b.remaining_quantity AS INTEGER) * CAST(b.unit_cost_snapshot_paisa AS INTEGER) ELSE 0 END), 0) AS INTEGER) AS quarantined_cost_paisa`
+        }
       FROM inventory_batches b
       INNER JOIN products p ON p.id = b.product_id
       WHERE p.status = 'active'
-      ${filters.categoryId ? sql`AND p.category_id = ${filters.categoryId}` : sql``}
     `
     ),
     db
@@ -475,7 +698,43 @@ export async function getOwnerSummaryAnalytics(filters: OwnerAnalyticsFilters) {
           lte(expenses.expenseDate, bounds.end)
         )
       ),
-    computeDashboardAlerts(),
+    // Alert-only queries (not duplicated above)
+    db
+      .select({
+        pendingCount: sqlCountAllInt(),
+        pendingAmountPaisa: sqlCastInt(
+          sql`coalesce(sum(${sqlGreatestZero(sql`${returns.totalRefundPaisa} - ${returns.refundedAmountPaisa}`)}), 0)`
+        ),
+      })
+      .from(returns)
+      .where(inArray(returns.refundStatus, ['pending', 'partial'])),
+    db
+      .select({
+        id: returns.id,
+        returnNumber: returns.returnNumber,
+        totalRefundPaisa: returns.totalRefundPaisa,
+        flagReason: returns.flagReason,
+      })
+      .from(returns)
+      .where(or(eq(returns.flaggedForReview, true), gte(returns.totalRefundPaisa, 1_000_000)))
+      .orderBy(desc(returns.createdAt))
+      .limit(5),
+    db
+      .select({
+        count: sqlCountAllInt(),
+        totalCostPaisa: sqlCastInt(sql`coalesce(sum(${inventoryMovements.totalCostPaisa}), 0)`),
+      })
+      .from(inventoryMovements)
+      .where(
+        and(
+          gte(inventoryMovements.createdAt, sevenDaysAgo),
+          inArray(inventoryMovements.movementType, ['damaged', 'expired', 'lost', 'stock_correction', 'manual_adjustment']),
+          or(
+            sql`abs(${inventoryMovements.quantityChange}) >= 10`,
+            gte(inventoryMovements.totalCostPaisa, 500_000)
+          )
+        )
+      ),
     db
       .select({
         id: users.id,
@@ -494,6 +753,10 @@ export async function getOwnerSummaryAnalytics(filters: OwnerAnalyticsFilters) {
       .orderBy(asc(categories.name)),
   ]);
 
+  const kpiProductsRows = filters.categoryId
+    ? allActiveProductsRows.filter((p) => p.categoryId === filters.categoryId)
+    : allActiveProductsRows;
+
   let totalSaleableUnits = 0;
   let totalOnHandUnits = 0;
   let lowStockCount = 0;
@@ -502,7 +765,7 @@ export async function getOwnerSummaryAnalytics(filters: OwnerAnalyticsFilters) {
   let inventoryCostBigInt = 0n;
   let inventoryRetailBigInt = 0n;
 
-  for (const p of activeProductsRows) {
+  for (const p of kpiProductsRows) {
     const onHand = Math.max(0, toInt(p.balanceQty ?? p.currentQty));
     const bd = breakdownMap.get(p.id);
     const saleable = bd ? bd.saleableQty : onHand;
@@ -524,13 +787,49 @@ export async function getOwnerSummaryAnalytics(filters: OwnerAnalyticsFilters) {
     }
   }
 
-  const outRow = outstandingRows[0] as { outstanding_paisa: unknown; unpaid_orders_count: unknown } | undefined;
+  const outRow = (outstandingRows[0] || {}) as Record<string, unknown>;
   const bh = (batchHealthRows[0] || {}) as Record<string, unknown>;
   const expRow = operatingExpenseRes[0];
 
-  const outstandingCustomerBalancesPaisa = toInt(outRow?.outstanding_paisa);
-  const unpaidOrdersCount = toInt(outRow?.unpaid_orders_count);
+  const outstandingCustomerBalancesPaisa = filters.sellerId
+    ? toInt(outRow.filtered_outstanding_paisa)
+    : toInt(outRow.all_outstanding_paisa);
+  const unpaidOrdersCount = filters.sellerId
+    ? toInt(outRow.filtered_unpaid_orders_count)
+    : toInt(outRow.all_unpaid_orders_count);
   const operatingExpensesPaisa = toInt(expRow?.operatingExpensesPaisa);
+  const pendingStockCountsCount = toInt(pendingCountsRes[0]?.count);
+
+  const expiredBatchesCount = filters.categoryId ? toInt(bh.expired_batches) : toInt(bh.all_expired_batches);
+  const expiredUnitsCount = filters.categoryId ? toInt(bh.expired_units) : toInt(bh.all_expired_units);
+  const expiringSoonBatchesCount = filters.categoryId ? toInt(bh.exp30_batches) : toInt(bh.all_exp30_batches);
+  const expiringSoonUnitsCount = filters.categoryId ? toInt(bh.exp30_units) : toInt(bh.all_exp30_units);
+  const quarantinedUnitsCount = filters.categoryId ? toInt(bh.quarantined_units) : toInt(bh.all_quarantined_units);
+
+  const alerts = buildDashboardAlertsFromSharedData({
+    activeProdRows: allActiveProductsRows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      qty: r.balanceQty ?? r.currentQty,
+      minStockLevel: r.minStockLevel,
+    })),
+    breakdownMap,
+    batchAlertRow: {
+      expired_batches: bh.all_expired_batches,
+      expired_units: bh.all_expired_units,
+      exp30_batches: bh.all_exp30_batches,
+      exp30_units: bh.all_exp30_units,
+      quarantined_units: bh.all_quarantined_units,
+    },
+    pendingStockCountsCount,
+    pendingRefundRow: pendingRefundRows[0],
+    flaggedReturnRows,
+    unusualAdjRow: unusualAdjRows[0],
+    unpaidRow: {
+      count: outRow.all_unpaid_orders_count,
+      total_paisa: outRow.all_outstanding_paisa,
+    },
+  });
 
   const comparisons: Record<string, PeriodComparison> = {
     grossSalesPaisa: computePeriodComparison(currentPeriod.grossSalesPaisa, previousPeriod.grossSalesPaisa),
@@ -583,20 +882,20 @@ export async function getOwnerSummaryAnalytics(filters: OwnerAnalyticsFilters) {
       lowStockCount,
       outOfStockCount,
       reorderNeededCount,
-      activeProductsCount: activeProductsRows.length,
+      activeProductsCount: kpiProductsRows.length,
       totalSaleableUnits,
       totalOnHandUnits,
       inventoryCostValuePaisa: Number(inventoryCostBigInt),
       inventoryRetailValuePaisa: Number(inventoryRetailBigInt),
-      expiredBatchesCount: toInt(bh.expired_batches),
-      expiredUnitsCount: toInt(bh.expired_units),
+      expiredBatchesCount,
+      expiredUnitsCount,
       expiredCostPaisa: toInt(bh.expired_cost_paisa),
-      expiringSoonBatchesCount: toInt(bh.exp30_batches),
-      expiringSoonUnitsCount: toInt(bh.exp30_units),
+      expiringSoonBatchesCount,
+      expiringSoonUnitsCount,
       expiringSoonCostPaisa: toInt(bh.exp30_cost_paisa),
-      quarantinedUnitsCount: toInt(bh.quarantined_units),
+      quarantinedUnitsCount,
       quarantinedCostPaisa: toInt(bh.quarantined_cost_paisa),
-      pendingStockCountsCount: toInt(pendingCountsRes[0]?.count),
+      pendingStockCountsCount,
       estimatedGrossProfitPaisa: currentPeriod.estimatedGrossProfitPaisa,
       retainedCogsPaisa: currentPeriod.retainedCogsPaisa,
       discountsPaisa: currentPeriod.discountsPaisa,
@@ -640,110 +939,26 @@ export async function getOwnerSummaryAnalytics(filters: OwnerAnalyticsFilters) {
   };
 }
 
-async function computeDashboardAlerts() {
-  await ensureLegacyStockBatches();
-  const db = getRuntimeDb();
-  const { inventoryBalances, inventoryMovements, products, returns, stockCounts } = getRuntimeTables();
-  const sevenDaysAgo = new Date(Date.now() - 7 * 86_400_000);
-  const todayYmd = todayKarachiYmd();
-  const plus30Ymd = shiftKarachiDays(todayYmd, 30);
-
-  const netOrdSql = sqlGreatestZero(sql`o.grand_total_paisa - o.returned_amount_paisa`);
-  const effPaidSql = sqlGreatestZero(sql`o.paid_amount_paisa - coalesce(rf.refunded_out_paisa, 0)`);
-  const balDueSql = sqlGreatestZero(sql`${netOrdSql} - ${effPaidSql}`);
-
-  const [
+function buildDashboardAlertsFromSharedData(input: {
+  activeProdRows: Array<{ id: number; name: string; qty: unknown; minStockLevel: number }>;
+  breakdownMap: Awaited<ReturnType<typeof getProductStockBreakdownMap>>;
+  batchAlertRow: Record<string, unknown>;
+  pendingStockCountsCount: number;
+  pendingRefundRow?: { pendingCount: unknown; pendingAmountPaisa: unknown };
+  flaggedReturnRows: Array<{ id: number; returnNumber: string; totalRefundPaisa: number; flagReason: string | null }>;
+  unusualAdjRow?: { count: unknown; totalCostPaisa: unknown };
+  unpaidRow?: { count: unknown; total_paisa: unknown };
+}) {
+  const {
     activeProdRows,
     breakdownMap,
-    batchAlertRows,
-    pendingCountsRes,
-    pendingRefundRows,
+    batchAlertRow: ba,
+    pendingStockCountsCount: pendCounts,
+    pendingRefundRow,
     flaggedReturnRows,
-    unusualAdjRows,
-    unpaidRows,
-  ] = await Promise.all([
-    db
-      .select({
-        id: products.id,
-        name: products.name,
-        qty: sql<number>`coalesce(${inventoryBalances.quantityOnHand}, ${products.currentQty})`,
-        minStockLevel: products.minStockLevel,
-      })
-      .from(products)
-      .leftJoin(inventoryBalances, eq(products.id, inventoryBalances.productId))
-      .where(eq(products.status, 'active')),
-    getProductStockBreakdownMap(),
-    executeRawRows(
-      db,
-      sql`
-      SELECT
-        CAST(COUNT(*) FILTER (WHERE b.remaining_quantity > 0 AND b.status != 'written_off' AND b.expiry_date IS NOT NULL AND b.expiry_date < ${todayYmd}) AS INTEGER) AS expired_batches,
-        CAST(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status != 'written_off' AND b.expiry_date IS NOT NULL AND b.expiry_date < ${todayYmd} THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS expired_units,
-        CAST(COUNT(*) FILTER (WHERE b.status = 'active' AND b.remaining_quantity > 0 AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus30Ymd}) AS INTEGER) AS exp30_batches,
-        CAST(COALESCE(SUM(CASE WHEN b.status = 'active' AND b.remaining_quantity > 0 AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus30Ymd} THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS exp30_units,
-        CAST(COALESCE(SUM(CASE WHEN b.status = 'quarantined' AND b.remaining_quantity > 0 THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS quarantined_units
-      FROM inventory_batches b
-      INNER JOIN products p ON p.id = b.product_id
-      WHERE p.status = 'active'
-    `
-    ),
-    db
-      .select({ count: sqlCountAllInt() })
-      .from(stockCounts)
-      .where(inArray(stockCounts.status, ['draft', 'in_progress'])),
-    db
-      .select({
-        pendingCount: sqlCountAllInt(),
-        pendingAmountPaisa: sqlCastInt(
-          sql`coalesce(sum(${sqlGreatestZero(sql`${returns.totalRefundPaisa} - ${returns.refundedAmountPaisa}`)}), 0)`
-        ),
-      })
-      .from(returns)
-      .where(inArray(returns.refundStatus, ['pending', 'partial'])),
-    db
-      .select({
-        id: returns.id,
-        returnNumber: returns.returnNumber,
-        totalRefundPaisa: returns.totalRefundPaisa,
-        flagReason: returns.flagReason,
-      })
-      .from(returns)
-      .where(or(eq(returns.flaggedForReview, true), gte(returns.totalRefundPaisa, 1_000_000)))
-      .orderBy(desc(returns.createdAt))
-      .limit(5),
-    db
-      .select({
-        count: sqlCountAllInt(),
-        totalCostPaisa: sqlCastInt(sql`coalesce(sum(${inventoryMovements.totalCostPaisa}), 0)`),
-      })
-      .from(inventoryMovements)
-      .where(
-        and(
-          gte(inventoryMovements.createdAt, sevenDaysAgo),
-          inArray(inventoryMovements.movementType, ['damaged', 'expired', 'lost', 'stock_correction', 'manual_adjustment']),
-          or(
-            sql`abs(${inventoryMovements.quantityChange}) >= 10`,
-            gte(inventoryMovements.totalCostPaisa, 500_000)
-          )
-        )
-      ),
-    executeRawRows(
-      db,
-      sql`
-      SELECT
-        CAST(count(*) FILTER (WHERE ${balDueSql} > 0) AS INTEGER) AS count,
-        CAST(coalesce(sum(${balDueSql}), 0) AS INTEGER) AS total_paisa
-      FROM orders o
-      LEFT JOIN (
-        SELECT order_id, CAST(coalesce(sum(amount_paisa), 0) AS INTEGER) AS refunded_out_paisa
-        FROM payments
-        WHERE transaction_type IN ('refund', 'store_credit')
-        GROUP BY order_id
-      ) rf ON rf.order_id = o.id
-      WHERE o.order_status = 'completed'
-    `
-    ),
-  ]);
+    unusualAdjRow,
+    unpaidRow,
+  } = input;
 
   const alerts: Array<{
     id: string;
@@ -766,7 +981,6 @@ async function computeDashboardAlerts() {
     .filter((r) => r.saleableQty > 0 && r.saleableQty <= r.minStockLevel)
     .sort((a, b) => a.saleableQty - b.saleableQty);
 
-  const ba = (batchAlertRows[0] || {}) as Record<string, unknown>;
   const expiredBatches = toInt(ba.expired_batches);
   const expiredUnits = toInt(ba.expired_units);
   if (expiredBatches > 0) {
@@ -838,7 +1052,6 @@ async function computeDashboardAlerts() {
     });
   }
 
-  const pendCounts = toInt(pendingCountsRes[0]?.count);
   if (pendCounts > 0) {
     alerts.push({
       id: 'pending-stock-counts',
@@ -851,8 +1064,8 @@ async function computeDashboardAlerts() {
     });
   }
 
-  const pendCount = toInt(pendingRefundRows[0]?.pendingCount);
-  const pendAmt = toInt(pendingRefundRows[0]?.pendingAmountPaisa);
+  const pendCount = toInt(pendingRefundRow?.pendingCount);
+  const pendAmt = toInt(pendingRefundRow?.pendingAmountPaisa);
   if (pendCount > 0 && pendAmt > 0) {
     alerts.push({
       id: 'pending-refunds',
@@ -880,20 +1093,19 @@ async function computeDashboardAlerts() {
     });
   }
 
-  const adjCount = toInt(unusualAdjRows[0]?.count);
+  const adjCount = toInt(unusualAdjRow?.count);
   if (adjCount > 0) {
     alerts.push({
       id: 'unusual-adjustments',
       severity: 'info',
       category: 'Stock Control',
       title: `${adjCount} notable stock adjustment / write-off(s) in last 7 days`,
-      detail: `Cost impact Rs. ${(toInt(unusualAdjRows[0]?.totalCostPaisa) / 100).toLocaleString('en-PK', { minimumFractionDigits: 2 })}`,
+      detail: `Cost impact Rs. ${(toInt(unusualAdjRow?.totalCostPaisa) / 100).toLocaleString('en-PK', { minimumFractionDigits: 2 })}`,
       actionPath: '/owner/inventory/movements',
       actionLabel: 'Audit Ledger',
     });
   }
 
-  const unpaidRow = unpaidRows[0] as { count: unknown; total_paisa: unknown } | undefined;
   const unpaidCount = toInt(unpaidRow?.count);
   const unpaidTotal = toInt(unpaidRow?.total_paisa);
   if (unpaidCount > 0 && unpaidTotal > 0) {
@@ -1894,7 +2106,7 @@ export async function getOwnerInventorySummary(filters: {
       .from(products)
       .leftJoin(inventoryBalances, eq(products.id, inventoryBalances.productId))
       .where(eq(products.status, 'active')),
-    getProductStockBreakdownMap(),
+    getProductStockBreakdownMap(db, undefined, { skipEnsureLegacy: true }),
     executeRawRows(
       db,
       sql`

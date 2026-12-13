@@ -1,6 +1,7 @@
 import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
-import { TursoConfigError } from '@velacore/db/turso.ts';
+import { ensureRuntimeSchemaReady } from '@velacore/db/runtime.ts';
+import { TursoConfigError, TursoSchemaNotReadyError } from '@velacore/db/turso.ts';
 import { sanitizePublicUser } from '@velacore/server/services/auth.service.ts';
 import type { AuthUser } from '@velacore/context/AuthContext.tsx';
 import { SESSION_COOKIE_NAME } from './cookies.ts';
@@ -20,6 +21,7 @@ export async function getServerAuthState(): Promise<ServerAuthState> {
   }
 
   try {
+    await ensureRuntimeSchemaReady();
     const sessionRow = await lookupActiveSessionByToken(token);
     if (!sessionRow || !sessionRow.isActive) {
       return { user: null, tursoError: null };
@@ -32,7 +34,7 @@ export async function getServerAuthState(): Promise<ServerAuthState> {
     };
     return { user, tursoError: null };
   } catch (err) {
-    if (err instanceof TursoConfigError) {
+    if (err instanceof TursoConfigError || err instanceof TursoSchemaNotReadyError) {
       return { user: null, tursoError: err.message };
     }
     throw err;

@@ -7,6 +7,10 @@ import {
   type TursoCompleteSchemaInspection,
 } from './sqlite-init.ts';
 import {
+  checkTursoSchemaReadiness,
+  type TursoSchemaReadiness,
+} from './turso-migrations.ts';
+import {
   initializeTursoFoundationSchema,
   tursoFoundationSchema,
 } from './turso-schema.ts';
@@ -61,6 +65,18 @@ export class TursoConfigError extends Error {
     this.name = 'TursoConfigError';
     this.code = code;
     this.statusCode = statusCode;
+  }
+}
+
+export class TursoSchemaNotReadyError extends Error {
+  readonly code = 'TURSO_SCHEMA_NOT_READY' as const;
+  readonly statusCode = 503;
+  readonly readiness?: TursoSchemaReadiness;
+
+  constructor(message: string, readiness?: TursoSchemaReadiness) {
+    super(message);
+    this.name = 'TursoSchemaNotReadyError';
+    this.readiness = readiness;
   }
 }
 
@@ -246,6 +262,9 @@ interface TursoSingletonState {
   foundationReady?: boolean;
   completeInitPromise?: Promise<TursoCompleteSchemaInspection>;
   completeInspection?: TursoCompleteSchemaInspection;
+  schemaReadiness?: TursoSchemaReadiness;
+  schemaReadinessCheckedAtMs?: number;
+  schemaReadinessPromise?: Promise<TursoSchemaReadiness>;
 }
 
 declare global {
@@ -371,14 +390,111 @@ export function getTursoClient(): Client {
   return client;
 }
 
+const SCHEMA_NEGATIVE_CACHE_TTL_MS = 5_000;
+
+function assertCachedSchemaNotExplicitlyFailed(state: TursoSingletonState): void {
+  if (state.schemaReadiness && !state.schemaReadiness.ready) {
+    throw new TursoSchemaNotReadyError(
+      state.schemaReadiness.reason ||
+        'Turso database schema is not ready. Run `npm run turso:migrate` before handling requests.',
+      state.schemaReadiness
+    );
+  }
+}
+
 export function getTursoDb(): TursoDatabase {
   getTursoClient();
-  return global._tursoSingleton!.completeDb;
+  const state = global._tursoSingleton!;
+  assertCachedSchemaNotExplicitlyFailed(state);
+  return state.completeDb;
 }
 
 export function getTursoCompleteDb(): TursoCompleteDatabase {
   getTursoClient();
-  return global._tursoSingleton!.completeDb;
+  const state = global._tursoSingleton!;
+  assertCachedSchemaNotExplicitlyFailed(state);
+  return state.completeDb;
+}
+
+/**
+ * Lightweight read-only startup/runtime readiness verification (2–3 read queries, zero DDL).
+ * Caches verified readiness on the singleton so subsequent checks execute 0 SQL queries.
+ */
+export async function verifyTursoStartupReadiness(options?: {
+  forceRefresh?: boolean;
+}): Promise<TursoSchemaReadiness> {
+  const client = getTursoClient();
+  const state = global._tursoSingleton!;
+
+  if (
+    !options?.forceRefresh &&
+    state.config.mode !== 'memory' &&
+    state.schemaReadiness?.ready
+  ) {
+    return state.schemaReadiness;
+  }
+
+  if (!state.schemaReadinessPromise) {
+    state.schemaReadinessPromise = (async () => {
+      await configureTursoClientPragmas(client, state.config.mode);
+      const readiness = await checkTursoSchemaReadiness(client, {
+        includeMissingDetails: true,
+      });
+      state.schemaReadiness = readiness;
+      state.schemaReadinessCheckedAtMs = Date.now();
+      return readiness;
+    })().finally(() => {
+      if (global._tursoSingleton === state) {
+        state.schemaReadinessPromise = undefined;
+      }
+    });
+  }
+
+  return state.schemaReadinessPromise;
+}
+
+/**
+ * Ensures the singleton Turso database schema is ready using ONLY read-only checks (never runs DDL).
+ * Throws `TursoConfigError` (503) if unconfigured or `TursoSchemaNotReadyError` (503) if schema
+ * version / required tables / required indexes are missing.
+ */
+export async function ensureTursoSchemaReadOnlyReady(): Promise<TursoSchemaReadiness> {
+  getTursoClient();
+  const state = global._tursoSingleton!;
+
+  if (state.config.mode !== 'memory' && state.schemaReadiness?.ready) {
+    return state.schemaReadiness;
+  }
+
+  if (
+    state.schemaReadiness &&
+    !state.schemaReadiness.ready &&
+    Date.now() - (state.schemaReadinessCheckedAtMs ?? 0) < SCHEMA_NEGATIVE_CACHE_TTL_MS
+  ) {
+    throw new TursoSchemaNotReadyError(
+      state.schemaReadiness.reason ||
+        'Turso database schema is not ready. Run `npm run turso:migrate` before handling requests.',
+      state.schemaReadiness
+    );
+  }
+
+  const readiness = await verifyTursoStartupReadiness({ forceRefresh: true });
+  if (!readiness.ready) {
+    throw new TursoSchemaNotReadyError(
+      readiness.reason ||
+        'Turso database schema is not ready. Run `npm run turso:migrate` before handling requests.',
+      readiness
+    );
+  }
+
+  return readiness;
+}
+
+export function invalidateTursoReadinessCache(): void {
+  if (global._tursoSingleton) {
+    global._tursoSingleton.schemaReadiness = undefined;
+    global._tursoSingleton.schemaReadinessCheckedAtMs = undefined;
+  }
 }
 
 export async function ensureTursoFoundationReady(): Promise<{
@@ -431,6 +547,8 @@ export async function ensureTursoCompleteSchemaReady(): Promise<{
       const inspection = await initializeTursoCompleteSchema(client);
       state.foundationReady = inspection.foundationReady;
       state.completeInspection = inspection;
+      state.schemaReadiness = undefined;
+      state.schemaReadinessCheckedAtMs = undefined;
       return inspection;
     })().finally(() => {
       if (global._tursoSingleton === state) {

@@ -52,7 +52,7 @@ describe('Turso SQLite Business Schema & DDL Integrity', () => {
 
     assert.equal(totalColumns, 729);
     assert.equal(totalForeignKeys, 106);
-    assert.equal(totalIndexesAndUniques, 168);
+    assert.equal(totalIndexesAndUniques, 173);
 
     // Explicitly verify special non-autoincrement vs autoincrement primary keys
     assert.deepEqual(byTable.get('auth_rate_limits')?.primaryKeyColumns, ['key']);

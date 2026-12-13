@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from 'next/server';
-import { TursoConfigError } from '@velacore/db/turso.ts';
+import { TursoConfigError, TursoSchemaNotReadyError } from '@velacore/db/turso.ts';
 
 const DEFAULT_MAX_JSON_BYTES = 1024 * 1024; // 1 MB for auth JSON payloads
 
@@ -111,7 +111,7 @@ export function handleNextAuthRouteError(
   code = 'INTERNAL_ERROR',
   fallbackMessage = 'Authentication request failed'
 ): NextResponse {
-  if (error instanceof TursoConfigError) {
+  if (error instanceof TursoConfigError || error instanceof TursoSchemaNotReadyError) {
     return safeJsonError(error.statusCode, error.code, error.message);
   }
   console.error(logLabel, error);

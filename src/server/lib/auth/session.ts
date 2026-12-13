@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { and, desc, eq, gt, isNull, ne } from 'drizzle-orm';
+import { and, desc, eq, gt, isNull, lte, ne } from 'drizzle-orm';
 import {
   getRuntimeDb,
   getRuntimeTables,
@@ -8,6 +8,29 @@ import {
 
 export const SESSION_DURATION_MS = 1000 * 60 * 60 * 12; // 12 hours default
 const ACTIVITY_TOUCH_INTERVAL_MS = 1000 * 60 * 5; // 5 minutes
+const ACTIVITY_TOUCH_COALESCE_MS = 10_000;
+const MAX_TOUCH_SNAPSHOTS = 2_000;
+
+const inFlightActivityTouches = new Map<string, Promise<void>>();
+const recentTouchSnapshots = new Map<
+  string,
+  { observedLastActivityMs: number; touchedAtMs: number }
+>();
+
+export function resetSessionTouchCache() {
+  inFlightActivityTouches.clear();
+  recentTouchSnapshots.clear();
+}
+
+function recordTouchSnapshot(tokenHash: string, observedLastActivityMs: number, touchedAtMs: number) {
+  if (recentTouchSnapshots.size >= MAX_TOUCH_SNAPSHOTS) {
+    const firstKey = recentTouchSnapshots.keys().next().value;
+    if (firstKey !== undefined) {
+      recentTouchSnapshots.delete(firstKey);
+    }
+  }
+  recentTouchSnapshots.set(tokenHash, { observedLastActivityMs, touchedAtMs });
+}
 
 export function generateSessionToken(): string {
   return crypto.randomBytes(32).toString('base64url');
@@ -100,18 +123,53 @@ export async function lookupActiveSessionByToken(rawToken: string) {
   if (rows.length === 0) return null;
 
   const row = rows[0];
-  if (now.getTime() - row.sessionLastActivityAt.getTime() > ACTIVITY_TOUCH_INTERVAL_MS) {
-    await db
-      .update(sessions)
-      .set({ lastActivityAt: now })
-      .where(eq(sessions.id, row.sessionId))
-      .catch(() => {});
+  const observedLastActivityMs = row.sessionLastActivityAt.getTime();
+  const nowMs = now.getTime();
+
+  if (nowMs - observedLastActivityMs > ACTIVITY_TOUCH_INTERVAL_MS) {
+    const recent = recentTouchSnapshots.get(tokenHash);
+    const recentlyTouchedSameState =
+      recent !== undefined &&
+      recent.observedLastActivityMs === observedLastActivityMs &&
+      nowMs - recent.touchedAtMs < ACTIVITY_TOUCH_COALESCE_MS;
+
+    if (!recentlyTouchedSameState) {
+      const existingTouch = inFlightActivityTouches.get(tokenHash);
+      if (existingTouch) {
+        await existingTouch;
+      } else {
+        const staleBefore = new Date(nowMs - ACTIVITY_TOUCH_INTERVAL_MS);
+        const touchPromise = (async () => {
+          await db
+            .update(sessions)
+            .set({ lastActivityAt: now })
+            .where(
+              and(
+                eq(sessions.id, row.sessionId),
+                isNull(sessions.revokedAt),
+                gt(sessions.expiresAt, now),
+                lte(sessions.lastActivityAt, staleBefore)
+              )
+            )
+            .catch(() => {});
+          recordTouchSnapshot(tokenHash, observedLastActivityMs, nowMs);
+        })().finally(() => {
+          if (inFlightActivityTouches.get(tokenHash) === touchPromise) {
+            inFlightActivityTouches.delete(tokenHash);
+          }
+        });
+        inFlightActivityTouches.set(tokenHash, touchPromise);
+        await touchPromise;
+      }
+    }
   }
 
   return { ...row, tokenHash };
 }
 
 export async function revokeSessionByHash(tokenHash: string): Promise<void> {
+  inFlightActivityTouches.delete(tokenHash);
+  recentTouchSnapshots.delete(tokenHash);
   const db = getRuntimeDb();
   const { sessions } = getRuntimeTables();
   await db

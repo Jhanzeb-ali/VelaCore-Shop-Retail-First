@@ -14,12 +14,14 @@ export async function GET() {
     const firebaseAdminReady = getApps().length > 0;
     const firebaseCredentialConfigured = isFirebaseAdminCredentialConfigured();
 
-    const healthy = !tursoHealth.configured || tursoHealth.healthy;
-    const status = tursoHealth.configured
-      ? tursoHealth.healthy
-        ? 'ok'
-        : 'unhealthy'
-      : 'unconfigured';
+    const dbReady = !tursoHealth.configured || (tursoHealth.healthy && tursoHealth.schemaReady);
+    const status = !tursoHealth.configured
+      ? 'unconfigured'
+      : !tursoHealth.healthy
+        ? 'unhealthy'
+        : !tursoHealth.schemaReady
+          ? 'schema_not_ready'
+          : 'ok';
 
     return NextResponse.json(
       {
@@ -37,6 +39,10 @@ export async function GET() {
           foreignKeysEnabled: tursoHealth.foreignKeysEnabled,
           transactionCheckPassed: tursoHealth.transactionCheckPassed,
           foundationSchemaReady: tursoHealth.foundationSchemaReady,
+          schemaReady: tursoHealth.schemaReady,
+          schemaVersion: tursoHealth.schemaVersion,
+          expectedSchemaVersion: tursoHealth.expectedSchemaVersion,
+          schemaStatus: tursoHealth.schemaStatus,
         },
         storage: {
           provider: 'Cloudflare R2',
@@ -48,7 +54,7 @@ export async function GET() {
           credentialConfigured: firebaseCredentialConfigured,
         },
       },
-      { status: healthy ? 200 : 503 }
+      { status: dbReady ? 200 : 503 }
     );
   } catch (error) {
     console.error('Next.js /api/health error:', error);

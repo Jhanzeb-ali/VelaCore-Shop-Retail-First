@@ -14,6 +14,7 @@ import {
 } from '../../db/dialect.ts';
 import {
   executeRawRows,
+  getRawTursoTx,
   getRuntimeDb,
   getRuntimeTables,
   getRuntimeTursoClient,
@@ -139,82 +140,235 @@ export function resolvePaymentCashAccountCode(paymentMethod: string | null | und
   return '1000';
 }
 
-const seededTursoClients = new WeakSet<object>();
+let seededTursoClients = new WeakSet<object>();
+const inFlightAccountingSeed = new WeakMap<object, Promise<void>>();
 
-export async function ensureAccountingDefaults(runner?: QueryRunner): Promise<void> {
+export function invalidateAccountingDefaultsCache(client?: object): void {
+  if (client) {
+    seededTursoClients.delete(client);
+  } else {
+    seededTursoClients = new WeakSet<object>();
+  }
+}
+
+const EXPECTED_COA_CODES_SQL = SYSTEM_CHART_OF_ACCOUNTS.map((a) => sql`${a.code}`);
+const EXPECTED_CAT_NORMS_SQL = DEFAULT_EXPENSE_CATEGORIES.map((c) => sql`${normalizeNameKey(c.name)}`);
+
+async function seedMissingAccountingDefaultsInExecutor(
+  txExec: QueryRunner,
+  checkUnlinked: boolean
+): Promise<void> {
   const { chartOfAccounts, expenseCategories, expenses } = getRuntimeTables();
-  const exec = runner ?? getRuntimeDb();
-  const tursoClient = getRuntimeTursoClient();
 
-  if (seededTursoClients.has(tursoClient)) {
-    const check = await exec.select({ id: chartOfAccounts.id }).from(chartOfAccounts).limit(1);
-    const catCheck = await exec.select({ id: expenseCategories.id }).from(expenseCategories).limit(1);
-    if (check.length > 0 && catCheck.length > 0) return;
-  }
+  let existingAccounts = await txExec
+    .select({
+      id: chartOfAccounts.id,
+      code: chartOfAccounts.code,
+      normalizedName: chartOfAccounts.normalizedName,
+    })
+    .from(chartOfAccounts);
 
-  for (const acc of SYSTEM_CHART_OF_ACCOUNTS) {
-    await exec
+  const existingCodeSet = new Set(existingAccounts.map((a) => a.code));
+  const existingNameSet = new Set(existingAccounts.map((a) => a.normalizedName));
+
+  const missingAccounts = SYSTEM_CHART_OF_ACCOUNTS.filter(
+    (acc) => !existingCodeSet.has(acc.code) && !existingNameSet.has(normalizeNameKey(acc.name))
+  );
+
+  if (missingAccounts.length > 0) {
+    await txExec
       .insert(chartOfAccounts)
-      .values({
-        code: acc.code,
-        name: acc.name,
-        normalizedName: normalizeNameKey(acc.name),
-        accountType: acc.accountType,
-        subType: acc.subType,
-        normalBalance: acc.normalBalance,
-        description: acc.description,
-        isSystem: true,
-        isActive: true,
+      .values(
+        missingAccounts.map((acc) => ({
+          code: acc.code,
+          name: acc.name,
+          normalizedName: normalizeNameKey(acc.name),
+          accountType: acc.accountType,
+          subType: acc.subType,
+          normalBalance: acc.normalBalance,
+          description: acc.description,
+          isSystem: true,
+          isActive: true,
+        }))
+      )
+      .onConflictDoNothing();
+
+    existingAccounts = await txExec
+      .select({
+        id: chartOfAccounts.id,
+        code: chartOfAccounts.code,
+        normalizedName: chartOfAccounts.normalizedName,
       })
-      .onConflictDoNothing({ target: chartOfAccounts.code });
+      .from(chartOfAccounts);
   }
 
-  const allAccounts = await exec.select().from(chartOfAccounts);
-  const byCode = new Map(allAccounts.map((a) => [a.code, a]));
+  const byCode = new Map(existingAccounts.map((a) => [a.code, a]));
+
+  let existingCats = await txExec
+    .select({
+      id: expenseCategories.id,
+      normalizedName: expenseCategories.normalizedName,
+      accountId: expenseCategories.accountId,
+    })
+    .from(expenseCategories);
+
+  const existingCatNormSet = new Set(existingCats.map((c) => c.normalizedName));
+  const missingCatRows: Array<{
+    name: string;
+    normalizedName: string;
+    accountId: number;
+    description: string;
+    isDefault: boolean;
+    status: string;
+  }> = [];
 
   for (const cat of DEFAULT_EXPENSE_CATEGORIES) {
+    const norm = normalizeNameKey(cat.name);
+    if (existingCatNormSet.has(norm)) continue;
     const account = byCode.get(cat.accountCode) || byCode.get('5990');
     if (!account) continue;
-    await exec
-      .insert(expenseCategories)
-      .values({
-        name: cat.name,
-        normalizedName: normalizeNameKey(cat.name),
-        accountId: account.id,
-        description: cat.description,
-        isDefault: true,
-        status: 'active',
-      })
-      .onConflictDoNothing({ target: expenseCategories.normalizedName });
+    missingCatRows.push({
+      name: cat.name,
+      normalizedName: norm,
+      accountId: account.id,
+      description: cat.description,
+      isDefault: true,
+      status: 'active',
+    });
   }
 
-  // Link any legacy expenses missing categoryId / accountId
-  const allCats = await exec.select().from(expenseCategories);
-  const catByNorm = new Map(allCats.map((c) => [c.normalizedName, c]));
-  const fallbackCat = catByNorm.get('other') || allCats[0];
-  if (fallbackCat) {
-    const unlinked = await exec
-      .select({ id: expenses.id, category: expenses.category, paidStatus: expenses.paidStatus, status: expenses.status, amountPaisa: expenses.amountPaisa, paidAmountPaisa: expenses.paidAmountPaisa })
-      .from(expenses)
-      .where(sql`${expenses.categoryId} IS NULL OR ${expenses.accountId} IS NULL`);
+  if (missingCatRows.length > 0) {
+    await txExec
+      .insert(expenseCategories)
+      .values(missingCatRows)
+      .onConflictDoNothing();
 
-    for (const exp of unlinked) {
-      const matched = catByNorm.get(normalizeNameKey(exp.category)) || fallbackCat;
-      await exec
-        .update(expenses)
-        .set({
-          categoryId: matched.id,
-          accountId: matched.accountId,
-          paidAmountPaisa:
-            exp.status === 'posted' && exp.paidStatus === 'paid' && exp.paidAmountPaisa === 0
-              ? exp.amountPaisa
-              : exp.paidAmountPaisa,
+    existingCats = await txExec
+      .select({
+        id: expenseCategories.id,
+        normalizedName: expenseCategories.normalizedName,
+        accountId: expenseCategories.accountId,
+      })
+      .from(expenseCategories);
+  }
+
+  if (checkUnlinked && existingCats.length > 0) {
+    const catByNorm = new Map(existingCats.map((c) => [c.normalizedName, c]));
+    const fallbackCat = catByNorm.get('other') || existingCats[0];
+    if (fallbackCat) {
+      const unlinked = await txExec
+        .select({
+          id: expenses.id,
+          category: expenses.category,
+          paidStatus: expenses.paidStatus,
+          status: expenses.status,
+          amountPaisa: expenses.amountPaisa,
+          paidAmountPaisa: expenses.paidAmountPaisa,
         })
-        .where(eq(expenses.id, exp.id));
+        .from(expenses)
+        .where(sql`${expenses.categoryId} IS NULL OR ${expenses.accountId} IS NULL`);
+
+      for (const exp of unlinked) {
+        const matched = catByNorm.get(normalizeNameKey(exp.category)) || fallbackCat;
+        await txExec
+          .update(expenses)
+          .set({
+            categoryId: matched.id,
+            accountId: matched.accountId,
+            paidAmountPaisa:
+              exp.status === 'posted' && exp.paidStatus === 'paid' && exp.paidAmountPaisa === 0
+                ? exp.amountPaisa
+                : exp.paidAmountPaisa,
+          })
+          .where(eq(expenses.id, exp.id));
+      }
     }
   }
+}
 
-  seededTursoClients.add(tursoClient);
+async function checkDefaultsStatusInExecutor(exec: QueryRunner): Promise<{
+  alreadySeeded: boolean;
+  hasUnlinked: boolean;
+}> {
+  const rows = await executeRawRows<{
+    coa_cnt: number;
+    cat_cnt: number;
+    has_unlinked: number;
+  }>(
+    exec,
+    sql`
+      SELECT
+        (SELECT COUNT(*) FROM chart_of_accounts WHERE code IN (${sql.join(EXPECTED_COA_CODES_SQL, sql`, `)})) AS coa_cnt,
+        (SELECT COUNT(*) FROM expense_categories WHERE normalized_name IN (${sql.join(EXPECTED_CAT_NORMS_SQL, sql`, `)})) AS cat_cnt,
+        EXISTS(SELECT 1 FROM expenses WHERE category_id IS NULL OR account_id IS NULL) AS has_unlinked
+    `
+  );
+  const row = rows[0];
+  const coaCnt = Number(row?.coa_cnt ?? 0);
+  const catCnt = Number(row?.cat_cnt ?? 0);
+  const hasUnlinked = Number(row?.has_unlinked ?? 0) === 1;
+  return {
+    alreadySeeded:
+      coaCnt === SYSTEM_CHART_OF_ACCOUNTS.length &&
+      catCnt === DEFAULT_EXPENSE_CATEGORIES.length &&
+      !hasUnlinked,
+    hasUnlinked,
+  };
+}
+
+export async function ensureAccountingDefaults(
+  runner?: QueryRunner,
+  options?: { forceRecheck?: boolean }
+): Promise<void> {
+  const tursoClient = getRuntimeTursoClient();
+
+  if (!options?.forceRecheck && seededTursoClients.has(tursoClient)) {
+    return;
+  }
+
+  const inExistingTx = Boolean(runner || getRawTursoTx());
+  if (inExistingTx) {
+    const exec = runner ?? getRuntimeDb();
+    const status = await checkDefaultsStatusInExecutor(exec);
+    if (status.alreadySeeded) {
+      return;
+    }
+    await seedMissingAccountingDefaultsInExecutor(exec, status.hasUnlinked);
+    return;
+  }
+
+  const existingInFlight = inFlightAccountingSeed.get(tursoClient);
+  if (existingInFlight) {
+    await existingInFlight;
+    return;
+  }
+
+  const seedPromise = (async () => {
+    const exec = getRuntimeDb();
+    const status = await checkDefaultsStatusInExecutor(exec);
+    if (status.alreadySeeded) {
+      seededTursoClients.add(tursoClient);
+      return;
+    }
+
+    await runInRuntimeTransaction(
+      async (tx) => {
+        const txStatus = await checkDefaultsStatusInExecutor(tx);
+        if (!txStatus.alreadySeeded) {
+          await seedMissingAccountingDefaultsInExecutor(tx, txStatus.hasUnlinked);
+        }
+      },
+      { operationName: 'ensure_accounting_defaults' }
+    );
+    seededTursoClients.add(tursoClient);
+  })().finally(() => {
+    if (inFlightAccountingSeed.get(tursoClient) === seedPromise) {
+      inFlightAccountingSeed.delete(tursoClient);
+    }
+  });
+
+  inFlightAccountingSeed.set(tursoClient, seedPromise);
+  await seedPromise;
 }
 
 export interface JournalLineInput {
@@ -2097,11 +2251,14 @@ export async function getFinancialProfitAndLoss(params: {
   };
 }
 
-export async function getCashFlowReport(params: {
-  preset: string;
-  start?: string;
-  end?: string;
-}) {
+export async function getCashFlowReport(
+  params: {
+    preset: string;
+    start?: string;
+    end?: string;
+  },
+  options?: { includeEndingBalance?: boolean }
+) {
   await ensureAccountingDefaults();
   const db = getRuntimeDb();
   const {
@@ -2115,74 +2272,96 @@ export async function getCashFlowReport(params: {
     refunds,
   } = getRuntimeTables();
   const bounds = getDateRangeBounds(params.preset, params.start, params.end);
+  const includeEndingBalance = options?.includeEndingBalance !== false;
 
-  const [orderPayRows, refundOutRows, purchasePayRows, expensePayRows, cashMovRows] = await Promise.all([
-    db
-      .select({
-        paymentMethod: payments.paymentMethod,
-        transactionType: payments.transactionType,
-        entryType: payments.entryType,
-        amountPaisa: payments.amountPaisa,
-      })
-      .from(payments)
-      .where(
-        and(
-          gte(payments.receivedAt, bounds.start),
-          lte(payments.receivedAt, bounds.end),
-          inArray(payments.transactionType, ['sale_payment', 'partial_payment', 'payment_reversal', 'adjustment'])
+  const [orderPayRows, refundOutRows, purchasePayRows, expensePayRows, cashMovRows, cashAccounts] =
+    await Promise.all([
+      db
+        .select({
+          paymentMethod: payments.paymentMethod,
+          transactionType: payments.transactionType,
+          entryType: payments.entryType,
+          amountPaisa: sqlCastInt(sql`coalesce(sum(${payments.amountPaisa}), 0)`),
+        })
+        .from(payments)
+        .where(
+          and(
+            gte(payments.receivedAt, bounds.start),
+            lte(payments.receivedAt, bounds.end),
+            inArray(payments.transactionType, [
+              'sale_payment',
+              'partial_payment',
+              'payment_reversal',
+              'adjustment',
+            ])
+          )
         )
-      ),
-    db
-      .select({
-        refundMethod: refunds.refundMethod,
-        amountPaisa: refunds.amountPaisa,
-      })
-      .from(refunds)
-      .where(
-        and(
-          gte(refunds.refundedAt, bounds.start),
-          lte(refunds.refundedAt, bounds.end),
-          sql`${refunds.refundMethod} NOT IN ('store_credit', 'balance_adjustment')`
+        .groupBy(payments.paymentMethod, payments.transactionType, payments.entryType),
+      db
+        .select({
+          refundMethod: refunds.refundMethod,
+          amountPaisa: sqlCastInt(sql`coalesce(sum(${refunds.amountPaisa}), 0)`),
+        })
+        .from(refunds)
+        .where(
+          and(
+            gte(refunds.refundedAt, bounds.start),
+            lte(refunds.refundedAt, bounds.end),
+            sql`${refunds.refundMethod} NOT IN ('store_credit', 'balance_adjustment')`
+          )
         )
-      ),
-    db
-      .select({
-        paymentMethod: purchasePayments.paymentMethod,
-        entryType: purchasePayments.entryType,
-        amountPaisa: purchasePayments.amountPaisa,
-      })
-      .from(purchasePayments)
-      .where(and(gte(purchasePayments.paidAt, bounds.start), lte(purchasePayments.paidAt, bounds.end))),
-    db
-      .select({
-        accountId: expensePayments.accountId,
-        paymentMethod: expensePayments.paymentMethod,
-        entryType: expensePayments.entryType,
-        amountPaisa: expensePayments.amountPaisa,
-      })
-      .from(expensePayments)
-      .where(and(gte(expensePayments.paidAt, bounds.start), lte(expensePayments.paidAt, bounds.end))),
-    db
-      .select({
-        movementType: cashAccountMovements.movementType,
-        direction: cashAccountMovements.direction,
-        amountPaisa: cashAccountMovements.amountPaisa,
-        accountId: cashAccountMovements.accountId,
-        counterAccountId: cashAccountMovements.counterAccountId,
-      })
-      .from(cashAccountMovements)
-      .where(
-        and(
-          gte(cashAccountMovements.movementDate, bounds.start),
-          lte(cashAccountMovements.movementDate, bounds.end)
+        .groupBy(refunds.refundMethod),
+      db
+        .select({
+          paymentMethod: purchasePayments.paymentMethod,
+          totalAmountPaisa: sqlCastInt(sql`coalesce(sum(${purchasePayments.amountPaisa}), 0)`),
+          positiveAmountPaisa: sqlCastInt(
+            sql`coalesce(sum(case when ${purchasePayments.amountPaisa} >= 0 then ${purchasePayments.amountPaisa} else 0 end), 0)`
+          ),
+          negativeAbsAmountPaisa: sqlCastInt(
+            sql`coalesce(sum(case when ${purchasePayments.amountPaisa} < 0 then abs(${purchasePayments.amountPaisa}) else 0 end), 0)`
+          ),
+        })
+        .from(purchasePayments)
+        .where(and(gte(purchasePayments.paidAt, bounds.start), lte(purchasePayments.paidAt, bounds.end)))
+        .groupBy(purchasePayments.paymentMethod),
+      db
+        .select({
+          accountId: expensePayments.accountId,
+          paymentMethod: expensePayments.paymentMethod,
+          entryType: expensePayments.entryType,
+          amountPaisa: sqlCastInt(sql`coalesce(sum(${expensePayments.amountPaisa}), 0)`),
+        })
+        .from(expensePayments)
+        .where(and(gte(expensePayments.paidAt, bounds.start), lte(expensePayments.paidAt, bounds.end)))
+        .groupBy(expensePayments.accountId, expensePayments.paymentMethod, expensePayments.entryType),
+      db
+        .select({
+          movementType: cashAccountMovements.movementType,
+          direction: cashAccountMovements.direction,
+          accountId: cashAccountMovements.accountId,
+          counterAccountId: cashAccountMovements.counterAccountId,
+          amountPaisa: sqlCastInt(sql`coalesce(sum(${cashAccountMovements.amountPaisa}), 0)`),
+        })
+        .from(cashAccountMovements)
+        .where(
+          and(
+            gte(cashAccountMovements.movementDate, bounds.start),
+            lte(cashAccountMovements.movementDate, bounds.end)
+          )
         )
-      ),
-  ]);
+        .groupBy(
+          cashAccountMovements.movementType,
+          cashAccountMovements.direction,
+          cashAccountMovements.accountId,
+          cashAccountMovements.counterAccountId
+        ),
+      db
+        .select()
+        .from(chartOfAccounts)
+        .where(inArray(chartOfAccounts.code, ['1000', '1010', '1020'])),
+    ]);
 
-  const cashAccounts = await db
-    .select()
-    .from(chartOfAccounts)
-    .where(inArray(chartOfAccounts.code, ['1000', '1010', '1020']));
   const accCodeById = new Map(cashAccounts.map((a) => [a.id, a.code]));
 
   const channelNet = {
@@ -2195,44 +2374,44 @@ export async function getCashFlowReport(params: {
   let customerPaymentReversalsPaisa = 0;
   for (const p of orderPayRows) {
     const ch = resolvePaymentCashAccountCode(p.paymentMethod);
+    const amountPaisa = Number(p.amountPaisa || 0);
     if (p.entryType === 'reversal' || p.transactionType === 'payment_reversal') {
-      customerPaymentReversalsPaisa += p.amountPaisa;
-      channelNet[ch].outflowPaisa += p.amountPaisa;
+      customerPaymentReversalsPaisa += amountPaisa;
+      channelNet[ch].outflowPaisa += amountPaisa;
     } else {
-      customerSalesCollectionsPaisa += p.amountPaisa;
-      channelNet[ch].inflowPaisa += p.amountPaisa;
+      customerSalesCollectionsPaisa += amountPaisa;
+      channelNet[ch].inflowPaisa += amountPaisa;
     }
   }
   const netCustomerCollectionsPaisa = customerSalesCollectionsPaisa - customerPaymentReversalsPaisa;
 
   let cashRefundsPaidOutPaisa = 0;
   for (const r of refundOutRows) {
-    cashRefundsPaidOutPaisa += r.amountPaisa;
+    const amountPaisa = Number(r.amountPaisa || 0);
+    cashRefundsPaidOutPaisa += amountPaisa;
     const ch = resolvePaymentCashAccountCode(r.refundMethod);
-    channelNet[ch].outflowPaisa += r.amountPaisa;
+    channelNet[ch].outflowPaisa += amountPaisa;
   }
 
   let supplierPaymentsOutPaisa = 0;
   for (const pp of purchasePayRows) {
     const ch = resolvePaymentCashAccountCode(pp.paymentMethod);
-    supplierPaymentsOutPaisa += pp.amountPaisa; // Note: reversals have negative amountPaisa
-    if (pp.amountPaisa >= 0) {
-      channelNet[ch].outflowPaisa += pp.amountPaisa;
-    } else {
-      channelNet[ch].inflowPaisa += Math.abs(pp.amountPaisa);
-    }
+    supplierPaymentsOutPaisa += Number(pp.totalAmountPaisa || 0);
+    channelNet[ch].outflowPaisa += Number(pp.positiveAmountPaisa || 0);
+    channelNet[ch].inflowPaisa += Number(pp.negativeAbsAmountPaisa || 0);
   }
 
   let operatingExpensesPaidOutPaisa = 0;
   for (const ep of expensePayRows) {
     const ch = accCodeById.get(ep.accountId) || resolvePaymentCashAccountCode(ep.paymentMethod);
     const key = (ch === '1010' || ch === '1020' ? ch : '1000') as '1000' | '1010' | '1020';
+    const amountPaisa = Number(ep.amountPaisa || 0);
     if (ep.entryType === 'reversal') {
-      operatingExpensesPaidOutPaisa -= ep.amountPaisa;
-      channelNet[key].inflowPaisa += ep.amountPaisa;
+      operatingExpensesPaidOutPaisa -= amountPaisa;
+      channelNet[key].inflowPaisa += amountPaisa;
     } else {
-      operatingExpensesPaidOutPaisa += ep.amountPaisa;
-      channelNet[key].outflowPaisa += ep.amountPaisa;
+      operatingExpensesPaidOutPaisa += amountPaisa;
+      channelNet[key].outflowPaisa += amountPaisa;
     }
   }
 
@@ -2242,24 +2421,25 @@ export async function getCashFlowReport(params: {
 
   for (const cm of cashMovRows) {
     const src = (accCodeById.get(cm.accountId) || '1000') as '1000' | '1010' | '1020';
+    const amountPaisa = Number(cm.amountPaisa || 0);
     if (cm.movementType === 'account_transfer') {
       const dst = (accCodeById.get(cm.counterAccountId) || '1010') as '1000' | '1010' | '1020';
-      channelNet[src].outflowPaisa += cm.amountPaisa;
-      channelNet[dst].inflowPaisa += cm.amountPaisa;
+      channelNet[src].outflowPaisa += amountPaisa;
+      channelNet[dst].inflowPaisa += amountPaisa;
       continue;
     }
     if (cm.movementType === 'opening_balance' || cm.movementType === 'owner_capital') {
-      capitalOpeningInflowPaisa += cm.amountPaisa;
-      channelNet[src].inflowPaisa += cm.amountPaisa;
+      capitalOpeningInflowPaisa += amountPaisa;
+      channelNet[src].inflowPaisa += amountPaisa;
     } else if (cm.movementType === 'owner_drawings') {
-      ownerDrawingsOutflowPaisa += cm.amountPaisa;
-      channelNet[src].outflowPaisa += cm.amountPaisa;
+      ownerDrawingsOutflowPaisa += amountPaisa;
+      channelNet[src].outflowPaisa += amountPaisa;
     } else if (cm.direction === 'inflow') {
-      otherCashAdjustmentsNetPaisa += cm.amountPaisa;
-      channelNet[src].inflowPaisa += cm.amountPaisa;
+      otherCashAdjustmentsNetPaisa += amountPaisa;
+      channelNet[src].inflowPaisa += amountPaisa;
     } else {
-      otherCashAdjustmentsNetPaisa -= cm.amountPaisa;
-      channelNet[src].outflowPaisa += cm.amountPaisa;
+      otherCashAdjustmentsNetPaisa -= amountPaisa;
+      channelNet[src].outflowPaisa += amountPaisa;
     }
   }
 
@@ -2274,7 +2454,7 @@ export async function getCashFlowReport(params: {
   // Point-in-time book cash position at end of selected range
   const cashIds = cashAccounts.map((a) => a.id);
   const endingAgg =
-    cashIds.length > 0
+    includeEndingBalance && cashIds.length > 0
       ? await db
           .select({
             accountId: journalEntryLines.accountId,
@@ -2335,23 +2515,91 @@ export async function getAccountingOverviewSummary(params: {
   await ensureAccountingDefaults();
   const db = getRuntimeDb();
   const {
+    chartOfAccounts,
     expenses,
     inventoryBalances,
     journalEntries,
+    journalEntryLines,
     orderItems,
     orders,
     products,
     returnItems,
     returns,
+    stockPurchases,
   } = getRuntimeTables();
   const bounds = getDateRangeBounds(params.preset, params.start, params.end);
 
-  const [pnl, cashFlow, receivables, payables, cashBank, invValRows, jeStats] = await Promise.all([
+  const netOrdSql = sqlGreatestZero(sql`o.grand_total_paisa - o.returned_amount_paisa`);
+  const effPaidSql = sqlGreatestZero(sql`o.paid_amount_paisa - coalesce(rf.refunded_out_paisa, 0)`);
+  const balDueSql = sqlGreatestZero(sql`${netOrdSql} - ${effPaidSql}`);
+
+  const bucketExpr = (col: AnyColumn) =>
+    params.granularity === 'monthly'
+      ? sqlKarachiMonthExpr(col)
+      : params.granularity === 'weekly'
+      ? sqlKarachiWeekExpr(col)
+      : sqlKarachiDayExpr(col);
+
+  const oBucket = bucketExpr(orders.soldAt);
+  const rBucket = bucketExpr(returns.createdAt);
+  const eBucket = bucketExpr(expenses.expenseDate);
+
+  const [
+    pnl,
+    cashFlow,
+    receivablesAggRows,
+    payablesAggRows,
+    cashAccountAggRows,
+    invValRows,
+    jeStats,
+    unpaidExpRes,
+    oSeries,
+    oiSeries,
+    rSeries,
+    riSeries,
+    eSeries,
+  ] = await Promise.all([
     getFinancialProfitAndLoss(params),
-    getCashFlowReport(params),
-    getCustomerReceivablesReport(),
-    getSupplierPayablesReport(),
-    getCashBankOverview(),
+    getCashFlowReport(params, { includeEndingBalance: false }),
+    // Targeted SQL scalar aggregate for customer receivables (avoids full historical order/collection lists)
+    executeRawRows<{ total_receivables_paisa: number | string }>(
+      db,
+      sql`
+      SELECT
+        CAST(coalesce(sum(${balDueSql}), 0) AS INTEGER) AS total_receivables_paisa
+      FROM orders o
+      LEFT JOIN (
+        SELECT order_id, CAST(coalesce(sum(amount_paisa), 0) AS INTEGER) AS refunded_out_paisa
+        FROM payments
+        WHERE transaction_type IN ('refund', 'store_credit')
+        GROUP BY order_id
+      ) rf ON rf.order_id = o.id
+      WHERE o.order_status = 'completed'
+    `
+    ),
+    // Targeted SQL scalar aggregate for supplier payables (avoids full purchase & supplier tables)
+    db
+      .select({
+        totalPayablesPaisa: sqlCastInt(
+          sql`coalesce(sum(${sqlGreatestZero(sql`${stockPurchases.totalAmountPaisa} - ${stockPurchases.paidAmountPaisa}`)}), 0)`
+        ),
+      })
+      .from(stockPurchases)
+      .where(eq(stockPurchases.purchaseStatus, 'received')),
+    // Targeted SQL aggregate for cash & bank account balances (avoids fetching unused movement/ledger lists)
+    db
+      .select({
+        id: chartOfAccounts.id,
+        code: chartOfAccounts.code,
+        name: chartOfAccounts.name,
+        inflowPaisa: sqlCastInt(sql`coalesce(sum(${journalEntryLines.debitPaisa}), 0)`),
+        outflowPaisa: sqlCastInt(sql`coalesce(sum(${journalEntryLines.creditPaisa}), 0)`),
+      })
+      .from(chartOfAccounts)
+      .leftJoin(journalEntryLines, eq(chartOfAccounts.id, journalEntryLines.accountId))
+      .where(inArray(chartOfAccounts.code, ['1000', '1010', '1020']))
+      .groupBy(chartOfAccounts.id, chartOfAccounts.code, chartOfAccounts.name)
+      .orderBy(asc(chartOfAccounts.code)),
     db
       .select({
         activeProducts: sqlCountAllInt(),
@@ -2372,21 +2620,13 @@ export async function getAccountingOverviewSummary(params: {
         unbalancedCount: sqlCountFilterInt(sql`${journalEntries.totalDebitPaisa} != ${journalEntries.totalCreditPaisa}`),
       })
       .from(journalEntries),
-  ]);
-
-  // Financial Trend Series (Revenue vs COGS vs Operating Expenses vs Estimated Net Profit)
-  const bucketExpr = (col: AnyColumn) =>
-    params.granularity === 'monthly'
-      ? sqlKarachiMonthExpr(col)
-      : params.granularity === 'weekly'
-      ? sqlKarachiWeekExpr(col)
-      : sqlKarachiDayExpr(col);
-
-  const oBucket = bucketExpr(orders.soldAt);
-  const rBucket = bucketExpr(returns.createdAt);
-  const eBucket = bucketExpr(expenses.expenseDate);
-
-  const [oSeries, oiSeries, rSeries, riSeries, eSeries] = await Promise.all([
+    db
+      .select({
+        unpaidCount: sqlCountAllInt(),
+        unpaidPaisa: sqlCastInt(sql`coalesce(sum(${sqlGreatestZero(sql`${expenses.amountPaisa} - ${expenses.paidAmountPaisa}`)}), 0)`),
+      })
+      .from(expenses)
+      .where(and(eq(expenses.status, 'posted'), inArray(expenses.paidStatus, ['unpaid', 'partial']))),
     db
       .select({
         bucket: oBucket,
@@ -2465,6 +2705,22 @@ export async function getAccountingOverviewSummary(params: {
       .groupBy(eBucket),
   ]);
 
+  const cashAccounts = cashAccountAggRows.map((a) => {
+    const inflowPaisa = Number(a.inflowPaisa || 0);
+    const outflowPaisa = Number(a.outflowPaisa || 0);
+    return {
+      id: a.id,
+      code: a.code,
+      name: a.name,
+      inflowPaisa,
+      outflowPaisa,
+      balancePaisa: inflowPaisa - outflowPaisa,
+    };
+  });
+  const totalCashPositionPaisa = cashAccounts.reduce((s, a) => s + a.balancePaisa, 0);
+  const customerReceivablesPaisa = Number(receivablesAggRows[0]?.total_receivables_paisa || 0);
+  const supplierPayablesPaisa = Number(payablesAggRows[0]?.totalPayablesPaisa || 0);
+
   const bucketKeys = new Set<string>();
   if (params.granularity === 'daily') {
     let cur = bounds.startYmd;
@@ -2527,22 +2783,13 @@ export async function getAccountingOverviewSummary(params: {
     p.netProfitEstimatePaisa = p.grossProfitPaisa - p.operatingExpensesPaisa;
   }
 
-  // Unpaid posted expenses payable
-  const unpaidExpRes = await db
-    .select({
-      unpaidCount: sqlCountAllInt(),
-      unpaidPaisa: sqlCastInt(sql`coalesce(sum(${sqlGreatestZero(sql`${expenses.amountPaisa} - ${expenses.paidAmountPaisa}`)}), 0)`),
-    })
-    .from(expenses)
-    .where(and(eq(expenses.status, 'posted'), inArray(expenses.paidStatus, ['unpaid', 'partial'])));
-
   return {
     range: pnl.range,
     kpis: {
       ...pnl.statement,
-      cashPositionPaisa: cashBank.totalCashPositionPaisa,
-      customerReceivablesPaisa: receivables.summary.totalReceivablesPaisa,
-      supplierPayablesPaisa: payables.summary.totalPayablesPaisa,
+      cashPositionPaisa: totalCashPositionPaisa,
+      customerReceivablesPaisa,
+      supplierPayablesPaisa,
       expensePayablesPaisa: Number(unpaidExpRes[0]?.unpaidPaisa || 0),
       unpaidExpensesCount: Number(unpaidExpRes[0]?.unpaidCount || 0),
       inventoryAssetValuePaisa: Number(invValRows[0]?.inventoryCostValuePaisa || 0),
@@ -2553,7 +2800,7 @@ export async function getAccountingOverviewSummary(params: {
       supplierPaymentsOutPaisa: cashFlow.summary.supplierPaymentsOutPaisa,
       operatingExpensesPaidOutPaisa: cashFlow.summary.operatingExpensesPaidOutPaisa,
     },
-    cashAccounts: cashBank.accounts,
+    cashAccounts,
     expenseBreakdown: pnl.expenseBreakdown,
     financialTrend: Array.from(trendMap.values()),
     ledgerStatus: {

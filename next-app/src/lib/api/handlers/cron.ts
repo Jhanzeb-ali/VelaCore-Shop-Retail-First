@@ -1,4 +1,5 @@
 import type { NextRequest } from 'next/server';
+import { ensureRuntimeSchemaReady } from '@velacore/db/runtime.ts';
 import { runScheduledJob } from '@velacore/server/services/automation.service.ts';
 import type { AutomationJobName } from '@velacore/shared/catalog.ts';
 import {
@@ -13,6 +14,7 @@ export async function handleCronJobRequest(req: NextRequest, jobName: Automation
   if (!cronAuth.ok) return cronAuth.response;
 
   try {
+    await ensureRuntimeSchemaReady();
     const result = await runScheduledJob(jobName, {
       triggeredBy: 'cron',
       ipAddress: getClientIp(req),

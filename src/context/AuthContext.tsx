@@ -177,25 +177,31 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     let cookieSessionRestored = false;
 
     const bootstrapAndRestore = async () => {
-      try {
-        const boot = await apiFetch<{
-          needsOwnerSetup: boolean;
-          requiresBootstrapSecret?: boolean;
-          shopName: string;
-          shopLogoUrl?: string | null;
-          loginWelcomeSubtitle?: string | null;
-        }>('/api/auth/bootstrap-status');
-        if (active) {
-          setDatabaseConfigError(null);
-          setNeedsOwnerSetup(boot.needsOwnerSetup);
-          setRequiresBootstrapSecret(Boolean(boot.requiresBootstrapSecret));
-          if (boot.shopName) setShopName(boot.shopName);
-          setPublicLogoUrl(boot.shopLogoUrl || null);
-          setPublicSubtitle(boot.loginWelcomeSubtitle || null);
-        }
-      } catch (err: unknown) {
+      const bootPromise = apiFetch<{
+        needsOwnerSetup: boolean;
+        requiresBootstrapSecret?: boolean;
+        shopName: string;
+        shopLogoUrl?: string | null;
+        loginWelcomeSubtitle?: string | null;
+      }>('/api/auth/bootstrap-status');
+
+      const mePromise = apiFetch<{ user: AuthUser }>('/api/auth/me');
+
+      const [bootResult, meResult] = await Promise.allSettled([bootPromise, mePromise]);
+
+      if (!active) return;
+
+      if (bootResult.status === 'fulfilled') {
+        const boot = bootResult.value;
+        setDatabaseConfigError(null);
+        setNeedsOwnerSetup(boot.needsOwnerSetup);
+        setRequiresBootstrapSecret(Boolean(boot.requiresBootstrapSecret));
+        if (boot.shopName) setShopName(boot.shopName);
+        setPublicLogoUrl(boot.shopLogoUrl || null);
+        setPublicSubtitle(boot.loginWelcomeSubtitle || null);
+      } else {
+        const err = bootResult.reason;
         if (
-          active &&
           err instanceof ApiError &&
           (err.status === 503 ||
             err.code === 'TURSO_NOT_CONFIGURED' ||
@@ -206,18 +212,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       // Restore existing HttpOnly DB session cookie if present
-      try {
-        const me = await apiFetch<{ user: AuthUser }>('/api/auth/me');
-        if (active && me.user) {
-          cookieSessionRestored = true;
-          setUser(me.user);
-          setNeedsOwnerSetup(false);
-          await refreshSettings();
-          if (active) setLoading(false);
-          return;
-        }
-      } catch {
-        // No active cookie session
+      if (meResult.status === 'fulfilled' && meResult.value?.user) {
+        cookieSessionRestored = true;
+        setUser(meResult.value.user);
+        setNeedsOwnerSetup(false);
+        await refreshSettings();
+        if (active) setLoading(false);
+        return;
       }
 
       if (active) setLoading(false);

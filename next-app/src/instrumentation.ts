@@ -6,7 +6,7 @@ export async function register() {
     return;
   }
 
-  const { ensureTursoCompleteSchemaReady, getTursoConfigStatus } = await import(
+  const { getTursoConfigStatus, verifyTursoStartupReadiness } = await import(
     '../../src/db/turso.ts'
   );
 
@@ -19,13 +19,13 @@ export async function register() {
   }
 
   try {
-    const ready = await ensureTursoCompleteSchemaReady();
-    if (!ready.inspection.allReady) {
+    const readiness = await verifyTursoStartupReadiness();
+    if (!readiness.ready) {
       console.error(
-        `[VelaCore Next.js] Turso schema incomplete: missing foundation=${ready.inspection.missingFoundationTables.join(',') || 'none'}, business=${ready.inspection.missingBusinessTables.join(',') || 'none'}`
+        `[VelaCore Next.js] Turso schema readiness failed (fail-closed): ${readiness.reason || 'Schema version or required tables missing.'}`
       );
     }
   } catch (error) {
-    console.error('[VelaCore Next.js] Turso startup initialization warning:', error);
+    console.error('[VelaCore Next.js] Turso startup readiness check failed:', error);
   }
 }

@@ -207,9 +207,7 @@ export const TURSO_FOUNDATION_DDL_STATEMENTS: readonly string[] = [
  */
 export async function initializeTursoFoundationSchema(client: Client): Promise<void> {
   await client.execute('PRAGMA foreign_keys = ON');
-  for (const stmt of TURSO_FOUNDATION_DDL_STATEMENTS) {
-    await client.execute(stmt);
-  }
+  await client.batch([...TURSO_FOUNDATION_DDL_STATEMENTS], 'write');
 }
 
 export async function inspectTursoFoundationSchema(client: Client): Promise<{

@@ -32,9 +32,11 @@ import {
 type TxExecutor = RuntimeDb;
 
 let legacyEnsuredAtMs = 0;
+let inFlightLegacyBatchCheck: Promise<number> | null = null;
 
 export function resetLegacyStockBatchThrottle() {
   legacyEnsuredAtMs = 0;
+  inFlightLegacyBatchCheck = null;
 }
 
 export async function ensureLegacyStockBatches(force = false): Promise<number> {
@@ -42,18 +44,22 @@ export async function ensureLegacyStockBatches(force = false): Promise<number> {
   if (!force && nowMs - legacyEnsuredAtMs < 1_000) {
     return 0;
   }
+  if (!force && inFlightLegacyBatchCheck) {
+    return inFlightLegacyBatchCheck;
+  }
 
-  const db = getRuntimeDb();
-  const { inventoryBatches } = getRuntimeTables();
+  const run = async (): Promise<number> => {
+    const db = getRuntimeDb();
+    const { inventoryBatches } = getRuntimeTables();
 
-  const missingRows = await executeRawRows<{
-    product_id: number;
-    sku: string;
-    qty: number;
-    wac_paisa: number | string;
-  }>(
-    db,
-    sql`
+    const missingRows = await executeRawRows<{
+      product_id: number;
+      sku: string;
+      qty: number;
+      wac_paisa: number | string;
+    }>(
+      db,
+      sql`
       SELECT p.id AS product_id,
              p.sku,
              CAST(COALESCE(ib.quantity_on_hand, p.current_qty) AS INTEGER) AS qty,
@@ -65,46 +71,59 @@ export async function ensureLegacyStockBatches(force = false): Promise<number> {
           SELECT 1 FROM inventory_batches b WHERE b.product_id = p.id
         )
     `
-  );
+    );
 
-  if (missingRows.length === 0) {
-    legacyEnsuredAtMs = nowMs;
-    return 0;
+    if (missingRows.length === 0) {
+      legacyEnsuredAtMs = Date.now();
+      return 0;
+    }
+
+    let created = 0;
+    await runInRuntimeTransaction(async (tx) => {
+      for (const row of missingRows) {
+        const pid = Number(row.product_id);
+        const qty = Number(row.qty);
+        if (qty <= 0) continue;
+
+        const existing = await tx
+          .select({ id: inventoryBatches.id })
+          .from(inventoryBatches)
+          .where(eq(inventoryBatches.productId, pid))
+          .limit(1);
+        if (existing.length > 0) continue;
+
+        await tx.insert(inventoryBatches).values({
+          batchNumber: `LEGACY-${row.sku}`,
+          productId: pid,
+          manufacturingDate: null,
+          expiryDate: null,
+          receivedDate: new Date(),
+          initialQuantity: qty,
+          remainingQuantity: qty,
+          unitCostSnapshotPaisa: Number(row.wac_paisa || 0),
+          status: 'active',
+          isLegacy: true,
+          notes: 'Migrated existing pre-batch inventory balance without invented batch or expiry dates',
+        });
+        created += 1;
+      }
+    });
+
+    legacyEnsuredAtMs = Date.now();
+    return created;
+  };
+
+  if (force) {
+    return run();
   }
 
-  let created = 0;
-  await runInRuntimeTransaction(async (tx) => {
-    for (const row of missingRows) {
-      const pid = Number(row.product_id);
-      const qty = Number(row.qty);
-      if (qty <= 0) continue;
-
-      const existing = await tx
-        .select({ id: inventoryBatches.id })
-        .from(inventoryBatches)
-        .where(eq(inventoryBatches.productId, pid))
-        .limit(1);
-      if (existing.length > 0) continue;
-
-      await tx.insert(inventoryBatches).values({
-        batchNumber: `LEGACY-${row.sku}`,
-        productId: pid,
-        manufacturingDate: null,
-        expiryDate: null,
-        receivedDate: new Date(),
-        initialQuantity: qty,
-        remainingQuantity: qty,
-        unitCostSnapshotPaisa: Number(row.wac_paisa || 0),
-        status: 'active',
-        isLegacy: true,
-        notes: 'Migrated existing pre-batch inventory balance without invented batch or expiry dates',
-      });
-      created += 1;
+  const promise = run().finally(() => {
+    if (inFlightLegacyBatchCheck === promise) {
+      inFlightLegacyBatchCheck = null;
     }
   });
-
-  legacyEnsuredAtMs = Date.now();
-  return created;
+  inFlightLegacyBatchCheck = promise;
+  return promise;
 }
 
 export interface ProductStockBreakdown {
@@ -119,9 +138,12 @@ export interface ProductStockBreakdown {
 
 export async function getProductStockBreakdownMap(
   executor: RuntimeDb = getRuntimeDb(),
-  productIds?: number[]
+  productIds?: number[],
+  options?: { skipEnsureLegacy?: boolean }
 ): Promise<Map<number, ProductStockBreakdown>> {
-  await ensureLegacyStockBatches();
+  if (!options?.skipEnsureLegacy) {
+    await ensureLegacyStockBatches();
+  }
   const todayYmd = todayKarachiYmd();
 
   if (productIds && productIds.length === 0) {

@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { TursoConfigError } from '@velacore/db/turso.ts';
+import { TursoConfigError, TursoSchemaNotReadyError } from '@velacore/db/turso.ts';
 
 export type ErrorStyle = 'structured' | 'legacy' | 'orders';
 
@@ -198,7 +198,7 @@ export function handleApiError(
   }
 ): NextResponse {
   const style = options?.style ?? 'structured';
-  if (error instanceof TursoConfigError) {
+  if (error instanceof TursoConfigError || error instanceof TursoSchemaNotReadyError) {
     return apiError(error.statusCode, error.code, error.message, style, {
       omitCodeInLegacy: options?.omitCodeInLegacy,
     });

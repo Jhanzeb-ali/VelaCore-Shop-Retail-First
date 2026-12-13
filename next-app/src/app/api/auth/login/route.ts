@@ -1,4 +1,5 @@
 import type { NextRequest } from 'next/server';
+import { ensureRuntimeSchemaReady } from '@velacore/db/runtime.ts';
 import { loginSchema } from '@velacore/server/lib/validations/auth.ts';
 import { loginWithPassword } from '@velacore/server/services/auth.service.ts';
 import { setSessionCookie } from '../../../../lib/auth/cookies.ts';
@@ -30,6 +31,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    await ensureRuntimeSchemaReady();
     const result = await loginWithPassword(parsed.data.identifier, parsed.data.password, {
       userAgent: getUserAgent(req),
       ipAddress: getClientIp(req),

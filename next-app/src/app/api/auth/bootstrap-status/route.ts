@@ -1,3 +1,4 @@
+import { ensureRuntimeSchemaReady } from '@velacore/db/runtime.ts';
 import { getBootstrapStatus } from '@velacore/server/services/auth.service.ts';
 import {
   handleNextAuthRouteError,
@@ -9,6 +10,7 @@ export const dynamic = 'force-dynamic';
 
 export async function GET() {
   try {
+    await ensureRuntimeSchemaReady();
     const status = await getBootstrapStatus();
     const bootstrapConfigured = Boolean(process.env.OWNER_BOOTSTRAP_SECRET?.trim());
     return safeJsonOk({

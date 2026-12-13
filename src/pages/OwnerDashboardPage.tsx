@@ -216,8 +216,10 @@ interface AccountingSummaryResponse {
 export const OwnerDashboardPage: React.FC<{ onNavigate: (path: string) => void }> = ({
   onNavigate,
 }) => {
-  const { settings } = useAuth();
+  const { settings, loading: authLoading } = useAuth();
   const presetTouchedRef = useRef(false);
+  const requestSeqRef = useRef(0);
+  const [presetInitialized, setPresetInitialized] = useState<boolean>(() => !authLoading);
   const [preset, setPreset] = useState<AnalyticsPreset>(
     settings?.defaultDashboardPreset || 'last30days'
   );
@@ -264,6 +266,7 @@ export const OwnerDashboardPage: React.FC<{ onNavigate: (path: string) => void }
     if (preset === 'custom' && (!customStart || !customEnd)) {
       return;
     }
+    const seq = ++requestSeqRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -288,6 +291,7 @@ export const OwnerDashboardPage: React.FC<{ onNavigate: (path: string) => void }
         apiFetch<RecentActivityResponse>(`/api/dashboard/owner/recent-activity?limit=15`),
         apiFetch<AccountingSummaryResponse>(`/api/accounting/summary?${accParams.toString()}`),
       ]);
+      if (seq !== requestSeqRef.current) return;
       setSummary(sumRes);
       setTrends(trRes);
       setPaymentMethods(pmRes);
@@ -298,21 +302,27 @@ export const OwnerDashboardPage: React.FC<{ onNavigate: (path: string) => void }
       setRecentActivity(actRes);
       setAccountingSummary(accRes);
     } catch (err: unknown) {
+      if (seq !== requestSeqRef.current) return;
       setError(err instanceof Error ? err.message : 'Failed to load owner analytics dashboard');
     } finally {
-      setLoading(false);
+      if (seq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [queryString, preset, customStart, customEnd, productMetric, granularity]);
 
   useEffect(() => {
+    if (authLoading) return;
     if (!presetTouchedRef.current && settings?.defaultDashboardPreset) {
       setPreset(settings.defaultDashboardPreset);
     }
-  }, [settings?.defaultDashboardPreset]);
+    setPresetInitialized(true);
+  }, [authLoading, settings?.defaultDashboardPreset]);
 
   useEffect(() => {
+    if (!presetInitialized) return;
     void loadAll();
-  }, [loadAll]);
+  }, [presetInitialized, loadAll]);
 
   const handlePresetChange = (next: AnalyticsPreset) => {
     presetTouchedRef.current = true;

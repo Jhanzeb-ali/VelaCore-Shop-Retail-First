@@ -1,4 +1,5 @@
 import type { NextRequest } from 'next/server';
+import { ensureRuntimeSchemaReady } from '@velacore/db/runtime.ts';
 import { bootstrapOwnerSchema } from '@velacore/server/lib/validations/auth.ts';
 import { bootstrapOwner } from '@velacore/server/services/auth.service.ts';
 import { setSessionCookie } from '../../../../lib/auth/cookies.ts';
@@ -39,6 +40,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    await ensureRuntimeSchemaReady();
     const result = await bootstrapOwner(parsed.data, {
       userAgent: getUserAgent(req),
       ipAddress: getClientIp(req),

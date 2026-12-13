@@ -115,7 +115,7 @@ describe('Turso / libSQL 48-Table Business Schema Integration (Phase C)', () => 
     assert.equal(ready.inspection.missingBusinessTables.length, 0);
     assert.equal(ready.inspection.missingFoundationIndexes.length, 0);
     assert.equal(ready.inspection.missingBusinessIndexes.length, 0);
-    assert.equal(ready.inspection.existingBusinessIndexesCount, 168);
+    assert.equal(ready.inspection.existingBusinessIndexesCount, 173);
 
     // Idempotent provisioning on empty initialized DB succeeds cleanly
     const cleanProvision = await provisionCleanTursoDatabase(ready.client);

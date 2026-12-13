@@ -796,6 +796,7 @@ export const inventoryBatches = sqliteTable(
   (table) => [
     index('inv_batches_product_number_idx').on(table.productId, table.batchNumber),
     index('inv_batches_product_status_idx').on(table.productId, table.status),
+    index('inv_batches_status_expiry_idx').on(table.status, table.expiryDate),
     index('inv_batches_expiry_idx').on(table.expiryDate),
     index('inv_batches_purchase_idx').on(table.purchaseId),
     index('inv_batches_supplier_idx').on(table.supplierId),
@@ -1221,7 +1222,10 @@ export const payments = sqliteTable(
     index('payments_created_at_idx').on(table.createdAt),
     index('payments_received_at_idx').on(table.receivedAt),
     index('payments_seller_received_idx').on(table.sellerId, table.receivedAt),
+    index('payments_user_received_at_idx').on(table.userId, table.receivedAt),
     index('payments_tx_type_idx').on(table.transactionType, table.entryType),
+    index('payments_tx_type_received_at_idx').on(table.transactionType, table.receivedAt),
+    index('payments_tx_type_order_idx').on(table.transactionType, table.orderId),
     uniqueIndex('payments_idempotency_uidx').on(table.idempotencyKey),
   ]
 );
@@ -1421,6 +1425,7 @@ export const journalEntries = sqliteTable(
     uniqueIndex('je_source_uidx').on(table.sourceType, table.sourceId, table.sourceEvent),
     uniqueIndex('je_idempotency_uidx').on(table.idempotencyKey),
     index('je_entry_date_idx').on(table.entryDate),
+    index('je_status_entry_date_idx').on(table.status, table.entryDate),
     index('je_source_lookup_idx').on(table.sourceType, table.sourceId),
   ]
 );
