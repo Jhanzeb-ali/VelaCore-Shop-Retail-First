@@ -1,17 +1,13 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import type { Client } from '@libsql/client';
-import express from 'express';
 import zlib from 'node:zlib';
 import { getRuntimeDb, getRuntimeTables, runWithTursoExecution } from '../src/db/runtime.ts';
 import { createTursoConnection, type TursoCompleteDatabase } from '../src/db/turso.ts';
-import expensesRouter from '../src/server/routes/expenses.ts';
-import productsRouter from '../src/server/routes/products.ts';
-import systemRouter from '../src/server/routes/system.ts';
+import { createNextApiHttpServer } from './helpers/next-route-dispatcher.ts';
 import {
   createPersistentBackup,
   deleteBackupById,
@@ -111,12 +107,12 @@ async function resetAndSeedBaseTestData() {
   });
 }
 
-describe('Uploads, PDF Logo Loading, Private Asset Security & R2 Backup Unification (Turso)', () => {
+describe('Uploads, PDF Logo Loading, Private Asset Security & R2 Backup Unification (Turso + Next.js)', () => {
   let mockR2: MockR2ServerController;
   let tmpDir = '';
   let client: Client;
   let completeDb: TursoCompleteDatabase;
-  let appServer: http.Server;
+  let closeAppServer: (() => Promise<void>) | null = null;
   let baseUrl = '';
 
   before(async () => {
@@ -130,26 +126,11 @@ describe('Uploads, PDF Logo Loading, Private Asset Security & R2 Backup Unificat
     client = conn.client;
     completeDb = conn.completeDb;
 
-    const app = express();
-    app.use(express.json({ limit: '10mb' }));
-    app.use('/api', productsRouter);
-    app.use('/api', expensesRouter);
-    app.use('/api', systemRouter);
-
-    appServer = http.createServer((req, res) => {
-      void runWithTursoExecution({ client, db: completeDb }, async () => {
-        await new Promise<void>((resolve) => {
-          res.on('finish', resolve);
-          res.on('close', resolve);
-          app(req, res);
-        });
-      });
+    const httpApp = await createNextApiHttpServer({
+      resolveTarget: () => ({ client, db: completeDb }),
     });
-
-    await new Promise<void>((resolve) => appServer.listen(0, '127.0.0.1', () => resolve()));
-    const addr = appServer.address();
-    const port = typeof addr === 'object' && addr ? addr.port : 0;
-    baseUrl = `http://127.0.0.1:${port}`;
+    closeAppServer = httpApp.close;
+    baseUrl = httpApp.baseUrl;
   });
 
   beforeEach(async () => {
@@ -164,7 +145,9 @@ describe('Uploads, PDF Logo Loading, Private Asset Security & R2 Backup Unificat
   });
 
   after(async () => {
-    await new Promise<void>((resolve, reject) => appServer.close((e) => (e ? reject(e) : resolve())));
+    if (closeAppServer) {
+      await closeAppServer();
+    }
     client?.close();
     if (tmpDir) {
       fs.rmSync(tmpDir, { recursive: true, force: true });

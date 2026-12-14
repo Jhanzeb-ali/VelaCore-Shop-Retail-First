@@ -1,7 +1,7 @@
 # VelaCore Security, Backup & Operations Runbook
 
 **Application:** VelaCore Single-Shop Cosmetics & Beauty Retail System  
-**Architecture:** Express (`server.ts`) + React 19 + Vite + **Turso (libSQL)** + **Cloudflare R2 (`S3v4`)** + Firebase Auth  
+**Architecture:** Next.js 16.5 App Router (`next-app/`) + React 19 + Tailwind CSS 4 + **Turso (libSQL)** + **Cloudflare R2 (`S3v4`)** + Firebase Auth  
 **Currency & Timezone:** `PKR` (integer paisa) · `Asia/Karachi` (`UTC+05:00`)
 
 ---
@@ -15,7 +15,7 @@
 - **Owner Session Control:** Active sessions are visible (without raw tokens or hashes) and revocable individually (`POST /api/owner/security/revoke-session`) or shop-wide (`POST /api/owner/security/logout-all`, preserving the current Owner session). Password changes, resets, and Seller deactivation revoke target active sessions immediately.
 
 ### Request & Transport Hardening
-- **Security Headers (`server.ts`):** `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy: camera=(), microphone=(), geolocation=()`, `Content-Security-Policy` restricting `object-src 'none'`, `frame-src 'none'`, `base-uri 'self'`, and `Cache-Control: no-store, no-cache, must-revalidate, private` on all `/api/*` routes.
+- **Security Headers (`next-app/next.config.ts`):** `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy: camera=(), microphone=(), geolocation=()`, `Content-Security-Policy` restricting `object-src 'none'`, `frame-src 'self' https://*.firebaseapp.com https://accounts.google.com`, `base-uri 'self'`, and `Cache-Control: no-store, no-cache, must-revalidate, private` on all `/api/*` routes.
 - **CSRF Protection:** Cookie-authenticated mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) verify `Origin`/`Referer` host against `Host` / `X-Forwarded-Host` (or `X-Requested-With`).
 - **RBAC & Data Confidentiality:** Every administrative endpoint checks `requireAuth`, `requireOwner`, and fine-grained permissions (`settings:manage`, `backups:export`, `accounting:manage`, etc.). Sellers receive HTTP `403` on Owner routes and never receive `purchasePricePaisa`, Weighted Average Cost (WAC), COGS, profit margins, or secret keys.
 - **Upload & Export Protection:** Uploaded product images, shop logos, documents, and expense attachments undergo strict server-side binary magic-byte inspection (`JPEG`, `PNG`, `WebP`, and `PDF` where permitted), blocking spoofed SVG/HTML/executable uploads (`400`). CSV and Excel exports neutralize spreadsheet formula prefixes.
@@ -36,7 +36,7 @@
 3. **`controlled_apply` (Maintenance Guard):** Live in-flight database overwrite via web request is intentionally blocked (`409 MAINTENANCE_RUNBOOK_REQUIRED`) to prevent partial ledger corruption during active POS requests. Log attempts are audited in `database_restore_logs`.
 
 ### Offline Maintenance Restore Procedure (Production Recovery)
-1. Announce maintenance window and scale down incoming web traffic (`tsx server.ts` / Cloud Run revisions).
+1. Announce maintenance window and pause incoming traffic to the Next.js deployment.
 2. Capture a pre-restore safety Turso backup/branch point via Turso CLI (`turso db branches` or snapshot).
 3. Download the verified target backup artifact via `GET /api/owner/backups/:id/download` (or verify its `X-Backup-SHA256` header).
 4. Initialize a clean Turso database target via `npm run turso:init-schema` and replay validated table inserts in FK dependency order inside serialized `BEGIN IMMEDIATE` transactions.

@@ -1,13 +1,12 @@
-# VelaCore Phase 6: Vercel Deployment Guide
+# VelaCore Vercel Deployment Guide
 
-**Architecture Preserved:**
+**Final Production Architecture:**
 - **Hosting:** Vercel (`Root Directory` left **blank/repository root**; root `vercel.json` builds `next-app` into `next-app/.next`)
 - **Application:** Next.js 16.5.1 App Router + React 19 + TypeScript + Tailwind CSS 4
 - **Runtime:** Node.js (`22.x` via root `package.json`; all API route handlers and SSR pages run on `nodejs`, zero Edge runtime)
 - **Database & ORM:** Turso (libSQL / SQLite) + Drizzle ORM 0.45.4 (**ONLY**)
 - **Object Storage:** Cloudflare R2 (**ONLY** — direct presigned PUT/GET URLs + Range magic-byte inspection + streaming backup exports; zero Vercel Blob)
 - **Authentication & Sessions:** Firebase Authentication + opaque HttpOnly server sessions stored in Turso (`velacore_session`, SHA-256 hashed)
-- **Legacy Fallback (Preserved for Phase 7):** Express 4 + Vite 8 (`server.ts`, `src/App.tsx`, `src/pages/*`, `src/server/routes/*`, `vite.config.ts`)
 
 ---
 
@@ -36,7 +35,7 @@ Configure the Vercel project (**Project Settings -> Build & Deployment**):
 | **Root Directory** | *(blank / repository root — do NOT set `next-app`)* |
 | **Include source files outside of the Root Directory** | N/A when Root Directory is repository root |
 | **Install Command** | `bun install --frozen-lockfile` |
-| **Build Command** | `npm run build:next` *(runs `NODE_ENV=production next build next-app` — never root Vite `npm run build`)* |
+| **Build Command** | `npm run build:next` *(runs `NODE_ENV=production next build next-app`; `npm run build` also aliases `npm run build:next`)* |
 | **Output Directory** | `next-app/.next` |
 | **Node.js Version** | `22.x` *(pinned via root `package.json` `engines.node`)* |
 
@@ -142,9 +141,9 @@ npx tsx src/server/scripts/verify-vercel-readiness.ts
 # 3. Verify strict environment variables (with target env loaded)
 NODE_ENV=production npm run env:check -- --strict
 
-# 4. Initialize/verify Turso schema non-destructively (against preview DB first, then prod DB)
+# 4. Run additive Turso migrations & verify schema parity (preview DB first, then prod DB)
+npm run turso:migrate
 npm run turso:verify-parity
-npm run turso:init-schema
 ```
 
 Before promoting Production:

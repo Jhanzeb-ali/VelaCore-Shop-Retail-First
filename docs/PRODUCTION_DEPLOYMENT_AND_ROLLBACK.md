@@ -13,9 +13,9 @@ VelaCore uses a **root-shared Next.js workspace layout**:
 
 Required runtime capabilities:
 - **Runtime:** Node.js `v22+` (`export const runtime = 'nodejs'` across API routes & SSR pages; Edge runtime is **incompatible** with `@libsql/client`, `@node-rs/argon2`, `firebase-admin`, `pdf-lib`, and `exceljs`).
-- **Build command (Next.js primary + fallback build):**
+- **Build command:**
   ```bash
-  npm ci && npm run build:next
+  bun install --frozen-lockfile && npm run build
   ```
 - **Start command (Next.js primary production target):**
   ```bash
@@ -73,14 +73,10 @@ Application rollbacks **must never wipe, drop, or reset Turso tables or R2 objec
    - Monitor `GET /api/health` (`status: "ok"`), HTTP `5xx` error rates, `/owner/settings/system-health`, and login/POS checkout smoke checks immediately after deploy.
 2. **Immediate Code Rollback (Platform Revision):**
    - Revert the active container/release to the previous known-good Next.js deployment revision, or redeploy the previous tagged Git commit using the existing production environment secrets.
-3. **Emergency Fallback to Express + Vite Runtime (Pre-Phase 7):**
-   - While Phase 6 preserves Express + Vite fallback files (`server.ts`, `src/App.tsx`, `src/pages/*`), switching the start command back to:
-     ```bash
-     npm run build && npm start
-     ```
-     immediately restores the verified Express 4 + Vite 8 runtime against the exact same Turso database and Cloudflare R2 bucket.
+3. **Revision-Only Rollback (Express + Vite Retired in Phase 7):**
+   - Legacy Express + Vite runtime files (`server.ts`, `vite.config.ts`, `src/App.tsx`, `src/server/routes/*`) were permanently retired in Phase 7. All production and local runtimes now use Next.js App Router (`next-app/`) directly against Turso and Cloudflare R2.
 4. **Schema Safety During Rollback:**
-   - Because Phase 6 introduces **zero** breaking database schema changes, older application revisions remain 100% schema-compatible with the 52-table Turso database.
+   - All schema migrations (`npm run turso:migrate`) are additive and non-destructive, keeping older recent Next.js revisions schema-compatible with the 52-table Turso database.
 5. **Post-Rollback Verification:**
    - Verify `GET /api/health` -> `200 ok`.
    - Sign in as Owner, confirm `/owner/dashboard` loads, verify `/owner/accounting/health`, and confirm no errors in server logs.

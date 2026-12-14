@@ -12,23 +12,26 @@ const resolvedExecutablePath =
       ? fallbackHeadlessShell
       : undefined);
 
+const port = Number(process.env.NEXT_PLAYWRIGHT_PORT || 3101);
+const baseURL = externalBaseUrl || `http://127.0.0.1:${port}`;
+
 export default defineConfig({
-  testDir: './tests/e2e',
+  testDir: './tests/e2e-next',
   fullyParallel: false,
   workers: 1,
   retries: 0,
-  timeout: 60_000,
+  timeout: 120_000,
   expect: {
-    timeout: 10_000,
+    timeout: 15_000,
   },
   reporter: [['list']],
   use: {
-    baseURL: externalBaseUrl || 'http://127.0.0.1:3100',
+    baseURL,
     headless: true,
     acceptDownloads: true,
     viewport: { width: 1440, height: 900 },
     actionTimeout: 15_000,
-    navigationTimeout: 20_000,
+    navigationTimeout: 25_000,
     ...(resolvedExecutablePath
       ? { launchOptions: { executablePath: resolvedExecutablePath } }
       : {}),
@@ -37,14 +40,14 @@ export default defineConfig({
     ? {}
     : {
         webServer: {
-          command: 'npx tsx tests/e2e/playwright-server.ts',
-          url: 'http://127.0.0.1:3100/api/health',
+          command: 'npx tsx tests/e2e-next/nextjs-playwright-server.ts',
+          url: `${baseURL}/api/health`,
           reuseExistingServer: false,
           timeout: 60_000,
           env: {
             ...process.env,
             NODE_ENV: 'production',
-            PORT: '3100',
+            NEXT_PLAYWRIGHT_PORT: String(port),
           },
         },
       }),

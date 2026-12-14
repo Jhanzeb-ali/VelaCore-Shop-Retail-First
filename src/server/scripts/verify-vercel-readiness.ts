@@ -193,17 +193,38 @@ function main() {
     }
   }
 
-  // 6. Legacy Express + Vite fallback preservation check
-  const legacyPaths = [
+  // 6. Legacy Express/Vite retirement & Next.js shared module check
+  const retiredLegacyPaths = [
     'server.ts',
     'vite.config.ts',
+    'index.html',
+    'src/main.tsx',
     'src/App.tsx',
-    'src/pages',
+    'src/server/app.ts',
+    'src/server/auth-middleware.ts',
+    'src/server/lib/auth/cookies.ts',
     'src/server/routes',
+    'public',
   ];
-  for (const lp of legacyPaths) {
-    if (!fs.existsSync(path.join(WORKSPACE_ROOT, lp))) {
-      failures.push(`Legacy Express/Vite fallback file/dir missing: ${lp}`);
+  for (const rp of retiredLegacyPaths) {
+    if (fs.existsSync(path.join(WORKSPACE_ROOT, rp))) {
+      failures.push(`Retired Express/Vite artifact still present: ${rp}`);
+    }
+  }
+
+  const requiredNextAndSharedPaths = [
+    'next-app/src/app/layout.tsx',
+    'next-app/src/app/page.tsx',
+    'next-app/src/instrumentation.ts',
+    'next-app/public/pwa-192x192.png',
+    'src/pages',
+    'src/components',
+    'src/db',
+    'src/server/services',
+  ];
+  for (const sp of requiredNextAndSharedPaths) {
+    if (!fs.existsSync(path.join(WORKSPACE_ROOT, sp))) {
+      failures.push(`Required Next.js or shared module missing: ${sp}`);
     }
   }
 
@@ -289,7 +310,7 @@ function main() {
     allRoutesNodeRuntime: missingNodeRuntime.length === 0 && edgeRoutes.length === 0,
     targetedMaxDurationRoutesCount: routesWithMaxDuration.length,
     cronEndpointsVerified: EXPECTED_CRONS.length,
-    legacyFallbackIntact: true,
+    expressViteRetired: retiredLegacyPaths.every((rp) => !fs.existsSync(path.join(WORKSPACE_ROOT, rp))),
     buildTraceChecked,
     requiredAppDir,
     requiredTracingRoot,

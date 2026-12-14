@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it, mock } from 'node:test';
@@ -9,7 +8,6 @@ import { desc, eq } from 'drizzle-orm';
 import { NextRequest } from 'next/server';
 import { getRuntimeTables, runWithTursoExecution } from '../src/db/runtime.ts';
 import { createTursoConnection, type TursoCompleteDatabase } from '../src/db/turso.ts';
-import { createVelaCoreApp } from '../src/server/app.ts';
 import { adminAuth } from '../src/server/firebase-admin.ts';
 import { createSellerAccount, updateSellerAccount } from '../src/server/services/seller.service.ts';
 import { hashSessionToken } from '../next-app/src/lib/auth/session.ts';
@@ -23,6 +21,7 @@ import { POST as nextChangePasswordPost } from '../next-app/src/app/api/auth/cha
 import { POST as nextLogoutPost } from '../next-app/src/app/api/auth/logout/route.ts';
 import { POST as nextLogoutAllPost } from '../next-app/src/app/api/auth/logout-all/route.ts';
 import { GET as nextSessionsGet } from '../next-app/src/app/api/auth/sessions/route.ts';
+import { GET as nextOwnerSecurityGet } from '../next-app/src/app/api/owner/security/route.ts';
 
 function extractCookieToken(headers: Headers): string | null {
   const anyHeaders = headers as unknown as { getSetCookie?: () => string[] };
@@ -105,53 +104,7 @@ async function readNextResponse(res: Response) {
   };
 }
 
-async function expressRequest(
-  baseUrl: string,
-  method: string,
-  urlPath: string,
-  options?: {
-    body?: unknown;
-    cookieToken?: string | null;
-    headers?: Record<string, string>;
-    omitCsrfHeader?: boolean;
-  }
-) {
-  const headers: Record<string, string> = {
-    ...(options?.omitCsrfHeader ? {} : { 'x-requested-with': 'VelaCoreParityTest' }),
-    ...(options?.cookieToken ? { cookie: `velacore_session=${encodeURIComponent(options.cookieToken)}` } : {}),
-    ...(options?.headers || {}),
-  };
-  let bodyStr: string | undefined;
-  if (options?.body !== undefined) {
-    bodyStr = JSON.stringify(options.body);
-    if (!headers['content-type'] && !headers['Content-Type']) {
-      headers['content-type'] = 'application/json';
-    }
-  }
-
-  const res = await fetch(`${baseUrl}${urlPath}`, {
-    method,
-    headers,
-    body: bodyStr,
-  });
-  const text = await res.text();
-  let json: any = null;
-  try {
-    json = JSON.parse(text);
-  } catch {
-    json = null;
-  }
-  return {
-    status: res.status,
-    headers: res.headers,
-    text,
-    json,
-    cookieToken: extractCookieToken(res.headers),
-    setCookies: getAllSetCookies(res.headers),
-  };
-}
-
-describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
+describe('Phase 3: Next.js App Router Auth & Security Verification Suite', () => {
   let tmpDir = '';
   let dbPath = '';
   let client1: Client;
@@ -159,8 +112,6 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
   let db1: TursoCompleteDatabase;
   let db2: TursoCompleteDatabase;
   let tables1: ReturnType<typeof getRuntimeTables>;
-  let expressServer: http.Server;
-  let expressBaseUrl = '';
 
   const savedBootstrapSecret = process.env.OWNER_BOOTSTRAP_SECRET;
   const BOOTSTRAP_SECRET = 'phase3-parity-bootstrap-secret-2026';
@@ -206,31 +157,10 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
     tables1 = getRuntimeTables();
     client2 = conn2.client;
     db2 = conn2.completeDb;
-
-    const expressApp = createVelaCoreApp({ isProduction: false });
-    expressServer = http.createServer((req, res) => {
-      void runWithTursoExecution({ client: client1, db: db1 }, async () => {
-        await new Promise<void>((resolve) => {
-          res.on('finish', resolve);
-          res.on('close', resolve);
-          expressApp(req, res);
-        });
-      });
-    });
-
-    await new Promise<void>((resolve) => {
-      expressServer.listen(0, '127.0.0.1', () => resolve());
-    });
-    const addr = expressServer.address();
-    assert(addr && typeof addr === 'object', 'Express server address should resolve');
-    expressBaseUrl = `http://127.0.0.1:${addr.port}`;
   });
 
   after(async () => {
     mock.restoreAll();
-    if (expressServer) {
-      await new Promise<void>((resolve) => expressServer.close(() => resolve()));
-    }
     try {
       client1?.close();
     } catch {
@@ -282,7 +212,7 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
     process.env.OWNER_BOOTSTRAP_SECRET = BOOTSTRAP_SECRET;
   });
 
-  it('2. rejects incorrect OWNER_BOOTSTRAP_SECRET identically in Express and Next.js', async () => {
+  it('2. rejects incorrect OWNER_BOOTSTRAP_SECRET across Turso connections', async () => {
     process.env.OWNER_BOOTSTRAP_SECRET = BOOTSTRAP_SECRET;
     const payload = {
       fullName: 'Parity Owner',
@@ -292,12 +222,19 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
       bootstrapSecret: 'wrong-bootstrap-secret',
     };
 
-    const [expRes, nextRes] = await Promise.all([
-      expressRequest(expressBaseUrl, 'POST', '/api/auth/bootstrap-owner', {
-        body: payload,
-        headers: { 'x-forwarded-for': '198.51.100.10' },
-      }),
+    const [res1, res2] = await Promise.all([
       withDb1(async () =>
+        readNextResponse(
+          await nextBootstrapOwnerPost(
+            makeNextRequest('/api/auth/bootstrap-owner', {
+              method: 'POST',
+              body: payload,
+              headers: { 'x-forwarded-for': '198.51.100.10' },
+            })
+          )
+        )
+      ),
+      withDb2(async () =>
         readNextResponse(
           await nextBootstrapOwnerPost(
             makeNextRequest('/api/auth/bootstrap-owner', {
@@ -310,10 +247,10 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
       ),
     ]);
 
-    assert.equal(expRes.status, 403);
-    assert.equal(nextRes.status, 403);
-    assert.equal(expRes.json.error.code, 'INVALID_BOOTSTRAP_SECRET');
-    assert.equal(nextRes.json.error.code, 'INVALID_BOOTSTRAP_SECRET');
+    assert.equal(res1.status, 403);
+    assert.equal(res2.status, 403);
+    assert.equal(res1.json.error.code, 'INVALID_BOOTSTRAP_SECRET');
+    assert.equal(res2.json.error.code, 'INVALID_BOOTSTRAP_SECRET');
   });
 
   it('3-5. handles concurrent Owner bootstrap atomically (only 1 succeeds), sets HttpOnly cookie, writes audit log, and blocks subsequent bootstrap', async () => {
@@ -388,12 +325,19 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
     );
     assert.equal(claimAudits.length, 1);
 
-    // Subsequent bootstrap blocked in BOTH Express and Next.js
-    const [expAfter, nextAfter, statusAfter] = await Promise.all([
-      expressRequest(expressBaseUrl, 'POST', '/api/auth/bootstrap-owner', {
-        body: validPayloadB,
-        headers: { 'x-forwarded-for': '198.51.100.22' },
-      }),
+    // Subsequent bootstrap blocked across connections
+    const [afterConn2, nextAfter, statusAfter] = await Promise.all([
+      withDb2(async () =>
+        readNextResponse(
+          await nextBootstrapOwnerPost(
+            makeNextRequest('/api/auth/bootstrap-owner', {
+              method: 'POST',
+              body: validPayloadB,
+              headers: { 'x-forwarded-for': '198.51.100.22' },
+            })
+          )
+        )
+      ),
       withDb1(async () =>
         readNextResponse(
           await nextBootstrapOwnerPost(
@@ -408,19 +352,26 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
       withDb1(async () => readNextResponse(await nextBootstrapStatusGet())),
     ]);
 
-    assert.equal(expAfter.status, 403);
+    assert.equal(afterConn2.status, 403);
     assert.equal(nextAfter.status, 403);
-    assert.equal(expAfter.json.error.code, 'BOOTSTRAP_DISABLED');
+    assert.equal(afterConn2.json.error.code, 'BOOTSTRAP_DISABLED');
     assert.equal(nextAfter.json.error.code, 'BOOTSTRAP_DISABLED');
     assert.equal(statusAfter.json.needsOwnerSetup, false);
   });
 
-  it('6. supports Owner login in Next.js and Express with identical cookie security attributes', async () => {
-    const [expLogin, nextHttpLogin, nextHttpsLogin] = await Promise.all([
-      expressRequest(expressBaseUrl, 'POST', '/api/auth/login', {
-        body: { identifier: OWNER_USERNAME, password: OWNER_PASSWORD },
-        headers: { 'x-forwarded-for': '198.51.100.30' },
-      }),
+  it('6. supports Owner login in Next.js with HTTP vs HTTPS cookie security attributes and cross-connection /api/auth/me', async () => {
+    const [nextUsernameLogin, nextHttpLogin, nextHttpsLogin] = await Promise.all([
+      withDb2(async () =>
+        readNextResponse(
+          await nextLoginPost(
+            makeNextRequest('/api/auth/login', {
+              method: 'POST',
+              body: { identifier: OWNER_USERNAME, password: OWNER_PASSWORD },
+              headers: { 'x-forwarded-for': '198.51.100.30' },
+            })
+          )
+        )
+      ),
       withDb1(async () =>
         readNextResponse(
           await nextLoginPost(
@@ -448,10 +399,10 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
       ),
     ]);
 
-    assert.equal(expLogin.status, 200);
+    assert.equal(nextUsernameLogin.status, 200);
     assert.equal(nextHttpLogin.status, 200);
     assert.equal(nextHttpsLogin.status, 200);
-    assert.equal(nextHttpLogin.json.user.id, expLogin.json.user.id);
+    assert.equal(nextHttpLogin.json.user.id, nextUsernameLogin.json.user.id);
     assert.equal((nextHttpLogin.json.user as any).passwordHash, undefined);
 
     // Verify local HTTP cookie attributes vs HTTPS proxy cookie attributes
@@ -466,24 +417,31 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
     assert.match(httpsCookieHeader, /SameSite=None/i);
     assert.match(httpsCookieHeader, /Partitioned/i);
 
-    // Verify Express session works against Next.js /api/auth/me and vice versa (shared Turso DB!)
-    const expressCookieForNext = await withDb1(async () =>
-      readNextResponse(
-        await nextMeGet(
-          makeNextRequest('/api/auth/me', {
-            cookieToken: expLogin.cookieToken,
-          })
+    // Verify session works across independent Turso connections
+    const [meConn1, meConn2] = await Promise.all([
+      withDb1(async () =>
+        readNextResponse(
+          await nextMeGet(
+            makeNextRequest('/api/auth/me', {
+              cookieToken: nextUsernameLogin.cookieToken,
+            })
+          )
         )
-      )
-    );
-    assert.equal(expressCookieForNext.status, 200);
-    assert.equal(expressCookieForNext.json.user.role, 'owner');
-
-    const nextCookieForExpress = await expressRequest(expressBaseUrl, 'GET', '/api/auth/me', {
-      cookieToken: nextHttpLogin.cookieToken,
-    });
-    assert.equal(nextCookieForExpress.status, 200);
-    assert.equal(nextCookieForExpress.json.user.role, 'owner');
+      ),
+      withDb2(async () =>
+        readNextResponse(
+          await nextMeGet(
+            makeNextRequest('/api/auth/me', {
+              cookieToken: nextHttpLogin.cookieToken,
+            })
+          )
+        )
+      ),
+    ]);
+    assert.equal(meConn1.status, 200);
+    assert.equal(meConn1.json.user.role, 'owner');
+    assert.equal(meConn2.status, 200);
+    assert.equal(meConn2.json.user.role, 'owner');
 
     ownerCookie = nextHttpLogin.cookieToken!;
   });
@@ -518,10 +476,17 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
         )
       )
     );
-    const loginB = await expressRequest(expressBaseUrl, 'POST', '/api/auth/login', {
-      body: { identifier: SELLER_USERNAME, password: SELLER_TEMP_PW },
-      headers: { 'x-forwarded-for': '198.51.100.41' },
-    });
+    const loginB = await withDb2(async () =>
+      readNextResponse(
+        await nextLoginPost(
+          makeNextRequest('/api/auth/login', {
+            method: 'POST',
+            body: { identifier: SELLER_USERNAME, password: SELLER_TEMP_PW },
+            headers: { 'x-forwarded-for': '198.51.100.41' },
+          })
+        )
+      )
+    );
 
     assert.equal(loginA.status, 200);
     assert.equal(loginB.status, 200);
@@ -536,19 +501,23 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
     );
     assert.equal(meDuringPwChange.status, 200);
 
-    // Other protected routes block with 403 PASSWORD_CHANGE_REQUIRED in both Express and Next.js
-    const [expBlocked, nextBlocked] = await Promise.all([
-      expressRequest(expressBaseUrl, 'GET', '/api/owner/security', { cookieToken: tokenA }),
+    // Other protected routes block with 403 PASSWORD_CHANGE_REQUIRED
+    const [secBlocked, sessBlocked] = await Promise.all([
+      withDb1(async () =>
+        readNextResponse(
+          await nextOwnerSecurityGet(makeNextRequest('/api/owner/security', { cookieToken: tokenA }))
+        )
+      ),
       withDb1(async () =>
         readNextResponse(
           await nextSessionsGet(makeNextRequest('/api/auth/sessions', { cookieToken: tokenA }))
         )
       ),
     ]);
-    assert.equal(expBlocked.status, 403);
-    assert.equal(nextBlocked.status, 403);
-    assert.equal(expBlocked.json.error.code, 'PASSWORD_CHANGE_REQUIRED');
-    assert.equal(nextBlocked.json.error.code, 'PASSWORD_CHANGE_REQUIRED');
+    assert.equal(secBlocked.status, 403);
+    assert.equal(sessBlocked.status, 403);
+    assert.equal(secBlocked.json.error.code, 'PASSWORD_CHANGE_REQUIRED');
+    assert.equal(sessBlocked.json.error.code, 'PASSWORD_CHANGE_REQUIRED');
 
     // Change password via Next.js POST /api/auth/change-password
     const changeRes = await withDb1(async () =>
@@ -595,12 +564,19 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
   });
 
   it('8-9. rejects invalid passwords (401), enforces account lockout (423), and enforces persistent rate limit (429 + Retry-After)', async () => {
-    // 1) Invalid password parity + LOGIN_FAILED audit log (sequential so attempt count increments deterministically)
-    const expBad = await expressRequest(expressBaseUrl, 'POST', '/api/auth/login', {
-      body: { identifier: SELLER_USERNAME, password: 'WrongPassword!1' },
-      headers: { 'x-forwarded-for': '198.51.100.50' },
-    });
-    const nextBad = await withDb1(async () =>
+    // 1) Invalid password + LOGIN_FAILED audit log (sequential so attempt count increments deterministically)
+    const bad1 = await withDb1(async () =>
+      readNextResponse(
+        await nextLoginPost(
+          makeNextRequest('/api/auth/login', {
+            method: 'POST',
+            body: { identifier: SELLER_USERNAME, password: 'WrongPassword!1' },
+            headers: { 'x-forwarded-for': '198.51.100.50' },
+          })
+        )
+      )
+    );
+    const bad2 = await withDb2(async () =>
       readNextResponse(
         await nextLoginPost(
           makeNextRequest('/api/auth/login', {
@@ -611,10 +587,10 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
         )
       )
     );
-    assert.equal(expBad.status, 401);
-    assert.equal(nextBad.status, 401);
-    assert.equal(expBad.json.error.code, 'INVALID_CREDENTIALS');
-    assert.equal(nextBad.json.error.code, 'INVALID_CREDENTIALS');
+    assert.equal(bad1.status, 401);
+    assert.equal(bad2.status, 401);
+    assert.equal(bad1.json.error.code, 'INVALID_CREDENTIALS');
+    assert.equal(bad2.json.error.code, 'INVALID_CREDENTIALS');
 
     // 2) Trigger lockout after maxLoginAttempts (default 5: 2 already failed, 3 more -> locks)
     for (let i = 0; i < 3; i++) {
@@ -629,12 +605,19 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
       );
     }
 
-    const [expLocked, nextLocked] = await Promise.all([
-      expressRequest(expressBaseUrl, 'POST', '/api/auth/login', {
-        body: { identifier: SELLER_USERNAME, password: SELLER_NEW_PW },
-        headers: { 'x-forwarded-for': '198.51.100.70' },
-      }),
+    const [locked1, locked2] = await Promise.all([
       withDb1(async () =>
+        readNextResponse(
+          await nextLoginPost(
+            makeNextRequest('/api/auth/login', {
+              method: 'POST',
+              body: { identifier: SELLER_USERNAME, password: SELLER_NEW_PW },
+              headers: { 'x-forwarded-for': '198.51.100.70' },
+            })
+          )
+        )
+      ),
+      withDb2(async () =>
         readNextResponse(
           await nextLoginPost(
             makeNextRequest('/api/auth/login', {
@@ -646,10 +629,10 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
         )
       ),
     ]);
-    assert.equal(expLocked.status, 423);
-    assert.equal(nextLocked.status, 423);
-    assert.equal(expLocked.json.error.code, 'ACCOUNT_LOCKED');
-    assert.equal(nextLocked.json.error.code, 'ACCOUNT_LOCKED');
+    assert.equal(locked1.status, 423);
+    assert.equal(locked2.status, 423);
+    assert.equal(locked1.json.error.code, 'ACCOUNT_LOCKED');
+    assert.equal(locked2.json.error.code, 'ACCOUNT_LOCKED');
 
     // Clear lock so subsequent seller tests work cleanly
     await withDb1(async () => {
@@ -711,17 +694,27 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
   });
 
   it('10-14. verifies Firebase Google tokens (invalid/expired/revoked/unverified/uninvited/verified) & honors sessionTimeoutMinutes', async () => {
-    // 10. Invalid Firebase token
+    // 10. Invalid Firebase token (/api/auth/google and /api/auth/google-verify)
     const invalidMock = mock.method(adminAuth, 'verifyIdToken', async () => {
       throw Object.assign(new Error('Decoding Firebase ID token failed'), {
         code: 'auth/argument-error',
       });
     });
     try {
-      const [expInvalid, nextInvalid] = await Promise.all([
-        expressRequest(expressBaseUrl, 'POST', '/api/auth/google-verify', {
-          headers: { authorization: 'Bearer malformed-token-123456' },
-        }),
+      const [verifyInvalid, googleInvalid] = await Promise.all([
+        withDb1(async () =>
+          readNextResponse(
+            await nextGoogleVerifyPost(
+              makeNextRequest('/api/auth/google-verify', {
+                method: 'POST',
+                headers: {
+                  authorization: 'Bearer malformed-token-123456',
+                  'x-forwarded-for': '203.0.113.10',
+                },
+              })
+            )
+          )
+        ),
         withDb1(async () =>
           readNextResponse(
             await nextGooglePost(
@@ -736,9 +729,9 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
           )
         ),
       ]);
-      assert.equal(expInvalid.status, 401);
-      assert.equal(nextInvalid.status, 401);
-      assert.equal(nextInvalid.json.error.code, 'INVALID_FIREBASE_TOKEN');
+      assert.equal(verifyInvalid.status, 401);
+      assert.equal(googleInvalid.status, 401);
+      assert.equal(googleInvalid.json.error.code, 'INVALID_FIREBASE_TOKEN');
     } finally {
       invalidMock.mock.restore();
     }
@@ -750,10 +743,20 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
       });
     });
     try {
-      const [expExpired, nextExpired] = await Promise.all([
-        expressRequest(expressBaseUrl, 'POST', '/api/auth/google-verify', {
-          headers: { authorization: 'Bearer expired-token-123456' },
-        }),
+      const [verifyExpired, googleExpired] = await Promise.all([
+        withDb1(async () =>
+          readNextResponse(
+            await nextGoogleVerifyPost(
+              makeNextRequest('/api/auth/google-verify', {
+                method: 'POST',
+                headers: {
+                  authorization: 'Bearer expired-token-123456',
+                  'x-forwarded-for': '203.0.113.11',
+                },
+              })
+            )
+          )
+        ),
         withDb1(async () =>
           readNextResponse(
             await nextGooglePost(
@@ -768,9 +771,9 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
           )
         ),
       ]);
-      assert.equal(expExpired.status, 401);
-      assert.equal(nextExpired.status, 401);
-      assert.equal(nextExpired.json.error.code, 'FIREBASE_TOKEN_EXPIRED');
+      assert.equal(verifyExpired.status, 401);
+      assert.equal(googleExpired.status, 401);
+      assert.equal(googleExpired.json.error.code, 'FIREBASE_TOKEN_EXPIRED');
     } finally {
       expiredMock.mock.restore();
     }
@@ -782,10 +785,20 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
       });
     });
     try {
-      const [expRevoked, nextRevoked] = await Promise.all([
-        expressRequest(expressBaseUrl, 'POST', '/api/auth/google-verify', {
-          headers: { authorization: 'Bearer revoked-token-123456' },
-        }),
+      const [googleRevoked, verifyRevoked] = await Promise.all([
+        withDb1(async () =>
+          readNextResponse(
+            await nextGooglePost(
+              makeNextRequest('/api/auth/google', {
+                method: 'POST',
+                headers: {
+                  authorization: 'Bearer revoked-token-123456',
+                  'x-forwarded-for': '203.0.113.12',
+                },
+              })
+            )
+          )
+        ),
         withDb1(async () =>
           readNextResponse(
             await nextGoogleVerifyPost(
@@ -798,9 +811,9 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
           )
         ),
       ]);
-      assert.equal(expRevoked.status, 401);
-      assert.equal(nextRevoked.status, 401);
-      assert.equal(nextRevoked.json.error.code, 'FIREBASE_TOKEN_REVOKED');
+      assert.equal(googleRevoked.status, 401);
+      assert.equal(verifyRevoked.status, 401);
+      assert.equal(verifyRevoked.json.error.code, 'FIREBASE_TOKEN_REVOKED');
     } finally {
       revokedMock.mock.restore();
     }
@@ -812,10 +825,20 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
       email_verified: false,
     }) as any);
     try {
-      const [expUnverified, nextUnverified] = await Promise.all([
-        expressRequest(expressBaseUrl, 'POST', '/api/auth/google-verify', {
-          headers: { authorization: 'Bearer unverified-token-123456' },
-        }),
+      const [verifyUnverified, googleUnverified] = await Promise.all([
+        withDb1(async () =>
+          readNextResponse(
+            await nextGoogleVerifyPost(
+              makeNextRequest('/api/auth/google-verify', {
+                method: 'POST',
+                headers: {
+                  authorization: 'Bearer unverified-token-123456',
+                  'x-forwarded-for': '203.0.113.13',
+                },
+              })
+            )
+          )
+        ),
         withDb1(async () =>
           readNextResponse(
             await nextGooglePost(
@@ -830,8 +853,8 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
           )
         ),
       ]);
-      assert.equal(expUnverified.status, 403);
-      assert.equal(nextUnverified.status, 403);
+      assert.equal(verifyUnverified.status, 403);
+      assert.equal(googleUnverified.status, 403);
     } finally {
       unverifiedMock.mock.restore();
     }
@@ -843,10 +866,20 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
       email_verified: true,
     }) as any);
     try {
-      const [expStranger, nextStranger] = await Promise.all([
-        expressRequest(expressBaseUrl, 'POST', '/api/auth/google-verify', {
-          headers: { authorization: 'Bearer stranger-token-123456' },
-        }),
+      const [verifyStranger, googleStranger] = await Promise.all([
+        withDb1(async () =>
+          readNextResponse(
+            await nextGoogleVerifyPost(
+              makeNextRequest('/api/auth/google-verify', {
+                method: 'POST',
+                headers: {
+                  authorization: 'Bearer stranger-token-123456',
+                  'x-forwarded-for': '203.0.113.14',
+                },
+              })
+            )
+          )
+        ),
         withDb1(async () =>
           readNextResponse(
             await nextGooglePost(
@@ -859,10 +892,10 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
           )
         ),
       ]);
-      assert.equal(expStranger.status, 403);
-      assert.equal(nextStranger.status, 403);
-      assert.equal(expStranger.json.error.code, 'FORBIDDEN');
-      assert.equal(nextStranger.json.error.code, 'FORBIDDEN');
+      assert.equal(verifyStranger.status, 403);
+      assert.equal(googleStranger.status, 403);
+      assert.equal(verifyStranger.json.error.code, 'FORBIDDEN');
+      assert.equal(googleStranger.json.error.code, 'FORBIDDEN');
 
       const strangerRows = await withDb1(async () =>
         db1.select().from(tables1.users).where(eq(tables1.users.email, 'stranger@velacore.pk'))
@@ -951,12 +984,19 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
     );
 
     // 1) Password login rejected with 403 ACCOUNT_INACTIVE
-    const [expPwDisabled, nextPwDisabled] = await Promise.all([
-      expressRequest(expressBaseUrl, 'POST', '/api/auth/login', {
-        body: { identifier: SELLER_USERNAME, password: SELLER_NEW_PW },
-        headers: { 'x-forwarded-for': '203.0.113.21' },
-      }),
+    const [pwDisabled1, pwDisabled2] = await Promise.all([
       withDb1(async () =>
+        readNextResponse(
+          await nextLoginPost(
+            makeNextRequest('/api/auth/login', {
+              method: 'POST',
+              body: { identifier: SELLER_USERNAME, password: SELLER_NEW_PW },
+              headers: { 'x-forwarded-for': '203.0.113.21' },
+            })
+          )
+        )
+      ),
+      withDb2(async () =>
         readNextResponse(
           await nextLoginPost(
             makeNextRequest('/api/auth/login', {
@@ -968,10 +1008,10 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
         )
       ),
     ]);
-    assert.equal(expPwDisabled.status, 403);
-    assert.equal(nextPwDisabled.status, 403);
-    assert.equal(expPwDisabled.json.error.code, 'ACCOUNT_INACTIVE');
-    assert.equal(nextPwDisabled.json.error.code, 'ACCOUNT_INACTIVE');
+    assert.equal(pwDisabled1.status, 403);
+    assert.equal(pwDisabled2.status, 403);
+    assert.equal(pwDisabled1.json.error.code, 'ACCOUNT_INACTIVE');
+    assert.equal(pwDisabled2.json.error.code, 'ACCOUNT_INACTIVE');
 
     // 2) Google login rejected with 403 ACCOUNT_INACTIVE
     const disabledFbMock = mock.method(adminAuth, 'verifyIdToken', async () => ({
@@ -1065,35 +1105,28 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
     sellerCookie = reactivatedLogin.cookieToken!;
   });
 
-  it('16-18. rejects missing, invalid, and expired session cookies with 401 parity and cookie clearing', async () => {
+  it('16-18. rejects missing, invalid, and expired session cookies with 401 and cookie clearing', async () => {
     // 16. Missing cookie -> 401 UNAUTHORIZED
-    const [expMissing, nextMissing] = await Promise.all([
-      expressRequest(expressBaseUrl, 'GET', '/api/auth/me'),
+    const [missing1, missing2] = await Promise.all([
       withDb1(async () => readNextResponse(await nextMeGet(makeNextRequest('/api/auth/me')))),
+      withDb2(async () => readNextResponse(await nextMeGet(makeNextRequest('/api/auth/me')))),
     ]);
-    assert.equal(expMissing.status, 401);
-    assert.equal(nextMissing.status, 401);
-    assert.equal(expMissing.json.error.code, 'UNAUTHORIZED');
-    assert.equal(nextMissing.json.error.code, 'UNAUTHORIZED');
+    assert.equal(missing1.status, 401);
+    assert.equal(missing2.status, 401);
+    assert.equal(missing1.json.error.code, 'UNAUTHORIZED');
+    assert.equal(missing2.json.error.code, 'UNAUTHORIZED');
 
     // 17. Invalid cookie -> 401 SESSION_EXPIRED + clears cookie
-    const [expInvalidCookie, nextInvalidCookie] = await Promise.all([
-      expressRequest(expressBaseUrl, 'GET', '/api/auth/me', {
-        cookieToken: 'totally-fake-session-token-xyz',
-      }),
-      withDb1(async () =>
-        readNextResponse(
-          await nextMeGet(
-            makeNextRequest('/api/auth/me', {
-              cookieToken: 'totally-fake-session-token-xyz',
-            })
-          )
+    const nextInvalidCookie = await withDb1(async () =>
+      readNextResponse(
+        await nextMeGet(
+          makeNextRequest('/api/auth/me', {
+            cookieToken: 'totally-fake-session-token-xyz',
+          })
         )
-      ),
-    ]);
-    assert.equal(expInvalidCookie.status, 401);
+      )
+    );
     assert.equal(nextInvalidCookie.status, 401);
-    assert.equal(expInvalidCookie.json.error.code, 'SESSION_EXPIRED');
     assert.equal(nextInvalidCookie.json.error.code, 'SESSION_EXPIRED');
     assert.match(nextInvalidCookie.setCookies.join('; '), /Max-Age=0/i);
 
@@ -1117,24 +1150,25 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
         .where(eq(tables1.sessions.tokenHash, hashSessionToken(expiredToken)));
     });
 
-    const [expExpiredRes, nextExpiredRes] = await Promise.all([
-      expressRequest(expressBaseUrl, 'GET', '/api/auth/me', { cookieToken: expiredToken }),
-      withDb1(async () =>
-        readNextResponse(
-          await nextMeGet(makeNextRequest('/api/auth/me', { cookieToken: expiredToken }))
-        )
-      ),
-    ]);
-    assert.equal(expExpiredRes.status, 401);
+    const nextExpiredRes = await withDb1(async () =>
+      readNextResponse(
+        await nextMeGet(makeNextRequest('/api/auth/me', { cookieToken: expiredToken }))
+      )
+    );
     assert.equal(nextExpiredRes.status, 401);
-    assert.equal(expExpiredRes.json.error.code, 'SESSION_EXPIRED');
     assert.equal(nextExpiredRes.json.error.code, 'SESSION_EXPIRED');
     assert.match(nextExpiredRes.setCookies.join('; '), /Max-Age=0/i);
   });
 
-  it('19-20. enforces Owner-only RBAC parity on /api/auth/sessions vs Express /api/owner/security and never exposes tokenHash', async () => {
-    const [expOwnerSec, nextOwnerSessions, expSellerSec, nextSellerSessions] = await Promise.all([
-      expressRequest(expressBaseUrl, 'GET', '/api/owner/security', { cookieToken: ownerCookie }),
+  it('19-20. enforces Owner-only RBAC on /api/auth/sessions and /api/owner/security and never exposes tokenHash', async () => {
+    const [nextOwnerSec, nextOwnerSessions, nextSellerSec, nextSellerSessions] = await Promise.all([
+      withDb1(async () =>
+        readNextResponse(
+          await nextOwnerSecurityGet(
+            makeNextRequest('/api/owner/security', { cookieToken: ownerCookie })
+          )
+        )
+      ),
       withDb1(async () =>
         readNextResponse(
           await nextSessionsGet(
@@ -1142,7 +1176,13 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
           )
         )
       ),
-      expressRequest(expressBaseUrl, 'GET', '/api/owner/security', { cookieToken: sellerCookie }),
+      withDb1(async () =>
+        readNextResponse(
+          await nextOwnerSecurityGet(
+            makeNextRequest('/api/owner/security', { cookieToken: sellerCookie })
+          )
+        )
+      ),
       withDb1(async () =>
         readNextResponse(
           await nextSessionsGet(
@@ -1152,91 +1192,75 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
       ),
     ]);
 
-    assert.equal(expOwnerSec.status, 200);
+    assert.equal(nextOwnerSec.status, 200);
     assert.equal(nextOwnerSessions.status, 200);
     assert(Array.isArray(nextOwnerSessions.json.sessions));
     assert(nextOwnerSessions.json.sessions.length >= 1);
     assert.equal(nextOwnerSessions.text.includes('tokenHash'), false);
 
-    assert.equal(expSellerSec.status, 403);
+    assert.equal(nextSellerSec.status, 403);
     assert.equal(nextSellerSessions.status, 403);
-    assert.equal(expSellerSec.json.error.code, 'FORBIDDEN');
+    assert.equal(nextSellerSec.json.error.code, 'FORBIDDEN');
     assert.equal(nextSellerSessions.json.error.code, 'FORBIDDEN');
   });
 
-  it('21-22. enforces CSRF Origin / Referer / X-Requested-With parity across Express and Next.js cookie mutations', async () => {
+  it('21-22. enforces CSRF Origin / Referer / X-Requested-With checks across Next.js cookie mutations', async () => {
     // 21. Missing Origin, Referer, and X-Requested-With -> 403 CSRF_FAILED
-    const [expMissingCsrf, nextMissingCsrf, nextLogoutMissingCsrf, nextLogoutAllMissingCsrf] =
-      await Promise.all([
-        expressRequest(expressBaseUrl, 'POST', '/api/auth/change-password', {
-          cookieToken: sellerCookie,
-          omitCsrfHeader: true,
-          body: { currentPassword: SELLER_NEW_PW, newPassword: 'AnotherStrongPass@9' },
-        }),
-        withDb1(async () =>
-          readNextResponse(
-            await nextChangePasswordPost(
-              makeNextRequest('/api/auth/change-password', {
-                method: 'POST',
-                cookieToken: sellerCookie,
-                omitCsrfHeader: true,
-                body: { currentPassword: SELLER_NEW_PW, newPassword: 'AnotherStrongPass@9' },
-              })
-            )
+    const [nextMissingCsrf, nextLogoutMissingCsrf, nextLogoutAllMissingCsrf] = await Promise.all([
+      withDb1(async () =>
+        readNextResponse(
+          await nextChangePasswordPost(
+            makeNextRequest('/api/auth/change-password', {
+              method: 'POST',
+              cookieToken: sellerCookie,
+              omitCsrfHeader: true,
+              body: { currentPassword: SELLER_NEW_PW, newPassword: 'AnotherStrongPass@9' },
+            })
           )
-        ),
-        withDb1(async () =>
-          readNextResponse(
-            await nextLogoutPost(
-              makeNextRequest('/api/auth/logout', {
-                method: 'POST',
-                cookieToken: sellerCookie,
-                omitCsrfHeader: true,
-              })
-            )
-          )
-        ),
-        withDb1(async () =>
-          readNextResponse(
-            await nextLogoutAllPost(
-              makeNextRequest('/api/auth/logout-all', {
-                method: 'POST',
-                cookieToken: sellerCookie,
-                omitCsrfHeader: true,
-              })
-            )
-          )
-        ),
-      ]);
-
-    assert.equal(expMissingCsrf.status, 403);
-    assert.equal(nextMissingCsrf.status, 403);
-    assert.equal(nextLogoutMissingCsrf.status, 403);
-    assert.equal(nextLogoutAllMissingCsrf.status, 403);
-    assert.equal(expMissingCsrf.json.error.code, 'CSRF_FAILED');
-    assert.equal(nextMissingCsrf.json.error.code, 'CSRF_FAILED');
-
-    // 22. Forged cross-site Origin -> 403 CSRF_FAILED even if X-Requested-With is set
-    const [expBadOrigin, nextBadOrigin] = await Promise.all([
-      expressRequest(expressBaseUrl, 'POST', '/api/auth/logout', {
-        cookieToken: sellerCookie,
-        headers: { origin: 'https://evil.example.com' },
-      }),
+        )
+      ),
       withDb1(async () =>
         readNextResponse(
           await nextLogoutPost(
             makeNextRequest('/api/auth/logout', {
               method: 'POST',
               cookieToken: sellerCookie,
-              headers: { origin: 'https://evil.example.com' },
+              omitCsrfHeader: true,
+            })
+          )
+        )
+      ),
+      withDb1(async () =>
+        readNextResponse(
+          await nextLogoutAllPost(
+            makeNextRequest('/api/auth/logout-all', {
+              method: 'POST',
+              cookieToken: sellerCookie,
+              omitCsrfHeader: true,
             })
           )
         )
       ),
     ]);
-    assert.equal(expBadOrigin.status, 403);
+
+    assert.equal(nextMissingCsrf.status, 403);
+    assert.equal(nextLogoutMissingCsrf.status, 403);
+    assert.equal(nextLogoutAllMissingCsrf.status, 403);
+    assert.equal(nextMissingCsrf.json.error.code, 'CSRF_FAILED');
+
+    // 22. Forged cross-site Origin -> 403 CSRF_FAILED even if X-Requested-With is set
+    const nextBadOrigin = await withDb1(async () =>
+      readNextResponse(
+        await nextLogoutPost(
+          makeNextRequest('/api/auth/logout', {
+            method: 'POST',
+            cookieToken: sellerCookie,
+            headers: { origin: 'https://evil.example.com' },
+          })
+        )
+      )
+    );
     assert.equal(nextBadOrigin.status, 403);
-    assert.equal(expBadOrigin.json.error.code, 'CSRF_FAILED');
     assert.equal(nextBadOrigin.json.error.code, 'CSRF_FAILED');
 
     // Valid same-host Origin without X-Requested-With is accepted!
@@ -1298,17 +1322,19 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
     assert.equal(logout1.status, 200);
     assert.match(logout1.setCookies.join('; '), /Max-Age=0/i);
 
-    const [s1ReplayNext, s1ReplayExp, s2Check] = await Promise.all([
+    const [s1Replay1, s1Replay2, s2Check] = await Promise.all([
       withDb1(async () =>
         readNextResponse(await nextMeGet(makeNextRequest('/api/auth/me', { cookieToken: s1.cookieToken })))
       ),
-      expressRequest(expressBaseUrl, 'GET', '/api/auth/me', { cookieToken: s1.cookieToken }),
+      withDb2(async () =>
+        readNextResponse(await nextMeGet(makeNextRequest('/api/auth/me', { cookieToken: s1.cookieToken })))
+      ),
       withDb1(async () =>
         readNextResponse(await nextMeGet(makeNextRequest('/api/auth/me', { cookieToken: s2.cookieToken })))
       ),
     ]);
-    assert.equal(s1ReplayNext.status, 401);
-    assert.equal(s1ReplayExp.status, 401);
+    assert.equal(s1Replay1.status, 401);
+    assert.equal(s1Replay2.status, 401);
     assert.equal(s2Check.status, 200);
 
     // 24. Logout-all using s2 -> revokes s2 AND any earlier ownerCookie
@@ -1329,7 +1355,9 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
       withDb1(async () =>
         readNextResponse(await nextMeGet(makeNextRequest('/api/auth/me', { cookieToken: s2.cookieToken })))
       ),
-      expressRequest(expressBaseUrl, 'GET', '/api/auth/me', { cookieToken: ownerCookie }),
+      withDb2(async () =>
+        readNextResponse(await nextMeGet(makeNextRequest('/api/auth/me', { cookieToken: ownerCookie })))
+      ),
     ]);
     assert.equal(s2After.status, 401);
     assert.equal(origOwnerAfter.status, 401);
@@ -1341,32 +1369,17 @@ describe('Phase 3: Next.js App Router Auth & Security Parity Suite', () => {
     assert(latestLogs.some((l) => l.action === 'LOGOUT_ALL_SESSIONS'));
   });
 
-  it('25. returns clean 503 TURSO_NOT_CONFIGURED parity when TURSO_DATABASE_URL is unset outside scoped DB context', async () => {
+  it('25. returns clean 503 TURSO_NOT_CONFIGURED when TURSO_DATABASE_URL is unset outside scoped DB context', async () => {
     const prevTursoUrl = process.env.TURSO_DATABASE_URL;
     const prevTursoToken = process.env.TURSO_AUTH_TOKEN;
     delete process.env.TURSO_DATABASE_URL;
     delete process.env.TURSO_AUTH_TOKEN;
 
-    const bareExpressApp = createVelaCoreApp({ isProduction: false });
-    const bareServer = http.createServer(bareExpressApp);
-    await new Promise<void>((resolve) => bareServer.listen(0, '127.0.0.1', () => resolve()));
-
     try {
-      const addr = bareServer.address();
-      assert(addr && typeof addr === 'object');
-      const bareBaseUrl = `http://127.0.0.1:${addr.port}`;
-
-      const [expRes, nextRes] = await Promise.all([
-        expressRequest(bareBaseUrl, 'GET', '/api/auth/bootstrap-status'),
-        readNextResponse(await nextBootstrapStatusGet()),
-      ]);
-
-      assert.equal(expRes.status, 503);
+      const nextRes = await readNextResponse(await nextBootstrapStatusGet());
       assert.equal(nextRes.status, 503);
-      assert.equal(expRes.json.error.code, 'TURSO_NOT_CONFIGURED');
       assert.equal(nextRes.json.error.code, 'TURSO_NOT_CONFIGURED');
     } finally {
-      await new Promise<void>((resolve) => bareServer.close(() => resolve()));
       if (prevTursoUrl !== undefined) process.env.TURSO_DATABASE_URL = prevTursoUrl;
       if (prevTursoToken !== undefined) process.env.TURSO_AUTH_TOKEN = prevTursoToken;
     }

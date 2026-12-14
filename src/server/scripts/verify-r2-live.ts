@@ -1,13 +1,11 @@
 import 'dotenv/config';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import http from 'node:http';
 import { createClient } from '@libsql/client';
 import { drizzle } from 'drizzle-orm/libsql';
 import { initializeTursoCompleteSchema } from '../../db/sqlite-init.ts';
 import { tursoCompleteSchema } from '../../db/turso.ts';
-import { runWithTursoExecution } from '../../db/runtime.ts';
-import { createVelaCoreApp } from '../app.ts';
+import { createNextApiHttpServer } from '../../../tests/helpers/next-route-dispatcher.ts';
 import {
   deleteR2ObjectStrict,
   downloadR2Object,
@@ -23,7 +21,7 @@ import {
  * VelaCore Live Cloudflare R2 Production Bucket Verification CLI (`npm run r2:verify-live`)
  *
  * Verifies real Cloudflare R2 S3v4 operations end-to-end without mutating the live
- * application database (Express routes run against an ephemeral in-memory SQLite DB):
+ * application database (Next.js App Router API routes run against an ephemeral in-memory SQLite DB):
  * 1. R2 configuration, PUT, HEAD, GET, SHA-256 verification, and DELETE on temporary keys.
  * 2. Public product image upload + unauthenticated HTTP GET serving.
  * 3. Private document upload + 401/403 RBAC blocking + authorized HTTP GET serving.
@@ -106,20 +104,10 @@ async function main() {
   await initializeTursoCompleteSchema(memClient);
   const memDb = drizzle(memClient, { schema: tursoCompleteSchema });
 
-  const app = createVelaCoreApp({ isProduction: false });
-  const server = http.createServer((req, res) => {
-    void runWithTursoExecution({ client: memClient, db: memDb }, async () => {
-      await new Promise<void>((resolve) => {
-        res.on('finish', resolve);
-        res.on('close', resolve);
-        app(req, res);
-      });
-    });
+  const httpApp = await createNextApiHttpServer({
+    resolveTarget: () => ({ client: memClient, db: memDb }),
   });
-
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const addr = server.address() as { port: number };
-  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const baseUrl = httpApp.baseUrl;
 
   try {
     // 1. Direct S3v4 PUT / HEAD / GET / SHA-256 / DELETE under scoped temporary probe prefix
@@ -315,7 +303,7 @@ async function main() {
     }
     if (savedBootstrap === undefined) delete process.env.OWNER_BOOTSTRAP_SECRET;
     else process.env.OWNER_BOOTSTRAP_SECRET = savedBootstrap;
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await httpApp.close();
     try {
       memClient.close();
     } catch {

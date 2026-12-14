@@ -6,7 +6,6 @@
 - **File & Object Storage:** Cloudflare R2 (**ONLY** — product images, shop logos, expense receipts/documents, encrypted backups)
 - **Authentication:** Firebase Authentication + VelaCore HttpOnly (`Secure; SameSite=None; Partitioned` in production) server sessions
 - **Runtime:** Node.js (`v22+` recommended; Edge runtime is NOT supported)
-- **Fallback (Preserved for Phase 7):** Express 4 + React 19 + Vite 8 (`server.ts`, `src/App.tsx`)
 
 ---
 
@@ -133,13 +132,13 @@ All 8 Next.js cron endpoints require `POST` with `Authorization: Bearer <CRON_SE
 # 1. Strict environment check (zero secrets printed)
 NODE_ENV=production npm run env:check -- --strict
 
-# 2. Verify TypeScript, Vite fallback, and Next.js production builds
+# 2. Verify TypeScript and Next.js production builds
 npm run lint
 npx tsc --noEmit -p next-app/tsconfig.json
 npm run build
-npm run build:next
 
-# 3. Verify Turso schema parity & remote Turso health
+# 3. Verify Turso schema migrations, parity & remote Turso health
+npm run turso:migrate:status
 npm run turso:verify-parity
 RUN_LIVE_TURSO_TESTS=true REQUIRE_INITIALIZED_TURSO_SCHEMA=true npx tsx --test tests/turso-foundation.test.ts
 

@@ -3557,8 +3557,8 @@ export async function getAccountingBackfillMaintenanceStatus() {
 }
 
 /**
- * Explicit, advisory-locked (PG) / lease-locked (Turso), idempotent historical accounting backfill runner.
- * Replaces unconditional startup execution in `server.ts` so server boot stays fast
+ * Explicit, lease-locked (Turso), idempotent historical accounting backfill runner.
+ * Replaces unconditional startup execution in application boot so serverless startup stays fast
  * and deterministic while preserving Owner API and CLI maintenance execution.
  */
 export async function executeControlledAccountingBackfill(options: {

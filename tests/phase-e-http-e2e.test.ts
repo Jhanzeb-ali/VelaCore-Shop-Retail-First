@@ -1,16 +1,14 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it, mock } from 'node:test';
 import type { Client } from '@libsql/client';
-import { runWithTursoExecution } from '../src/db/runtime.ts';
 import { createTursoConnection, type TursoCompleteDatabase } from '../src/db/turso.ts';
-import { createVelaCoreApp } from '../src/server/app.ts';
 import { adminAuth } from '../src/server/firebase-admin.ts';
 import { getKarachiDateParts, pkrToPaisa } from '../src/server/format.ts';
+import { createNextApiHttpServer } from './helpers/next-route-dispatcher.ts';
 import {
   createValidTestPdfBuffer,
   createValidTestPngBuffer,
@@ -127,7 +125,7 @@ class CookieHttpClient {
   }
 }
 
-describe('Phase E: Complete Express HTTP + Turso + Mock-R2 Integration Verification', () => {
+describe('Phase E: Complete Next.js HTTP + Turso + Mock-R2 Integration Verification', () => {
   let tmpDir = '';
   let dbPath = '';
   let client1: Client;
@@ -136,7 +134,7 @@ describe('Phase E: Complete Express HTTP + Turso + Mock-R2 Integration Verificat
   let db2: TursoCompleteDatabase;
   let mockR2: MockR2ServerController;
   let restoreR2Env: (() => void) | null = null;
-  let server: http.Server;
+  let closeHttpServer: (() => Promise<void>) | null = null;
   let baseUrl = '';
   let ownerClient: CookieHttpClient;
   let sellerClient: CookieHttpClient;
@@ -147,6 +145,7 @@ describe('Phase E: Complete Express HTTP + Turso + Mock-R2 Integration Verificat
     'OWNER_BOOTSTRAP_SECRET',
     'CRON_SECRET',
     'BACKUP_ENCRYPTION_KEY',
+    'TURSO_DATABASE_URL',
   ] as const;
 
   // Shared cross-suite IDs built through HTTP calls only
@@ -193,6 +192,7 @@ describe('Phase E: Complete Express HTTP + Turso + Mock-R2 Integration Verificat
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'velacore-phase-e-http-'));
     dbPath = path.join(tmpDir, 'velacore-phase-e.db');
     const dbUrl = `file:${dbPath}`;
+    process.env.TURSO_DATABASE_URL = dbUrl;
 
     const conn1 = await createTursoConnection({
       url: dbUrl,
@@ -209,25 +209,14 @@ describe('Phase E: Complete Express HTTP + Turso + Mock-R2 Integration Verificat
     client2 = conn2.client;
     db2 = conn2.completeDb;
 
-    const app = createVelaCoreApp({ isProduction: false });
-    server = http.createServer((req, res) => {
-      const slot = req.headers['x-test-conn'] === '2' ? '2' : '1';
-      const target = slot === '2' ? { client: client2, db: db2 } : { client: client1, db: db1 };
-      void runWithTursoExecution(target, async () => {
-        await new Promise<void>((resolve) => {
-          res.on('finish', resolve);
-          res.on('close', resolve);
-          app(req, res);
-        });
-      });
+    const httpApp = await createNextApiHttpServer({
+      resolveTarget: (req) => {
+        const slot = req.headers['x-test-conn'] === '2' ? '2' : '1';
+        return slot === '2' ? { client: client2, db: db2 } : { client: client1, db: db1 };
+      },
     });
-
-    await new Promise<void>((resolve) => {
-      server.listen(0, '127.0.0.1', () => resolve());
-    });
-    const addr = server.address();
-    assert(addr && typeof addr === 'object', 'HTTP server address must resolve');
-    baseUrl = `http://127.0.0.1:${addr.port}`;
+    closeHttpServer = httpApp.close;
+    baseUrl = httpApp.baseUrl;
 
     ownerClient = new CookieHttpClient(baseUrl);
     sellerClient = new CookieHttpClient(baseUrl);
@@ -236,8 +225,8 @@ describe('Phase E: Complete Express HTTP + Turso + Mock-R2 Integration Verificat
 
   after(async () => {
     mock.restoreAll();
-    if (server) {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (closeHttpServer) {
+      await closeHttpServer();
     }
     try {
       client1?.close();

@@ -12,34 +12,32 @@ import { TURSO_FOUNDATION_TABLES } from '../src/db/turso-schema.ts';
 const ROOT = process.cwd();
 
 describe('Startup Accounting Backfill Decoupling & Turso Boundaries', () => {
-  it('server.ts does not execute runHistoricalAccountingBackfill unconditionally on normal startup', () => {
-    const serverSrc = fs.readFileSync(path.join(ROOT, 'server.ts'), 'utf8');
+  it('next-app instrumentation does not execute runHistoricalAccountingBackfill unconditionally on normal startup', () => {
+    const instrumentationSrc = fs.readFileSync(
+      path.join(ROOT, 'next-app/src/instrumentation.ts'),
+      'utf8'
+    );
 
     assert.equal(
-      serverSrc.includes('runHistoricalAccountingBackfill'),
+      instrumentationSrc.includes('runHistoricalAccountingBackfill'),
       false,
-      'server.ts must NOT import or invoke runHistoricalAccountingBackfill on normal startup'
+      'next-app/src/instrumentation.ts must NOT import or invoke runHistoricalAccountingBackfill on normal startup'
     );
     assert.equal(
-      serverSrc.includes('ensureAccountingDefaults()'),
+      instrumentationSrc.includes('getTursoConfigStatus') &&
+        instrumentationSrc.includes('verifyTursoStartupReadiness'),
       true,
-      'server.ts should keep lightweight ensureAccountingDefaults() seeding'
+      'next-app/src/instrumentation.ts should perform lightweight Turso configuration and startup readiness verification'
     );
     assert.equal(
-      serverSrc.includes('validateAndLogStartupConfig') &&
-        serverSrc.includes('getTursoConfigStatus') &&
-        serverSrc.includes('ensureTursoCompleteSchemaReady'),
-      true,
-      'server.ts should validate Turso configuration and initialize Turso schema on startup'
-    );
-    assert.equal(
-      serverSrc.includes('closeTursoClient'),
-      true,
-      'server.ts should close Turso client cleanly during graceful shutdown'
+      instrumentationSrc.includes('initializeTursoCompleteSchema') ||
+        instrumentationSrc.includes('ensureTursoCompleteSchemaReady'),
+      false,
+      'next-app/src/instrumentation.ts must NOT run full DDL initialization on serverless cold starts'
     );
   });
 
-  it('exposes explicit controlled maintenance backfill CLI, Owner API endpoints, and preserves Turso lock lease & double-entry idempotency', () => {
+  it('exposes explicit controlled maintenance backfill CLI, Owner Next.js API endpoints, and preserves Turso lock lease & double-entry idempotency', () => {
     assert.equal(typeof runHistoricalAccountingBackfill, 'function');
     assert.equal(typeof executeControlledAccountingBackfill, 'function');
     assert.equal(typeof getAccountingBackfillMaintenanceStatus, 'function');
@@ -55,14 +53,26 @@ describe('Startup Accounting Backfill Decoupling & Turso Boundaries', () => {
     const cliPath = path.join(ROOT, 'src/server/scripts/run-accounting-backfill.ts');
     assert.equal(fs.existsSync(cliPath), true, 'Accounting backfill maintenance CLI script must exist');
 
-    const accountingRouteSrc = fs.readFileSync(
-      path.join(ROOT, 'src/server/routes/accounting.ts'),
+    const backfillRouteSrc = fs.readFileSync(
+      path.join(ROOT, 'next-app/src/app/api/accounting/maintenance/backfill/route.ts'),
       'utf8'
     );
-    assert.match(accountingRouteSrc, /router\.use\('\/accounting',\s*requireAuth,\s*requireOwner,\s*requirePermission\('accounting:manage'\)\)/);
-    assert.match(accountingRouteSrc, /\/accounting\/maintenance\/backfill/);
-    assert.match(accountingRouteSrc, /\/accounting\/maintenance\/status/);
-    assert.match(accountingRouteSrc, /\/accounting\/backfill/);
+    const statusRouteSrc = fs.readFileSync(
+      path.join(ROOT, 'next-app/src/app/api/accounting/maintenance/status/route.ts'),
+      'utf8'
+    );
+    const legacyAliasRouteSrc = fs.readFileSync(
+      path.join(ROOT, 'next-app/src/app/api/accounting/backfill/route.ts'),
+      'utf8'
+    );
+
+    for (const src of [backfillRouteSrc, statusRouteSrc, legacyAliasRouteSrc]) {
+      assert.match(src, /ownerOnly:\s*true/);
+      assert.match(src, /permission:\s*'accounting:manage'/);
+    }
+    assert.match(backfillRouteSrc, /executeControlledAccountingBackfill/);
+    assert.match(statusRouteSrc, /getAccountingBackfillMaintenanceStatus/);
+    assert.match(legacyAliasRouteSrc, /executeControlledAccountingBackfill/);
 
     // Verify historical backfill service uses Turso distributed lock leases and keeps audit/journal idempotency
     const accountingServiceSrc = fs.readFileSync(
