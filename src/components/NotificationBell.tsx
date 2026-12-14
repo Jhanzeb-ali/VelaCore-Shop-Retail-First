@@ -16,6 +16,7 @@ import {
   type NotificationSeverity,
   type NotificationType,
 } from '../shared/catalog.ts';
+import { InlineLoader } from './Loaders.tsx';
 
 export interface NotificationRecord {
   id: number;
@@ -243,9 +244,7 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
 
           <div className="max-h-[400px] overflow-y-auto divide-y divide-slate-100">
             {loadingList && items.length === 0 ? (
-              <div className="px-4 py-8 text-center text-xs text-slate-500">
-                Loading notifications...
-              </div>
+              <InlineLoader label="Loading notifications..." size="sm" className="w-full py-8" />
             ) : items.length === 0 ? (
               <div className="px-4 py-8 text-center">
                 <Bell className="h-6 w-6 text-slate-300 mx-auto mb-2" />

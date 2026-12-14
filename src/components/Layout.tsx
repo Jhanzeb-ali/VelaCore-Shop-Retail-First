@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Activity,
   ArrowLeftRight,
@@ -41,8 +41,9 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { useAuth, type AuthUser } from '../context/AuthContext.tsx';
+import { useAuth, type AuthUser, type ShopSettings } from '../context/AuthContext.tsx';
 import { useOnlineStatus, usePWAInstall } from '../lib/usePWAInstall.ts';
+import { RouteProgressBar } from './Loaders.tsx';
 import { NotificationBell } from './NotificationBell.tsx';
 
 interface NavItem {
@@ -211,6 +212,42 @@ const SELLER_NAV: Array<{ section: string; items: NavItem[] }> = [
   },
 ];
 
+// Persist sidebar scroll position across mounts, mobile drawer toggles, or full reloads
+const sidebarScrollMemory = new Map<string, number>();
+
+function readSavedSidebarScroll(storageKey: string): number {
+  const inMemory = sidebarScrollMemory.get(storageKey);
+  if (typeof inMemory === 'number' && Number.isFinite(inMemory)) {
+    return inMemory;
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = window.sessionStorage.getItem(storageKey);
+      if (raw !== null) {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed) && parsed >= 0) {
+          sidebarScrollMemory.set(storageKey, parsed);
+          return parsed;
+        }
+      }
+    } catch {
+      // ignore storage access issues
+    }
+  }
+  return 0;
+}
+
+function saveSidebarScroll(storageKey: string, top: number) {
+  sidebarScrollMemory.set(storageKey, top);
+  if (typeof window !== 'undefined') {
+    try {
+      window.sessionStorage.setItem(storageKey, String(Math.round(top)));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+}
+
 export const PWAInstallButton: React.FC = () => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
@@ -286,9 +323,189 @@ export const OfflineIndicator: React.FC = () => {
   );
 };
 
+interface SidebarPanelProps {
+  activeUser: AuthUser;
+  settings: ShopSettings | null;
+  currentPath: string;
+  navGroups: Array<{ section: string; items: NavItem[] }>;
+  onNavigate: (path: string) => void;
+  onPrefetch?: (path: string) => void;
+  onCloseMobile?: () => void;
+  onLogout: () => void;
+  variant: 'desktop' | 'mobile';
+}
+
+const SidebarPanel: React.FC<SidebarPanelProps> = memo(
+  ({
+    activeUser,
+    settings,
+    currentPath,
+    navGroups,
+    onNavigate,
+    onPrefetch,
+    onCloseMobile,
+    onLogout,
+    variant,
+  }) => {
+    const isOwner = activeUser.role === 'owner';
+    const navRef = useRef<HTMLElement | null>(null);
+    const scrollStorageKey = `velacore_sidebar_scroll_${activeUser.role}_${variant}`;
+
+    useLayoutEffect(() => {
+      const navEl = navRef.current;
+      if (!navEl) return;
+      const savedTop = readSavedSidebarScroll(scrollStorageKey);
+      if (savedTop > 0 && Math.abs(navEl.scrollTop - savedTop) > 1) {
+        navEl.scrollTop = savedTop;
+      }
+    }, [scrollStorageKey]);
+
+    const handleNavScroll = (e: React.UIEvent<HTMLElement>) => {
+      saveSidebarScroll(scrollStorageKey, e.currentTarget.scrollTop);
+    };
+
+    const isItemActive = (item: NavItem) => {
+      if (currentPath === item.path) return true;
+      if (item.excludePaths?.includes(currentPath)) return false;
+      if (item.matchPrefix) {
+        return item.matchPrefix.some((p) => currentPath.startsWith(p));
+      }
+      return false;
+    };
+
+    return (
+      <div className="flex h-full flex-col bg-white border-r border-slate-200">
+        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
+          <button
+            type="button"
+            onClick={() => onNavigate(isOwner ? '/owner/dashboard' : '/seller/dashboard')}
+            onMouseEnter={() => onPrefetch?.(isOwner ? '/owner/dashboard' : '/seller/dashboard')}
+            className="flex items-center gap-2.5 text-left"
+          >
+            {settings?.shopLogoUrl ? (
+              <img
+                src={settings.shopLogoUrl}
+                alt={settings.shopName}
+                referrerPolicy="no-referrer"
+                className="h-8 w-8 rounded-lg object-cover border border-slate-200"
+              />
+            ) : (
+              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-700 text-white font-display font-bold text-sm">
+                V
+              </div>
+            )}
+            <div className="min-w-0">
+              <div className="font-display text-sm font-bold tracking-tight text-slate-900 truncate">
+                {settings?.appName || 'VelaCore'}
+              </div>
+              <div className="text-xs text-slate-500 truncate max-w-[155px]">
+                {settings?.shopName || 'Retail Store'}
+              </div>
+            </div>
+          </button>
+          {onCloseMobile ? (
+            <button
+              type="button"
+              onClick={onCloseMobile}
+              className="lg:hidden rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
+              aria-label="Close navigation"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          ) : null}
+        </div>
+
+        <nav
+          ref={navRef}
+          onScroll={handleNavScroll}
+          aria-label="Primary navigation"
+          className="flex-1 overflow-y-auto overscroll-contain px-3 py-4 space-y-5"
+        >
+          {navGroups.map((group) => (
+            <div key={group.section}>
+              <div className="px-3 mb-1.5 text-xs font-medium text-slate-500">
+                {group.section}
+              </div>
+              <div className="space-y-0.5">
+                {group.items.map((item) => {
+                  const active = isItemActive(item);
+                  const Icon = item.icon;
+                  return (
+                    <button
+                      key={item.path}
+                      type="button"
+                      aria-current={active ? 'page' : undefined}
+                      onMouseEnter={() => onPrefetch?.(item.path)}
+                      onFocus={() => onPrefetch?.(item.path)}
+                      onClick={() => onNavigate(item.path)}
+                      className={`w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors whitespace-nowrap ${
+                        active
+                          ? 'bg-blue-50 text-blue-700'
+                          : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                      }`}
+                    >
+                      <Icon
+                        className={`h-4 w-4 shrink-0 ${
+                          active ? 'text-blue-700' : 'text-slate-400'
+                        }`}
+                      />
+                      <span className="truncate">{item.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+        </nav>
+
+        <div className="border-t border-slate-200 p-3 shrink-0">
+          <div className="px-2 py-1.5 mb-2">
+            <div className="text-sm font-medium text-slate-900 truncate">{activeUser.fullName}</div>
+            <div className="text-xs text-slate-500 truncate">
+              {activeUser.role === 'owner' ? 'Shop Owner' : 'Sales Counter'} · @{activeUser.username}
+            </div>
+          </div>
+          <button
+            type="button"
+            onMouseEnter={() =>
+              onPrefetch?.(isOwner ? '/owner/account/password' : '/seller/account/password')
+            }
+            onClick={() =>
+              onNavigate(isOwner ? '/owner/account/password' : '/seller/account/password')
+            }
+            className={`w-full flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium transition-colors mb-1 ${
+              currentPath.endsWith('/account/password')
+                ? 'bg-blue-50 text-blue-700'
+                : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+            }`}
+          >
+            <KeyRound
+              className={`h-4 w-4 ${
+                currentPath.endsWith('/account/password') ? 'text-blue-700' : 'text-slate-400'
+              }`}
+            />
+            <span>Change Password</span>
+          </button>
+          <button
+            type="button"
+            onClick={onLogout}
+            className="w-full flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors"
+          >
+            <LogOut className="h-4 w-4 text-slate-400" />
+            <span>Sign Out</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+);
+SidebarPanel.displayName = 'SidebarPanel';
+
 interface LayoutProps {
   currentPath: string;
   onNavigate: (path: string) => void;
+  onPrefetch?: (path: string) => void;
+  isNavigating?: boolean;
   pageTitle: string;
   fallbackUser?: AuthUser | null;
   children: React.ReactNode;
@@ -297,6 +514,8 @@ interface LayoutProps {
 export const AppLayout: React.FC<LayoutProps> = ({
   currentPath,
   onNavigate,
+  onPrefetch,
+  isNavigating = false,
   pageTitle,
   fallbackUser = null,
   children,
@@ -321,15 +540,6 @@ export const AppLayout: React.FC<LayoutProps> = ({
 
   const isOwner = activeUser.role === 'owner';
   const navGroups = isOwner ? OWNER_NAV : SELLER_NAV;
-
-  const isItemActive = (item: NavItem) => {
-    if (currentPath === item.path) return true;
-    if (item.excludePaths?.includes(currentPath)) return false;
-    if (item.matchPrefix) {
-      return item.matchPrefix.some((p) => currentPath.startsWith(p));
-    }
-    return false;
-  };
 
   const handleQuickSearch = (e: React.FormEvent) => {
     e.preventDefault();
@@ -359,116 +569,6 @@ export const AppLayout: React.FC<LayoutProps> = ({
     onNavigate(path);
   };
 
-  const SidebarContent = () => (
-    <div className="flex h-full flex-col bg-white border-r border-slate-200">
-      <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200">
-        <button
-          type="button"
-          onClick={() => handleNavClick(isOwner ? '/owner/dashboard' : '/seller/dashboard')}
-          className="flex items-center gap-2.5 text-left"
-        >
-          {settings?.shopLogoUrl ? (
-            <img
-              src={settings.shopLogoUrl}
-              alt={settings.shopName}
-              referrerPolicy="no-referrer"
-              className="h-8 w-8 rounded-lg object-cover border border-slate-200"
-            />
-          ) : (
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-700 text-white font-display font-bold text-sm">
-              V
-            </div>
-          )}
-          <div className="min-w-0">
-            <div className="font-display text-sm font-bold tracking-tight text-slate-900 truncate">
-              {settings?.appName || 'VelaCore'}
-            </div>
-            <div className="text-xs text-slate-500 truncate max-w-[155px]">
-              {settings?.shopName || 'Retail Store'}
-            </div>
-          </div>
-        </button>
-        <button
-          type="button"
-          onClick={() => setMobileMenuOpen(false)}
-          className="lg:hidden rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
-          aria-label="Close navigation"
-        >
-          <X className="h-5 w-5" />
-        </button>
-      </div>
-
-      <nav aria-label="Primary navigation" className="flex-1 overflow-y-auto px-3 py-4 space-y-5">
-        {navGroups.map((group) => (
-          <div key={group.section}>
-            <div className="px-3 mb-1.5 text-xs font-medium text-slate-500">
-              {group.section}
-            </div>
-            <div className="space-y-0.5">
-              {group.items.map((item) => {
-                const active = isItemActive(item);
-                const Icon = item.icon;
-                return (
-                  <button
-                    key={item.path}
-                    type="button"
-                    aria-current={active ? 'page' : undefined}
-                    onClick={() => handleNavClick(item.path)}
-                    className={`w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors whitespace-nowrap ${
-                      active
-                        ? 'bg-blue-50 text-blue-700'
-                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                    }`}
-                  >
-                    <Icon
-                      className={`h-4 w-4 shrink-0 ${
-                        active ? 'text-blue-700' : 'text-slate-400'
-                      }`}
-                    />
-                    <span className="truncate">{item.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        ))}
-      </nav>
-
-      <div className="border-t border-slate-200 p-3">
-        <div className="px-2 py-1.5 mb-2">
-          <div className="text-sm font-medium text-slate-900 truncate">{activeUser.fullName}</div>
-          <div className="text-xs text-slate-500 truncate">
-            {activeUser.role === 'owner' ? 'Shop Owner' : 'Sales Counter'} · @{activeUser.username}
-          </div>
-        </div>
-        <button
-          type="button"
-          onClick={() => handleNavClick(isOwner ? '/owner/account/password' : '/seller/account/password')}
-          className={`w-full flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium transition-colors mb-1 ${
-            currentPath.endsWith('/account/password')
-              ? 'bg-blue-50 text-blue-700'
-              : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-          }`}
-        >
-          <KeyRound
-            className={`h-4 w-4 ${
-              currentPath.endsWith('/account/password') ? 'text-blue-700' : 'text-slate-400'
-            }`}
-          />
-          <span>Change Password</span>
-        </button>
-        <button
-          type="button"
-          onClick={logout}
-          className="w-full flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors"
-        >
-          <LogOut className="h-4 w-4 text-slate-400" />
-          <span>Sign Out</span>
-        </button>
-      </div>
-    </div>
-  );
-
   return (
     <div className="min-h-screen flex bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
       <a
@@ -478,9 +578,18 @@ export const AppLayout: React.FC<LayoutProps> = ({
         Skip to main content
       </a>
 
-      {/* Desktop Sidebar */}
+      {/* Desktop Sidebar — stays mounted and preserves scroll position across section changes */}
       <aside className="no-print hidden lg:block w-64 shrink-0 sticky top-0 h-screen">
-        <SidebarContent />
+        <SidebarPanel
+          activeUser={activeUser}
+          settings={settings}
+          currentPath={currentPath}
+          navGroups={navGroups}
+          onNavigate={handleNavClick}
+          onPrefetch={onPrefetch}
+          onLogout={logout}
+          variant="desktop"
+        />
       </aside>
 
       {/* Mobile Drawer */}
@@ -496,7 +605,17 @@ export const AppLayout: React.FC<LayoutProps> = ({
             onClick={() => setMobileMenuOpen(false)}
           />
           <div className="relative z-10 w-72 max-w-[85vw] h-full">
-            <SidebarContent />
+            <SidebarPanel
+              activeUser={activeUser}
+              settings={settings}
+              currentPath={currentPath}
+              navGroups={navGroups}
+              onNavigate={handleNavClick}
+              onPrefetch={onPrefetch}
+              onCloseMobile={() => setMobileMenuOpen(false)}
+              onLogout={logout}
+              variant="mobile"
+            />
           </div>
         </div>
       )}
@@ -539,6 +658,7 @@ export const AppLayout: React.FC<LayoutProps> = ({
             <button
               type="button"
               onClick={() => handleNavClick(isOwner ? '/owner/pos' : '/seller/pos')}
+              onMouseEnter={() => onPrefetch?.(isOwner ? '/owner/pos' : '/seller/pos')}
               className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0"
             >
               <ShoppingCart className="h-3.5 w-3.5" />
@@ -547,7 +667,13 @@ export const AppLayout: React.FC<LayoutProps> = ({
           </div>
         </header>
 
-        <main id="main-content" tabIndex={-1} className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto pb-20 lg:pb-8 focus:outline-none">
+        <RouteProgressBar active={isNavigating} />
+
+        <main
+          id="main-content"
+          tabIndex={-1}
+          className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto pb-20 lg:pb-8 focus:outline-none"
+        >
           {children}
         </main>
 

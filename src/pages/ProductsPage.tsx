@@ -13,6 +13,7 @@ import {
 import { useAuth } from '../context/AuthContext.tsx';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatPKR } from '../lib/format.ts';
+import { MobileCardsSkeleton, TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface ProductRow {
   id: number;
@@ -302,11 +303,7 @@ export const ProductsPage: React.FC<{
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
-                <tr>
-                  <td colSpan={isOwner ? 9 : 8} className="px-5 py-10 text-center text-slate-400">
-                    Loading products...
-                  </td>
-                </tr>
+                <TableRowsSkeleton columns={isOwner ? 9 : 8} rows={6} />
               ) : products.length === 0 ? (
                 <tr>
                   <td colSpan={isOwner ? 9 : 8} className="px-5 py-10 text-center text-slate-500">
@@ -433,9 +430,7 @@ export const ProductsPage: React.FC<{
       {/* Mobile Cards */}
       <div className="md:hidden space-y-3">
         {loading ? (
-          <div className="rounded-xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-400">
-            Loading products...
-          </div>
+          <MobileCardsSkeleton count={4} />
         ) : products.length === 0 ? (
           <div className="rounded-xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-500">
             No matching products found.

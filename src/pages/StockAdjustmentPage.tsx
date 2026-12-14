@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { ArrowLeft, CheckCircle2, SlidersHorizontal } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatPKR } from '../lib/format.ts';
+import { SettingsPanelSkeleton } from '../components/Loaders.tsx';
 import type { InventoryAdjustmentType } from '../shared/catalog.ts';
 
 interface ProductInventoryOption {
@@ -235,6 +236,9 @@ export const StockAdjustmentPage: React.FC<{
         </div>
       )}
 
+      {loading && products.length === 0 ? (
+        <SettingsPanelSkeleton />
+      ) : (
       <form
         onSubmit={handleRequestConfirm}
         className="rounded-xl border border-slate-200 bg-white p-6 space-y-5"
@@ -480,6 +484,7 @@ export const StockAdjustmentPage: React.FC<{
           </button>
         </div>
       </form>
+      )}
 
       {confirmOpen && selectedProduct && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">

@@ -12,6 +12,7 @@ import {
   type PrintablePaymentReceipt,
   type PrintPaperSize,
 } from '../components/PrintViews.tsx';
+import { DetailPageSkeleton } from '../components/Loaders.tsx';
 
 interface InvoiceDetailResponse {
   invoice: InvoiceSnapshotRecord;
@@ -67,11 +68,7 @@ export const InvoicePreviewPage: React.FC<{
   };
 
   if (loading) {
-    return (
-      <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
-        Loading invoice snapshot...
-      </div>
-    );
+    return <DetailPageSkeleton />;
   }
 
   if (error || !data) {

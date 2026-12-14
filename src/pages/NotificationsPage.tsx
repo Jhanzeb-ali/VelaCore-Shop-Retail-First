@@ -17,6 +17,7 @@ import {
 import { useAuth } from '../context/AuthContext.tsx';
 import { apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi } from '../lib/format.ts';
+import { SkeletonBlock } from '../components/Loaders.tsx';
 import {
   NOTIFICATION_SEVERITIES,
   NOTIFICATION_TYPE_LABELS,
@@ -332,7 +333,17 @@ export const NotificationsPage: React.FC<NotificationsPageProps> = ({ onNavigate
       {/* Notification List */}
       <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
         {loading ? (
-          <div className="p-10 text-center text-xs text-slate-500">Loading notifications...</div>
+          <div className="divide-y divide-slate-100">
+            {Array.from({ length: 5 }).map((_, idx) => (
+              <div key={idx} className="p-4 flex items-start justify-between gap-4">
+                <div className="space-y-2 flex-1">
+                  <SkeletonBlock className="h-4 w-48" />
+                  <SkeletonBlock className="h-3 w-full max-w-md" />
+                </div>
+                <SkeletonBlock className="h-3 w-24 shrink-0" />
+              </div>
+            ))}
+          </div>
         ) : rows.length === 0 ? (
           <div className="p-12 text-center">
             <Bell className="h-8 w-8 text-slate-300 mx-auto mb-2.5" />

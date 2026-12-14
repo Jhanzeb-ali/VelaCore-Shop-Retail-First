@@ -3,6 +3,7 @@ import { Download, FileText, Info } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatPKR } from '../lib/format.ts';
 import { DatePresetSelector, type AnalyticsPreset } from '../components/AnalyticsControls.tsx';
+import { DetailPageSkeleton } from '../components/Loaders.tsx';
 
 interface ProfitLossResponse {
   range: { preset: string; label: string; startYmd: string; endYmd: string };
@@ -123,9 +124,7 @@ export const ProfitLossStatementPage: React.FC = () => {
       )}
 
       {loading && !data ? (
-        <div className="rounded-xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-400">
-          Compiling Profit &amp; Loss Statement...
-        </div>
+        <DetailPageSkeleton />
       ) : s && data ? (
         <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
           <div className="px-6 py-4 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
@@ -373,9 +372,7 @@ export const CashFlowStatementPage: React.FC = () => {
       )}
 
       {loading && !data ? (
-        <div className="rounded-xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-400">
-          Compiling Cash Flow Statement...
-        </div>
+        <DetailPageSkeleton />
       ) : s && data ? (
         <>
           <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">

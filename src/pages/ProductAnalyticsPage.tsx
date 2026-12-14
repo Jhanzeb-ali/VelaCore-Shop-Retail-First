@@ -4,6 +4,7 @@ import { apiFetch } from '../lib/api.ts';
 import { formatPKR } from '../lib/format.ts';
 import { HorizontalMetricChart } from '../components/Charts.tsx';
 import { DatePresetSelector, type AnalyticsPreset } from '../components/AnalyticsControls.tsx';
+import { DashboardSkeleton } from '../components/Loaders.tsx';
 
 interface ProductPerfRow {
   productId: number;
@@ -244,6 +245,8 @@ export const ProductAnalyticsPage: React.FC<{ onNavigate: (path: string) => void
       {error && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700">{error}</div>
       )}
+
+      {loading && !data && <DashboardSkeleton />}
 
       {/* Top Chart + Highlights */}
       {data && (

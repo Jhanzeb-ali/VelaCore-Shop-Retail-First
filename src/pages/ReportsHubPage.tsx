@@ -9,6 +9,7 @@ import {
   type ReportFiltersState,
 } from '../components/ReportFilterBar.tsx';
 import type { AnalyticsPreset } from '../components/AnalyticsControls.tsx';
+import { TableSectionSkeleton } from '../components/Loaders.tsx';
 
 interface ReportTabDef {
   id: ReportCategoryId;
@@ -417,9 +418,7 @@ export const ReportsHubPage: React.FC<{
       )}
 
       {loading ? (
-        <div className="rounded-xl border border-slate-200 bg-white p-12 text-center text-sm text-slate-400">
-          Loading {REPORT_TABS.find((t) => t.id === category)?.label || 'report'}...
-        </div>
+        <TableSectionSkeleton rows={6} columns={5} showKpis />
       ) : !data ? null : (
         <>
           {category === 'sales' && <SalesSection data={data} onNavigate={onNavigate} />}

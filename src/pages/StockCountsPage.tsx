@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi, makeIdempotencyKey } from '../lib/format.ts';
+import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface StockCountRow {
   id: number;
@@ -203,11 +204,7 @@ export const StockCountsPage: React.FC<{ onNavigate: (path: string) => void }> =
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
-                <tr>
-                  <td colSpan={8} className="px-5 py-10 text-center text-slate-400">
-                    Loading stock count sessions...
-                  </td>
-                </tr>
+                <TableRowsSkeleton columns={8} rows={5} />
               ) : counts.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="px-5 py-10 text-center text-slate-500">

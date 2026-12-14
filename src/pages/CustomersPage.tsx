@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatPKR } from '../lib/format.ts';
+import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface CustomerRow {
   id: number;
@@ -472,11 +473,7 @@ export const CustomersPage: React.FC<{ onNavigate: (path: string) => void }> = (
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
-                <tr>
-                  <td colSpan={10} className="px-5 py-10 text-center text-slate-400">
-                    Loading customer directory...
-                  </td>
-                </tr>
+                <TableRowsSkeleton columns={10} rows={6} />
               ) : customers.length === 0 ? (
                 <tr>
                   <td colSpan={10} className="px-5 py-10 text-center text-slate-500">

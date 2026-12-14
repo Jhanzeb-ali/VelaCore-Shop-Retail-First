@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Eye, EyeOff, KeyRound, Search, UserCheck, UserPlus, X } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
+import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface SellerRow {
   id: number;
@@ -287,11 +288,7 @@ export const SellersPage: React.FC = () => {
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
-                <tr>
-                  <td colSpan={6} className="px-5 py-8 text-center text-slate-400">
-                    Loading accounts...
-                  </td>
-                </tr>
+                <TableRowsSkeleton columns={6} rows={4} />
               ) : sellers.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="px-5 py-8 text-center text-slate-500 text-xs">

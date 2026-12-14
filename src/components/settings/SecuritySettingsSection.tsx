@@ -12,6 +12,7 @@ import {
 import { apiFetch } from '../../lib/api.ts';
 import { formatDateTimeKarachi } from '../../lib/format.ts';
 import type { SecurityOverviewResponse } from './types.ts';
+import { TableRowsSkeleton } from '../Loaders.tsx';
 
 interface SecuritySettingsSectionProps {
   sessionTimeoutMinutes: string;
@@ -257,11 +258,7 @@ export const SecuritySettingsSection: React.FC<SecuritySettingsSectionProps> = (
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading && !data ? (
-                <tr>
-                  <td colSpan={5} className="py-6 text-center text-slate-500">
-                    Loading active sessions...
-                  </td>
-                </tr>
+                <TableRowsSkeleton columns={5} rows={3} />
               ) : (data?.sessions || []).length === 0 ? (
                 <tr>
                   <td colSpan={5} className="py-6 text-center text-slate-500">

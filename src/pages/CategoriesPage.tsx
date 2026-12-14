@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Archive, Edit2, Plus, RotateCcw, Search, X } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
+import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface CategoryRow {
   id: number;
@@ -223,11 +224,7 @@ export const CategoriesPage: React.FC = () => {
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {loading ? (
-                  <tr>
-                    <td colSpan={5} className="px-5 py-8 text-center text-slate-400">
-                      Loading categories...
-                    </td>
-                  </tr>
+                  <TableRowsSkeleton columns={5} rows={5} />
                 ) : categories.length === 0 ? (
                   <tr>
                     <td colSpan={5} className="px-5 py-8 text-center text-slate-500">

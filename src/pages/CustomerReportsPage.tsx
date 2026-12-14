@@ -18,6 +18,7 @@ import {
   SalesTrendChart,
   type TrendBucketPoint,
 } from '../components/Charts.tsx';
+import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface CustomerReportRow {
   id: number;
@@ -582,11 +583,7 @@ export const CustomerReportsPage: React.FC<{ onNavigate: (path: string) => void 
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading && !data ? (
-                <tr>
-                  <td colSpan={8} className="px-5 py-8 text-center text-slate-400">
-                    Loading customer insights...
-                  </td>
-                </tr>
+                <TableRowsSkeleton columns={8} rows={6} />
               ) : currentTabRows.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="px-5 py-8 text-center text-slate-500">

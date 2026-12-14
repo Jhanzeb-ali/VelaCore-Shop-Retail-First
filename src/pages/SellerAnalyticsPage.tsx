@@ -8,6 +8,7 @@ import {
   type TrendBucketPoint,
 } from '../components/Charts.tsx';
 import { DatePresetSelector, type AnalyticsPreset } from '../components/AnalyticsControls.tsx';
+import { TableSectionSkeleton } from '../components/Loaders.tsx';
 
 interface SellerMetricRow {
   sellerId: number;
@@ -196,7 +197,7 @@ export const SellerAnalyticsPage: React.FC<{
     return (
       <div className="space-y-4">
         {Controls}
-        <div className="h-64 rounded-xl border border-slate-200 bg-white animate-pulse" />
+        <TableSectionSkeleton rows={5} columns={6} showKpis />
       </div>
     );
   }

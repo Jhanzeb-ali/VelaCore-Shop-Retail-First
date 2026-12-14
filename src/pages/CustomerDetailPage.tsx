@@ -14,6 +14,7 @@ import {
 import { apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import { useAuth } from '../context/AuthContext.tsx';
+import { DetailPageSkeleton } from '../components/Loaders.tsx';
 
 interface CustomerOrderItem {
   id: number;
@@ -282,11 +283,7 @@ export const CustomerDetailPage: React.FC<{
   };
 
   if (loading) {
-    return (
-      <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
-        Loading customer CRM profile...
-      </div>
-    );
+    return <DetailPageSkeleton />;
   }
 
   if (!data) {

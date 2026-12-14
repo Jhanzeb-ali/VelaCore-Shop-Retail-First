@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatPKR } from '../lib/format.ts';
+import { MobileCardsSkeleton, TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface PurchaseRow {
   id: number;
@@ -266,11 +267,7 @@ export const StockPurchasesPage: React.FC<{ onNavigate: (path: string) => void }
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
-                <tr>
-                  <td colSpan={9} className="px-5 py-10 text-center text-slate-400">
-                    Loading stock purchases...
-                  </td>
-                </tr>
+                <TableRowsSkeleton columns={9} rows={6} />
               ) : purchases.length === 0 ? (
                 <tr>
                   <td colSpan={9} className="px-5 py-10 text-center text-slate-500">
@@ -385,7 +382,9 @@ export const StockPurchasesPage: React.FC<{ onNavigate: (path: string) => void }
         {/* Mobile Cards */}
         <div className="md:hidden divide-y divide-slate-100">
           {loading ? (
-            <div className="p-8 text-center text-sm text-slate-400">Loading purchases...</div>
+            <div className="p-3">
+              <MobileCardsSkeleton count={4} />
+            </div>
           ) : purchases.length === 0 ? (
             <div className="p-8 text-center text-sm text-slate-500">
               No stock purchases match your filters.

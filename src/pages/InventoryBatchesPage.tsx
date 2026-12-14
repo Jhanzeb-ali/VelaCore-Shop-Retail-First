@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatDateTimeKarachi, formatPKR, makeIdempotencyKey } from '../lib/format.ts';
+import { InlineLoader, TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface BatchRow {
   id: number;
@@ -402,11 +403,7 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
-                <tr>
-                  <td colSpan={9} className="px-5 py-10 text-center text-slate-400">
-                    Loading inventory batches...
-                  </td>
-                </tr>
+                <TableRowsSkeleton columns={9} rows={6} />
               ) : batches.length === 0 ? (
                 <tr>
                   <td colSpan={9} className="px-5 py-10 text-center text-slate-500">
@@ -592,7 +589,7 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
               </button>
             </div>
             {loadingDetail ? (
-              <div className="p-8 text-center text-sm text-slate-400">Loading batch ledger...</div>
+              <InlineLoader label="Loading batch ledger..." className="p-8 w-full" />
             ) : (
               detailBatch && (
                 <div className="p-5 overflow-y-auto space-y-4">

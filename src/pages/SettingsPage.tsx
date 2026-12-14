@@ -32,6 +32,7 @@ import {
   type OwnerSettingsHubResponse,
   type SettingsSectionId,
 } from '../components/settings/types.ts';
+import { SettingsPanelSkeleton } from '../components/Loaders.tsx';
 
 interface SettingsPageProps {
   initialSection?: SettingsSectionId;
@@ -306,11 +307,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     SETTINGS_SECTIONS.find((s) => s.id === activeSection) || SETTINGS_SECTIONS[0];
 
   if (loadingHub && !hub) {
-    return (
-      <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
-        Loading Owner System Settings Hub...
-      </div>
-    );
+    return <SettingsPanelSkeleton />;
   }
 
   return (

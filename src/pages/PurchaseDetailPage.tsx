@@ -16,6 +16,7 @@ import {
   formatPKR,
   makeIdempotencyKey,
 } from '../lib/format.ts';
+import { DetailPageSkeleton } from '../components/Loaders.tsx';
 import {
   PURCHASE_PAYMENT_METHODS,
   PURCHASE_PAYMENT_METHOD_LABELS,
@@ -300,11 +301,7 @@ export const PurchaseDetailPage: React.FC<{
   };
 
   if (loading) {
-    return (
-      <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-400">
-        Loading purchase record...
-      </div>
-    );
+    return <DetailPageSkeleton />;
   }
 
   if (!data) {

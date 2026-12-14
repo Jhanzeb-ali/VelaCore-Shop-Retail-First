@@ -22,6 +22,7 @@ import {
   type PrintableReturn,
   type PrintableReturnItem,
 } from '../components/PrintViews.tsx';
+import { DetailPageSkeleton } from '../components/Loaders.tsx';
 
 interface ReturnDetailRecord extends PrintableReturn {
   id: number;
@@ -177,11 +178,7 @@ export const ReturnReceiptPage: React.FC<{
   };
 
   if (loading) {
-    return (
-      <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
-        Loading return details...
-      </div>
-    );
+    return <DetailPageSkeleton />;
   }
 
   if (!returnRecord) {

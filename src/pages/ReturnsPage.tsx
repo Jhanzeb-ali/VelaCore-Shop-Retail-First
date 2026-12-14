@@ -13,6 +13,7 @@ import {
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi, formatPKR, makeIdempotencyKey } from '../lib/format.ts';
 import { useAuth } from '../context/AuthContext.tsx';
+import { SkeletonBlock, TableRowsSkeleton } from '../components/Loaders.tsx';
 import {
   REFUND_METHOD_LABELS,
   REFUND_METHODS,
@@ -420,7 +421,7 @@ export const ReturnsPage: React.FC<{
             {dashSummary ? formatPKR(dashSummary.todayReturnValuePaisa) : '—'}
           </div>
           <div className="text-xs text-slate-500 mt-0.5 font-mono tabular-nums">
-            {dashSummary ? `${dashSummary.todayReturnCount} return(s) today` : 'Loading...'}
+            {dashSummary ? `${dashSummary.todayReturnCount} return(s) today` : <SkeletonBlock className="h-3 w-24 mt-1" />}
           </div>
         </div>
 
@@ -430,7 +431,7 @@ export const ReturnsPage: React.FC<{
             {dashSummary ? formatPKR(dashSummary.pendingRefundAmountPaisa) : '—'}
           </div>
           <div className="text-xs text-slate-500 mt-0.5 font-mono tabular-nums">
-            {dashSummary ? `${dashSummary.pendingRefundCount} awaiting payout` : 'Loading...'}
+            {dashSummary ? `${dashSummary.pendingRefundCount} awaiting payout` : <SkeletonBlock className="h-3 w-24 mt-1" />}
           </div>
         </div>
 
@@ -440,7 +441,7 @@ export const ReturnsPage: React.FC<{
             {dashSummary ? formatPKR(dashSummary.partialRemainingPaisa) : '—'}
           </div>
           <div className="text-xs text-slate-500 mt-0.5 font-mono tabular-nums">
-            {dashSummary ? `${dashSummary.partialRefundCount} partial return(s)` : 'Loading...'}
+            {dashSummary ? `${dashSummary.partialRefundCount} partial return(s)` : <SkeletonBlock className="h-3 w-24 mt-1" />}
           </div>
         </div>
 
@@ -452,11 +453,15 @@ export const ReturnsPage: React.FC<{
             {dashSummary ? formatPKR(dashSummary.totalRefundedPaisa) : '—'}
           </div>
           <div className="text-xs text-slate-500 mt-0.5 font-mono tabular-nums">
-            {dashSummary
-              ? isOwner
-                ? `${dashSummary.totalReturnsCount} total · ${dashSummary.flaggedCount} flagged`
-                : `${dashSummary.totalReturnsCount} return(s) processed`
-              : 'Loading...'}
+            {dashSummary ? (
+              isOwner ? (
+                `${dashSummary.totalReturnsCount} total · ${dashSummary.flaggedCount} flagged`
+              ) : (
+                `${dashSummary.totalReturnsCount} return(s) processed`
+              )
+            ) : (
+              <SkeletonBlock className="h-3 w-28 mt-1" />
+            )}
           </div>
         </div>
       </div>
@@ -1067,11 +1072,7 @@ export const ReturnsPage: React.FC<{
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loadingList ? (
-                <tr>
-                  <td colSpan={9} className="px-5 py-8 text-center text-slate-400">
-                    Loading return records...
-                  </td>
-                </tr>
+                <TableRowsSkeleton columns={9} rows={5} />
               ) : !returnsData || returnsData.returns.length === 0 ? (
                 <tr>
                   <td colSpan={9} className="px-5 py-8 text-center text-slate-500">

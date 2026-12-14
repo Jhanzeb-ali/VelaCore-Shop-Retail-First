@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { ArrowRightLeft, CheckCircle2, Download, Info, Plus } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatDateTimeKarachi, formatPKR, makeIdempotencyKey } from '../lib/format.ts';
+import { DashboardSkeleton, TableSectionSkeleton } from '../components/Loaders.tsx';
 
 interface CashBankResponse {
   bookBalanceDisclaimer: string;
@@ -115,11 +116,7 @@ export const CashBankPage: React.FC = () => {
   };
 
   if (loading && !data) {
-    return (
-      <div className="rounded-xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-400">
-        Loading Cash &amp; Bank book balances...
-      </div>
-    );
+    return <DashboardSkeleton kpiCount={4} />;
   }
 
   return (
@@ -454,11 +451,7 @@ export const ReceivablesPage: React.FC<{ onNavigate: (path: string) => void }> =
   }, []);
 
   if (loading && !data) {
-    return (
-      <div className="rounded-xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-400">
-        Loading customer receivables aging report...
-      </div>
-    );
+    return <TableSectionSkeleton rows={6} columns={6} showKpis />;
   }
   if (error || !data) {
     return (
@@ -648,11 +641,7 @@ export const PayablesPage: React.FC<{ onNavigate: (path: string) => void }> = ({
   }, []);
 
   if (loading && !data) {
-    return (
-      <div className="rounded-xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-400">
-        Loading supplier payables report...
-      </div>
-    );
+    return <TableSectionSkeleton rows={6} columns={6} showKpis />;
   }
   if (error || !data) {
     return (

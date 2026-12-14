@@ -10,6 +10,7 @@ import {
   type TrendBucketPoint,
 } from '../components/Charts.tsx';
 import { DatePresetSelector, type AnalyticsPreset } from '../components/AnalyticsControls.tsx';
+import { DashboardSkeleton } from '../components/Loaders.tsx';
 
 interface SellerSummaryResponse {
   range: {
@@ -202,15 +203,7 @@ export const SellerDashboardPage: React.FC<{ onNavigate: (path: string) => void 
   };
 
   if (loading && !summary) {
-    return (
-      <div className="space-y-4">
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-          {Array.from({ length: 8 }).map((_, i) => (
-            <div key={i} className="h-24 rounded-xl border border-slate-200 bg-white animate-pulse" />
-          ))}
-        </div>
-      </div>
-    );
+    return <DashboardSkeleton kpiCount={8} />;
   }
 
   if (error && !summary) {

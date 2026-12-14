@@ -1,31 +1,175 @@
 'use client';
 
-import React, { useCallback, useEffect } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useTransition,
+} from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import { useAuth, type AuthUser } from '@velacore/context/AuthContext.tsx';
 import { AppLayout } from '@velacore/components/Layout.tsx';
 
+function resolvePageTitleFromPath(path: string): string {
+  const clean = path.split('?')[0];
+  const exact: Record<string, string> = {
+    '/owner/dashboard': 'Overview Dashboard',
+    '/owner/pos': 'Point of Sale (POS)',
+    '/owner/orders': 'Orders Ledger',
+    '/owner/invoices': 'Invoices & Documents',
+    '/owner/payment-receipts': 'Payment Receipts',
+    '/owner/returns': 'Returns & Refunds',
+    '/owner/products': 'Products Catalog',
+    '/owner/products/new': 'Add New Product',
+    '/owner/categories': 'Product Categories',
+    '/owner/inventory': 'Inventory Stock',
+    '/owner/inventory/batches': 'Stock Batches',
+    '/owner/inventory/expiry': 'Expiry Monitor',
+    '/owner/inventory/reorder': 'Reorder Suggestions',
+    '/owner/inventory/stock-counts': 'Stock Counts',
+    '/owner/inventory/adjust': 'Stock Adjustment',
+    '/owner/inventory/movements': 'Stock Movements',
+    '/owner/purchases': 'Stock Purchases',
+    '/owner/purchases/new': 'Create Stock Purchase',
+    '/owner/suppliers': 'Suppliers Directory',
+    '/owner/suppliers/reports': 'Supplier Reports',
+    '/owner/customers': 'Customer Directory',
+    '/owner/customers/reports': 'Customer CRM Insights & Reports',
+    '/owner/sellers': 'Seller Accounts',
+    '/owner/accounting': 'Accounting & Financial Overview',
+    '/owner/expenses': 'Operating Expenses & Categories',
+    '/owner/accounting/profit-loss': 'Profit & Loss Statement',
+    '/owner/accounting/cash-flow': 'Cash Flow Statement',
+    '/owner/accounting/cash-bank': 'Cash & Bank Book',
+    '/owner/accounting/receivables': 'Customer Receivables',
+    '/owner/accounting/payables': 'Supplier Payables',
+    '/owner/accounting/accounts': 'Chart of Accounts',
+    '/owner/accounting/journal-entries': 'Journal Entries',
+    '/owner/accounting/health': 'Ledger Integrity & Health',
+    '/owner/analytics/sellers': 'Seller Performance Analytics',
+    '/owner/analytics/products': 'Product Performance Analytics',
+    '/owner/analytics/inventory': 'Inventory Analytics',
+    '/owner/reports': 'Reports & Data Export Center',
+    '/owner/activity-logs': 'Activity & Audit Logs',
+    '/owner/notifications': 'Notifications & Alerts',
+    '/owner/automation': 'Alerts & Automation',
+    '/owner/settings': 'System Settings',
+    '/owner/account/password': 'Account Security & Password',
+    '/seller/dashboard': 'Seller Dashboard',
+    '/seller/pos': 'New Sale (POS)',
+    '/seller/products': 'Products',
+    '/seller/orders': 'My Orders',
+    '/seller/invoices': 'My Invoices',
+    '/seller/payment-receipts': 'Payment Receipts',
+    '/seller/returns': 'Customer Returns',
+    '/seller/notifications': 'My Notifications',
+    '/seller/settings/notifications': 'Notification Preferences',
+    '/seller/account/password': 'Account Security & Password',
+    '/change-password': 'Change Password',
+  };
+
+  if (exact[clean]) return exact[clean];
+  if (clean.startsWith('/owner/orders/')) return 'Order & Invoice';
+  if (clean.startsWith('/owner/invoices/')) return 'Invoice Preview & PDF';
+  if (clean.startsWith('/owner/payment-receipts/')) return 'Payment Receipt';
+  if (clean.startsWith('/owner/products/')) return 'Product Details';
+  if (clean.startsWith('/owner/inventory/stock-counts/')) return 'Stock Count Worksheet';
+  if (clean.startsWith('/owner/purchases/')) return 'Purchase Details';
+  if (clean.startsWith('/owner/suppliers/')) return 'Supplier Profile';
+  if (clean.startsWith('/owner/customers/')) return 'Customer Profile';
+  if (clean.startsWith('/owner/analytics/sellers/')) return 'Seller Performance Detail';
+  if (clean.startsWith('/owner/reports/')) return 'Reports & Data Export Center';
+  if (clean.startsWith('/owner/settings/')) return 'System Settings';
+  if (clean.startsWith('/seller/orders/')) return 'Order & Invoice';
+  if (clean.startsWith('/seller/invoices/')) return 'Invoice Preview & PDF';
+  if (clean.startsWith('/seller/payment-receipts/')) return 'Payment Receipt';
+  if (clean.startsWith('/seller/products/')) return 'Product Details';
+  if (clean.startsWith('/seller/returns/')) return 'Return Receipt';
+  return 'VelaCore Workspace';
+}
+
+interface PageShellContextValue {
+  setPageTitle: (path: string, title: string) => void;
+}
+
+const PageShellContext = createContext<PageShellContextValue | null>(null);
+
+export function PageTitleSync({ title }: { title: string }) {
+  const ctx = useContext(PageShellContext);
+  const pathname = usePathname() || '/';
+
+  useEffect(() => {
+    ctx?.setPageTitle(pathname, title);
+  }, [ctx, pathname, title]);
+
+  return null;
+}
+
 export function AppShell({
   serverUser,
   pageTitle,
+  defaultPageTitle,
   children,
 }: {
   serverUser: AuthUser;
-  pageTitle: string;
+  pageTitle?: string;
+  defaultPageTitle?: string;
   children: React.ReactNode;
 }) {
   const { user, loading } = useAuth();
   const pathname = usePathname() || '/';
   const router = useRouter();
+  const [isPending, startTransition] = useTransition();
+  const [pendingPath, setPendingPath] = useState<string | null>(null);
+  const [titleOverride, setTitleOverride] = useState<{ path: string; title: string } | null>(null);
+  const prevPathnameRef = useRef(pathname);
+
+  const setPageTitle = useCallback((path: string, title: string) => {
+    setTitleOverride({ path, title });
+  }, []);
+
+  const contextValue = useMemo(() => ({ setPageTitle }), [setPageTitle]);
+
+  const handlePrefetch = useCallback(
+    (nextPath: string) => {
+      const normalized = nextPath.startsWith('/') ? nextPath : `/${nextPath}`;
+      router.prefetch(normalized);
+    },
+    [router]
+  );
 
   const handleNavigate = useCallback(
     (nextPath: string) => {
       const normalized = nextPath.startsWith('/') ? nextPath : `/${nextPath}`;
-      router.push(normalized);
-      window.scrollTo(0, 0);
+      const normalizedClean = normalized.split('?')[0];
+      if (normalizedClean === pathname && !normalized.includes('?')) {
+        return;
+      }
+      setPendingPath(normalizedClean);
+      startTransition(() => {
+        router.push(normalized);
+      });
     },
-    [router]
+    [pathname, router]
   );
+
+  useEffect(() => {
+    if (prevPathnameRef.current !== pathname) {
+      prevPathnameRef.current = pathname;
+      setPendingPath(null);
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    }
+  }, [pathname]);
+
+  useEffect(() => {
+    if (!isPending && pendingPath && pendingPath === pathname) {
+      setPendingPath(null);
+    }
+  }, [isPending, pendingPath, pathname]);
 
   useEffect(() => {
     if (loading) return;
@@ -38,14 +182,29 @@ export function AppShell({
     }
   }, [loading, user, pathname, router]);
 
+  const activePath = pendingPath ?? pathname;
+  const resolvedPageTitle =
+    pageTitle ??
+    (titleOverride && titleOverride.path === activePath
+      ? titleOverride.title
+      : defaultPageTitle && activePath === pathname && !titleOverride
+      ? defaultPageTitle
+      : resolvePageTitleFromPath(activePath));
+
+  const isNavigating = isPending || (pendingPath !== null && pendingPath !== pathname);
+
   return (
-    <AppLayout
-      currentPath={pathname}
-      onNavigate={handleNavigate}
-      pageTitle={pageTitle}
-      fallbackUser={serverUser}
-    >
-      {children}
-    </AppLayout>
+    <PageShellContext.Provider value={contextValue}>
+      <AppLayout
+        currentPath={activePath}
+        onNavigate={handleNavigate}
+        onPrefetch={handlePrefetch}
+        isNavigating={isNavigating}
+        pageTitle={resolvedPageTitle}
+        fallbackUser={serverUser}
+      >
+        {children}
+      </AppLayout>
+    </PageShellContext.Provider>
   );
 }

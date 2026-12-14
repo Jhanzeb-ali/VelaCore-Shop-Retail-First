@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
+import { DetailPageSkeleton } from '../components/Loaders.tsx';
 
 interface SupplierPurchaseItem {
   id: number;
@@ -248,11 +249,7 @@ export const SupplierDetailPage: React.FC<{
   };
 
   if (loading && !data) {
-    return (
-      <div className="rounded-xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-400">
-        Loading supplier profile...
-      </div>
-    );
+    return <DetailPageSkeleton />;
   }
 
   if (!data) {

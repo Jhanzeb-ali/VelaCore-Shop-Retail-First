@@ -17,6 +17,7 @@ import {
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatDateTimeKarachi, formatPKR, makeIdempotencyKey } from '../lib/format.ts';
 import { DatePresetSelector, type AnalyticsPreset } from '../components/AnalyticsControls.tsx';
+import { InlineLoader, TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface ExpenseCategory {
   id: number;
@@ -983,11 +984,7 @@ export const ExpensesPage: React.FC = () => {
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {loading ? (
-                    <tr>
-                      <td colSpan={7} className="px-5 py-10 text-center text-slate-400">
-                        Loading expenses...
-                      </td>
-                    </tr>
+                    <TableRowsSkeleton columns={7} rows={6} />
                   ) : !data || data.expenses.length === 0 ? (
                     <tr>
                       <td colSpan={7} className="px-5 py-10 text-center text-slate-500">
@@ -1161,7 +1158,7 @@ export const ExpensesPage: React.FC = () => {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
           <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-xl border border-slate-200 bg-white p-6 shadow-xl space-y-5">
             {detailLoading || !detail ? (
-              <div className="py-12 text-center text-sm text-slate-500">Loading expense details...</div>
+              <InlineLoader label="Loading expense details..." className="py-12 w-full" />
             ) : (
               <>
                 <div className="flex items-start justify-between gap-4 border-b border-slate-200 pb-4">

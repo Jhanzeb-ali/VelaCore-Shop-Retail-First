@@ -3,6 +3,7 @@ import { ChevronLeft, ChevronRight, Download, Search } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import { useAuth } from '../context/AuthContext.tsx';
+import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface OrderRow {
   id: number;
@@ -303,11 +304,7 @@ export const OrdersPage: React.FC<{
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
-                <tr>
-                  <td colSpan={8} className="px-5 py-10 text-center text-slate-400">
-                    Loading orders...
-                  </td>
-                </tr>
+                <TableRowsSkeleton columns={8} rows={6} />
               ) : orders.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="px-5 py-10 text-center text-slate-500">

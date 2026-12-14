@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatPKR } from '../lib/format.ts';
+import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface SupplierRow {
   id: number;
@@ -442,11 +443,7 @@ export const SuppliersPage: React.FC<{ onNavigate: (path: string) => void }> = (
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
-                <tr>
-                  <td colSpan={10} className="px-5 py-8 text-center text-slate-400">
-                    Loading suppliers...
-                  </td>
-                </tr>
+                <TableRowsSkeleton columns={10} rows={6} />
               ) : suppliers.length === 0 ? (
                 <tr>
                   <td colSpan={10} className="px-5 py-8 text-center text-slate-500">

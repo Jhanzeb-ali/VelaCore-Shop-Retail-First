@@ -4,6 +4,7 @@ import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import { useAuth } from '../context/AuthContext.tsx';
 import { PaymentReceiptPrint, type PrintablePaymentReceipt } from '../components/PrintViews.tsx';
+import { DetailPageSkeleton, TableRowsSkeleton } from '../components/Loaders.tsx';
 
 export const PaymentReceiptsPage: React.FC<{
   receiptId?: number;
@@ -101,9 +102,7 @@ export const PaymentReceiptsPage: React.FC<{
         </div>
 
         {loading ? (
-          <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
-            Loading payment receipt...
-          </div>
+          <DetailPageSkeleton />
         ) : error || !detail ? (
           <div className="rounded-xl border border-rose-200 bg-rose-50 p-6 text-sm text-rose-700">
             {error || 'Payment receipt not found'}
@@ -168,7 +167,13 @@ export const PaymentReceiptsPage: React.FC<{
 
       <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
         {loading ? (
-          <div className="p-8 text-center text-sm text-slate-500">Loading payment receipts...</div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm text-left">
+              <tbody className="divide-y divide-slate-100">
+                <TableRowsSkeleton columns={6} rows={5} />
+              </tbody>
+            </table>
+          </div>
         ) : list.length === 0 ? (
           <div className="p-10 text-center space-y-2">
             <Receipt className="h-8 w-8 text-slate-300 mx-auto" />

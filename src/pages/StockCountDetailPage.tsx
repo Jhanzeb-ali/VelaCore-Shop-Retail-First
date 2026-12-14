@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { ApiError, apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatDateTimeKarachi, formatPKR, makeIdempotencyKey } from '../lib/format.ts';
+import { DetailPageSkeleton } from '../components/Loaders.tsx';
 
 interface StockCountItemRow {
   id: number;
@@ -322,11 +323,7 @@ export const StockCountDetailPage: React.FC<{
   }, [data, edits]);
 
   if (loading) {
-    return (
-      <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-400">
-        Loading stock count worksheet...
-      </div>
-    );
+    return <DetailPageSkeleton />;
   }
 
   if (!data) {

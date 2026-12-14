@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Download } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
+import { TableSectionSkeleton } from '../components/Loaders.tsx';
 
 const DATE_PRESETS = [
   { id: 'today', label: 'Today' },
@@ -348,11 +349,7 @@ export const InventoryReportPage: React.FC = () => {
   }, []);
 
   if (!data) {
-    return (
-      <div className="rounded-xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-400">
-        Loading inventory valuation...
-      </div>
-    );
+    return <TableSectionSkeleton rows={6} columns={5} showKpis />;
   }
 
   return (

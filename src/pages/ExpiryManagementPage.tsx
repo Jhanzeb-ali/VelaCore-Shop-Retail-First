@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatPKR, makeIdempotencyKey } from '../lib/format.ts';
+import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface ExpiryBatchRow {
   id: number;
@@ -385,11 +386,7 @@ export const ExpiryManagementPage: React.FC<{ onNavigate: (path: string) => void
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
-                <tr>
-                  <td colSpan={8} className="px-5 py-10 text-center text-slate-400">
-                    Loading expiry monitor...
-                  </td>
-                </tr>
+                <TableRowsSkeleton columns={8} rows={6} />
               ) : !data || data.items.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="px-5 py-10 text-center text-slate-500">

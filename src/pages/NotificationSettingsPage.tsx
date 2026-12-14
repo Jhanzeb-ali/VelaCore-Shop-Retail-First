@@ -13,6 +13,7 @@ import { useAuth } from '../context/AuthContext.tsx';
 import { apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi } from '../lib/format.ts';
 import type { AutomationJobName } from '../shared/catalog.ts';
+import { SettingsPanelSkeleton } from '../components/Loaders.tsx';
 
 interface NotificationSettingsPageProps {
   mode: 'preferences' | 'automation';
@@ -356,11 +357,7 @@ export const NotificationSettingsPage: React.FC<NotificationSettingsPageProps> =
   };
 
   if (loading) {
-    return (
-      <div className="rounded-xl border border-slate-200 bg-white p-10 text-center text-xs text-slate-500">
-        Loading notification settings...
-      </div>
-    );
+    return <SettingsPanelSkeleton />;
   }
 
   return (

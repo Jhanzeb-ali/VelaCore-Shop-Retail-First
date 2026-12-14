@@ -240,6 +240,32 @@ test.describe('VelaCore Next.js App Router Production E2E Suite', () => {
     await page.getByRole('button', { name: 'Post Expense', exact: true }).click();
     await expect(page.getByText('Next Packaging Tape').first()).toBeVisible();
 
+    // Verify persistent shell (no full-page reload/unmount) and preserved sidebar scrollTop
+    const preNavScroll = await page.evaluate(() => {
+      const nav = document.querySelector('aside nav') as HTMLElement | null;
+      if (!nav) return { scrollTop: 0, maxScroll: 0 };
+      const target = Math.min(260, Math.max(0, nav.scrollHeight - nav.clientHeight));
+      nav.scrollTop = target;
+      nav.dispatchEvent(new Event('scroll', { bubbles: false }));
+      (window as unknown as { __velacoreSidebarNavRef?: HTMLElement }).__velacoreSidebarNavRef = nav;
+      return { scrollTop: nav.scrollTop, maxScroll: nav.scrollHeight - nav.clientHeight };
+    });
+    expect(preNavScroll.maxScroll).toBeGreaterThan(100);
+    await page.locator('aside').getByRole('button', { name: 'Accounting Overview', exact: true }).click();
+    await expect(page).toHaveURL(/\/owner\/accounting/);
+    await expect(page.locator('header h1')).toContainText('Accounting & Financial Overview');
+    const postNavState = await page.evaluate(() => {
+      const nav = document.querySelector('aside nav') as HTMLElement | null;
+      const prevRef = (window as unknown as { __velacoreSidebarNavRef?: HTMLElement })
+        .__velacoreSidebarNavRef;
+      return {
+        sameNavElement: Boolean(nav && prevRef && nav === prevRef),
+        scrollTop: nav ? nav.scrollTop : 0,
+      };
+    });
+    expect(postNavState.sameNavElement).toBe(true);
+    expect(postNavState.scrollTop).toBeGreaterThanOrEqual(preNavScroll.scrollTop - 10);
+
     for (const financeRoute of [
       '/owner/customers',
       '/owner/customers/reports',

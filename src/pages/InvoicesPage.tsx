@@ -3,6 +3,7 @@ import { Download, Eye, FileText, Printer, Search } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import { useAuth } from '../context/AuthContext.tsx';
+import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface InvoiceRow {
   id: number;
@@ -324,7 +325,13 @@ export const InvoicesPage: React.FC<{
       {/* Invoices Table */}
       <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
         {loading ? (
-          <div className="p-8 text-center text-sm text-slate-500">Loading invoices...</div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm text-left">
+              <tbody className="divide-y divide-slate-100">
+                <TableRowsSkeleton columns={6} rows={6} />
+              </tbody>
+            </table>
+          </div>
         ) : invoices.length === 0 ? (
           <div className="p-10 text-center space-y-2">
             <FileText className="h-8 w-8 text-slate-300 mx-auto" />

@@ -16,6 +16,7 @@ import {
 import { apiFetch } from '../lib/api.ts';
 import { formatPKR } from '../lib/format.ts';
 import { DatePresetSelector, type AnalyticsPreset } from '../components/AnalyticsControls.tsx';
+import { DashboardSkeleton } from '../components/Loaders.tsx';
 import {
   FinancialTrendChart,
   HorizontalMetricChart,
@@ -105,11 +106,7 @@ export const AccountingOverviewPage: React.FC<{ onNavigate: (path: string) => vo
   }, [load]);
 
   if (loading && !data) {
-    return (
-      <div className="rounded-xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-400">
-        Loading accounting overview...
-      </div>
-    );
+    return <DashboardSkeleton kpiCount={8} />;
   }
 
   if (error && !data) {

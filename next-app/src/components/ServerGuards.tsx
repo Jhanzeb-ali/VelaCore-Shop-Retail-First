@@ -1,5 +1,5 @@
 import React from 'react';
-import { AppShell } from './AppShell.tsx';
+import { PageTitleSync } from './AppShell.tsx';
 import { UnauthorizedView } from './UnauthorizedView.tsx';
 import { getHomePathForRole, requireServerPageAuth } from '../lib/auth/server-session.ts';
 
@@ -14,16 +14,18 @@ export async function OwnerPageGuard({
 
   if (!auth.authorized) {
     return (
-      <AppShell serverUser={auth.user} pageTitle="Access Restricted">
+      <>
+        <PageTitleSync title="Access Restricted" />
         <UnauthorizedView homePath={getHomePathForRole(auth.user.role)} />
-      </AppShell>
+      </>
     );
   }
 
   return (
-    <AppShell serverUser={auth.user} pageTitle={pageTitle}>
+    <>
+      <PageTitleSync title={pageTitle} />
       {children}
-    </AppShell>
+    </>
   );
 }
 
@@ -34,11 +36,12 @@ export async function SellerPageGuard({
   pageTitle: string;
   children: React.ReactNode;
 }) {
-  const auth = await requireServerPageAuth('seller');
+  await requireServerPageAuth('seller');
 
   return (
-    <AppShell serverUser={auth.user} pageTitle={pageTitle}>
+    <>
+      <PageTitleSync title={pageTitle} />
       {children}
-    </AppShell>
+    </>
   );
 }

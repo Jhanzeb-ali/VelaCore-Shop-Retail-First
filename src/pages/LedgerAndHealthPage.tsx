@@ -14,6 +14,7 @@ import {
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import { DatePresetSelector, type AnalyticsPreset } from '../components/AnalyticsControls.tsx';
+import { SkeletonBlock, TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface ChartAccountRow {
   id: number;
@@ -207,11 +208,7 @@ export const ChartOfAccountsPage: React.FC = () => {
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {loading ? (
-                  <tr>
-                    <td colSpan={7} className="px-5 py-8 text-center text-slate-400">
-                      Loading accounts...
-                    </td>
-                  </tr>
+                  <TableRowsSkeleton columns={7} rows={6} />
                 ) : (
                   accounts.map((acc) => (
                     <tr key={acc.id} className={!acc.isActive ? 'opacity-50 bg-slate-50' : ''}>
@@ -434,7 +431,17 @@ export const JournalEntriesPage: React.FC = () => {
 
         <div className="divide-y divide-slate-100 text-xs">
           {loading ? (
-            <div className="p-8 text-center text-slate-400">Loading journal entries...</div>
+            <div className="divide-y divide-slate-100">
+              {Array.from({ length: 6 }).map((_, idx) => (
+                <div key={idx} className="px-5 py-3.5 flex items-center justify-between gap-4">
+                  <div className="flex items-center gap-3">
+                    <SkeletonBlock className="h-4 w-24" />
+                    <SkeletonBlock className="h-3.5 w-52" />
+                  </div>
+                  <SkeletonBlock className="h-3.5 w-24" />
+                </div>
+              ))}
+            </div>
           ) : entries.length === 0 ? (
             <div className="p-8 text-center text-slate-500">No journal entries match the selected filters.</div>
           ) : (

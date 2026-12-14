@@ -16,6 +16,7 @@ import {
 import { apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import { formatMovementTypeLabel } from '../shared/catalog.ts';
+import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface InventoryRow {
   id: number;
@@ -452,11 +453,7 @@ export const InventoryPage: React.FC<{
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {loading ? (
-                    <tr>
-                      <td colSpan={9} className="px-5 py-10 text-center text-slate-400">
-                        Loading inventory balances...
-                      </td>
-                    </tr>
+                    <TableRowsSkeleton columns={9} rows={6} />
                   ) : items.length === 0 ? (
                     <tr>
                       <td colSpan={9} className="px-5 py-10 text-center text-slate-500">

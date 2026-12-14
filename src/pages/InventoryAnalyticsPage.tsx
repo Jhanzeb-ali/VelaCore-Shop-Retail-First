@@ -4,6 +4,7 @@ import { apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import { StockMovementTrendChart } from '../components/Charts.tsx';
 import { DatePresetSelector, type AnalyticsPreset } from '../components/AnalyticsControls.tsx';
+import { DashboardSkeleton } from '../components/Loaders.tsx';
 
 interface InventoryAnalyticsResponse {
   range: { label: string; movementType: string };
@@ -331,6 +332,8 @@ export const InventoryAnalyticsPage: React.FC<{ onNavigate: (path: string) => vo
       {error && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700">{error}</div>
       )}
+
+      {loading && !data && <DashboardSkeleton />}
 
       {data && (
         <>

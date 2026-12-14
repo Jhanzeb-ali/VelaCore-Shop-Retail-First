@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { ArrowLeft, CheckCircle2, Plus, Save, ShoppingBag, Trash2 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatPKR, makeIdempotencyKey } from '../lib/format.ts';
+import { SettingsPanelSkeleton } from '../components/Loaders.tsx';
 import {
   PURCHASE_PAYMENT_METHODS,
   PURCHASE_PAYMENT_METHOD_LABELS,
@@ -474,11 +475,7 @@ export const PurchaseFormPage: React.FC<{
   };
 
   if (loading) {
-    return (
-      <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-400">
-        Loading purchase workspace...
-      </div>
-    );
+    return <SettingsPanelSkeleton />;
   }
 
   if (lockedMessage) {

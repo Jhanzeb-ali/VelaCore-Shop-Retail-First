@@ -3,6 +3,7 @@ import { ArrowLeft, Download, Search } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import { formatMovementTypeLabel } from '../shared/catalog.ts';
+import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface MovementRow {
   id: number;
@@ -164,11 +165,7 @@ export const InventoryMovementsPage: React.FC<{ onNavigate: (path: string) => vo
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
-                <tr>
-                  <td colSpan={9} className="px-5 py-8 text-center text-slate-400">
-                    Loading stock movements...
-                  </td>
-                </tr>
+                <TableRowsSkeleton columns={9} rows={6} />
               ) : movements.length === 0 ? (
                 <tr>
                   <td colSpan={9} className="px-5 py-8 text-center text-slate-500">

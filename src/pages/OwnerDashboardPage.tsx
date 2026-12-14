@@ -12,6 +12,7 @@ import {
 import { apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import { useAuth } from '../context/AuthContext.tsx';
+import { DashboardSkeleton } from '../components/Loaders.tsx';
 import {
   FinancialTrendChart,
   HorizontalMetricChart,
@@ -345,17 +346,7 @@ export const OwnerDashboardPage: React.FC<{ onNavigate: (path: string) => void }
   };
 
   if (loading && !summary) {
-    return (
-      <div className="space-y-6">
-        <div className="h-20 rounded-xl border border-slate-200 bg-white animate-pulse" />
-        <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-4">
-          {Array.from({ length: 12 }).map((_, i) => (
-            <div key={i} className="h-24 rounded-xl border border-slate-200 bg-white animate-pulse" />
-          ))}
-        </div>
-        <div className="h-72 rounded-xl border border-slate-200 bg-white animate-pulse" />
-      </div>
-    );
+    return <DashboardSkeleton kpiCount={12} />;
   }
 
   if (error && !summary) {

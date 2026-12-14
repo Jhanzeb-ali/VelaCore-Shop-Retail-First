@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Download, Search, ShoppingBag } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatPKR } from '../lib/format.ts';
+import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface ReorderSuggestion {
   productId: number;
@@ -287,11 +288,7 @@ export const ReorderSuggestionsPage: React.FC<{ onNavigate: (path: string) => vo
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
-                <tr>
-                  <td colSpan={9} className="px-5 py-10 text-center text-slate-400">
-                    Calculating reorder suggestions...
-                  </td>
-                </tr>
+                <TableRowsSkeleton columns={9} rows={6} />
               ) : !data || data.suggestions.length === 0 ? (
                 <tr>
                   <td colSpan={9} className="px-5 py-10 text-center text-slate-500">

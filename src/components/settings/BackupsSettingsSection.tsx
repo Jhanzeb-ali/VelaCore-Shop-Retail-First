@@ -14,6 +14,7 @@ import {
 import { apiDownload, apiFetch } from '../../lib/api.ts';
 import { formatDateTimeKarachi } from '../../lib/format.ts';
 import type { BackupRecord, BackupsListResponse } from './types.ts';
+import { TableRowsSkeleton } from '../Loaders.tsx';
 
 interface BackupsSettingsSectionProps {
   autoBackupEnabled: boolean;
@@ -386,11 +387,7 @@ export const BackupsSettingsSection: React.FC<BackupsSettingsSectionProps> = ({
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading && !data ? (
-                <tr>
-                  <td colSpan={5} className="py-6 text-center text-slate-500">
-                    Loading backups...
-                  </td>
-                </tr>
+                <TableRowsSkeleton columns={5} rows={3} />
               ) : (data?.backups || []).length === 0 ? (
                 <tr>
                   <td colSpan={5} className="py-6 text-center text-slate-500">

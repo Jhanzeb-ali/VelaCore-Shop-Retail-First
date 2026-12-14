@@ -4,6 +4,7 @@ import { apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi, formatPKR, makeIdempotencyKey } from '../lib/format.ts';
 import { useAuth } from '../context/AuthContext.tsx';
 import { SalesInvoicePrint, type PrintableOrderItem } from '../components/PrintViews.tsx';
+import { DetailPageSkeleton } from '../components/Loaders.tsx';
 
 interface OrderDetailResponse {
   order: {
@@ -192,11 +193,7 @@ export const OrderDetailPage: React.FC<{
   };
 
   if (loading) {
-    return (
-      <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
-        Loading order details...
-      </div>
-    );
+    return <DetailPageSkeleton />;
   }
 
   if (error && !data) {

@@ -13,6 +13,7 @@ import { useAuth } from '../context/AuthContext.tsx';
 import { apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import { PRODUCT_UNITS, parsePkrToPaisaStrict } from '../shared/catalog.ts';
+import { DetailPageSkeleton } from '../components/Loaders.tsx';
 
 interface ProductDetailData {
   product: {
@@ -323,11 +324,7 @@ export const ProductDetailPage: React.FC<{
   };
 
   if (loading) {
-    return (
-      <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
-        Loading product...
-      </div>
-    );
+    return <DetailPageSkeleton />;
   }
 
   if (!data) {

@@ -7,6 +7,7 @@ import {
   DatePresetSelector,
 } from '../components/AnalyticsControls.tsx';
 import { HorizontalMetricChart } from '../components/Charts.tsx';
+import { DashboardSkeleton } from '../components/Loaders.tsx';
 
 interface SupplierReportBreakdown {
   id: number;
@@ -344,6 +345,10 @@ export const SupplierReportsPage: React.FC<{ onNavigate: (path: string) => void 
         </div>
       )}
 
+      {loading && !data ? (
+        <DashboardSkeleton />
+      ) : (
+        <>
       {/* KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
         <div className="rounded-xl border border-slate-200 bg-white p-4">
@@ -698,6 +703,8 @@ export const SupplierReportsPage: React.FC<{ onNavigate: (path: string) => void 
           </div>
         )}
       </div>
+        </>
+      )}
     </div>
   );
 };

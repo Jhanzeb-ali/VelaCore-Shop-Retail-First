@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
 import { formatDateTimeKarachi } from '../../lib/format.ts';
+import { SettingsPanelSkeleton } from '../Loaders.tsx';
 import type { SystemHealthResponse } from './types.ts';
 
 function formatBytes(bytes: number): string {
@@ -67,11 +68,7 @@ export const SystemHealthSection: React.FC = () => {
   };
 
   if (loading && !health) {
-    return (
-      <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
-        Inspecting Turso database, Cloudflare R2 storage, and security readiness...
-      </div>
-    );
+    return <SettingsPanelSkeleton />;
   }
 
   return (
