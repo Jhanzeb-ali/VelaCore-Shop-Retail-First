@@ -140,7 +140,7 @@ export const InvoicesPage: React.FC<{
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="font-display text-lg font-semibold text-slate-900">
-            {isOwner ? 'Shop Invoices & Print Archive' : 'My Issued Invoices'}
+            {isOwner ? 'Shop Invoices & Print Archive' : 'Branch Issued Invoices'}
           </h2>
           <p className="text-xs text-slate-500">
             Immutable sale snapshots with thermal (58mm/80mm) & A4 PDF printing.
@@ -289,7 +289,7 @@ export const InvoicesPage: React.FC<{
 
         {isOwner && (
           <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Seller</label>
+            <label className="block text-xs font-medium text-slate-600 mb-1">Shopkeeper</label>
             <select
               value={sellerId}
               onChange={(e) => {
@@ -298,7 +298,7 @@ export const InvoicesPage: React.FC<{
               }}
               className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
             >
-              <option value="all">All Sellers</option>
+              <option value="all">All Shopkeepers</option>
               {sellers.map((s) => (
                 <option key={s.id} value={String(s.id)}>
                   {s.fullName}
@@ -348,7 +348,7 @@ export const InvoicesPage: React.FC<{
                   <th className="px-4 py-3">Invoice #</th>
                   <th className="px-4 py-3">Issued (PKT)</th>
                   <th className="px-4 py-3">Customer</th>
-                  <th className="px-4 py-3">Seller</th>
+                  <th className="px-4 py-3">Shopkeeper</th>
                   <th className="px-4 py-3 text-right">Invoiced Total</th>
                   <th className="px-4 py-3">Payment</th>
                   <th className="px-4 py-3">Status</th>

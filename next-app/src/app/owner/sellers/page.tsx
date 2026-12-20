@@ -7,7 +7,7 @@ export const dynamic = 'force-dynamic';
 
 export default async function OwnerSellersRoute() {
   return (
-    <OwnerPageGuard pageTitle="Seller Accounts">
+    <OwnerPageGuard pageTitle="Shopkeeper Accounts">
       <SellersView />
     </OwnerPageGuard>
   );

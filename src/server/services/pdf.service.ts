@@ -107,6 +107,10 @@ export async function generateInvoicePdfBuffer(
   paperSize: PdfPaperSize = 'A4'
 ): Promise<Buffer> {
   const { invoice, items, currentPaymentStatement } = detail;
+  const branchLabel =
+    invoice.shopCode && invoice.shopName
+      ? `${invoice.shopCode} - ${invoice.shopName}`
+      : invoice.shopCode || invoice.shopName || null;
   const pdfDoc = await PDFDocument.create();
   pdfDoc.setTitle(`Invoice ${invoice.invoiceNumber}`);
   pdfDoc.setSubject(`VelaCore Invoice ${invoice.invoiceNumber}`);
@@ -236,6 +240,7 @@ export async function generateInvoicePdfBuffer(
     const metaPairs: Array<[string, string]> = [
       ['Invoice:', invoice.invoiceNumber],
       ['Order:', invoice.orderNumberSnapshot],
+      ...(branchLabel ? [['Branch:', branchLabel] as [string, string]] : []),
       ['Date:', formatDateTimeKarachiAscii(invoice.issuedAt)],
       [
         'Customer:',
@@ -245,7 +250,7 @@ export async function generateInvoicePdfBuffer(
       ],
     ];
     if (invoice.showSellerSnapshot) {
-      metaPairs.push(['Seller:', invoice.sellerNameSnapshot]);
+      metaPairs.push(['Shopkeeper:', invoice.sellerNameSnapshot]);
     }
 
     for (const [k, v] of metaPairs) {
@@ -454,6 +459,17 @@ export async function generateInvoicePdfBuffer(
     });
     y -= 13;
 
+    if (branchLabel) {
+      page.drawText(sanitizeWinAnsi(`Branch: ${branchLabel}`), {
+        x: margin + 275,
+        y,
+        size: 9,
+        font: fontBold,
+        color: accent,
+      });
+      y -= 13;
+    }
+
     if (invoice.showSellerSnapshot) {
       page.drawText(sanitizeWinAnsi(`Served By: ${invoice.sellerNameSnapshot}`), {
         x: margin + 275,
@@ -631,6 +647,10 @@ export async function generateInvoicePdfBuffer(
 }
 
 export async function generatePaymentReceiptPdfBuffer(receipt: ReceiptData): Promise<Buffer> {
+  const branchLabel =
+    receipt.shopCode && receipt.shopName
+      ? `${receipt.shopCode} - ${receipt.shopName}`
+      : receipt.shopCode || receipt.shopName || null;
   const pdfDoc = await PDFDocument.create();
   pdfDoc.setTitle(`Payment Receipt ${receipt.receiptNumber}`);
   const fontRegular = await pdfDoc.embedFont(StandardFonts.Helvetica);
@@ -639,7 +659,7 @@ export async function generatePaymentReceiptPdfBuffer(receipt: ReceiptData): Pro
   const fontMonoBold = await pdfDoc.embedFont(StandardFonts.CourierBold);
 
   const pageWidth = 420;
-  const pageHeight = 460;
+  const pageHeight = branchLabel ? 480 : 460;
   const margin = 32;
   const page = pdfDoc.addPage([pageWidth, pageHeight]);
   const dark = rgb(0.06, 0.09, 0.16);
@@ -677,6 +697,7 @@ export async function generatePaymentReceiptPdfBuffer(receipt: ReceiptData): Pro
 
   const rows: Array<[string, string, boolean]> = [
     ['Receipt Number', receipt.receiptNumber, true],
+    ...(branchLabel ? [['Branch', branchLabel, false] as [string, string, boolean]] : []),
     ['Original Invoice', receipt.invoiceNumberSnapshot, false],
     ['Order Number', receipt.orderNumberSnapshot, false],
     ['Customer', `${receipt.customerNameSnapshot}${receipt.customerPhoneSnapshot ? ` (${receipt.customerPhoneSnapshot})` : ''}`, false],
@@ -728,6 +749,7 @@ export async function generateFinancialStatementPdfBuffer(params: {
   shopName: string;
   shopAddress: string;
   shopPhone: string;
+  branchLabel?: string | null;
   rangeLabel: string;
   generatedBy: string;
   sections: Array<{
@@ -742,7 +764,9 @@ export async function generateFinancialStatementPdfBuffer(params: {
     cash_flow: 'Cash Flow Statement',
     expenses: 'Operating Expense Ledger',
   } as const;
-  pdfDoc.setTitle(`${params.shopName} - ${titleMap[params.reportType]}`);
+  pdfDoc.setTitle(
+    `${params.shopName}${params.branchLabel ? ` (${params.branchLabel})` : ''} - ${titleMap[params.reportType]}`
+  );
 
   const fontRegular = await pdfDoc.embedFont(StandardFonts.Helvetica);
   const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
@@ -794,9 +818,10 @@ export async function generateFinancialStatementPdfBuffer(params: {
     color: muted,
   });
   y -= 14;
+  const branchPrefix = params.branchLabel ? `Branch: ${params.branchLabel} | ` : '';
   page.drawText(
     sanitizeWinAnsi(
-      `Period: ${params.rangeLabel} | Generated (PKT): ${formatDateTimeKarachiAscii(new Date())} | By: ${params.generatedBy}`
+      `${branchPrefix}Period: ${params.rangeLabel} | Generated (PKT): ${formatDateTimeKarachiAscii(new Date())} | By: ${params.generatedBy}`
     ),
     { x: margin, y, size: 8.5, font: fontRegular, color: muted }
   );

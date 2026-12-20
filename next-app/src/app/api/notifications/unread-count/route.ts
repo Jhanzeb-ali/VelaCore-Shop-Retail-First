@@ -4,6 +4,7 @@ import {
   authenticateRequest,
   handleApiError,
   jsonOk,
+  resolveRouteShopScope,
 } from '../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -17,10 +18,19 @@ export async function GET(req: NextRequest) {
     });
     if (!auth.ok) return auth.response;
 
-    const unreadCount = await getUnreadNotificationCount({
-      id: auth.auth.user.id,
-      role: auth.auth.user.role,
-    });
+    const scope = await resolveRouteShopScope(req, auth.auth);
+
+    const unreadCount = await getUnreadNotificationCount(
+      {
+        id: auth.auth.user.id,
+        role: auth.auth.user.role,
+        assignedShopId: auth.auth.user.assignedShopId ?? null,
+      },
+      {
+        shopId: scope.mode === 'single' ? scope.shopId : null,
+        shopIds: scope.mode === 'all' ? scope.shopIds : null,
+      }
+    );
     return jsonOk({
       success: true,
       unreadCount,

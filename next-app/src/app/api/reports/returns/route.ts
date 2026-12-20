@@ -1,13 +1,13 @@
 import type { NextRequest } from 'next/server';
 import { getReturnsReportData } from '@velacore/server/services/report.service.ts';
-import { handleOwnerReportGet } from '../../../../lib/api/handlers/reports.ts';
+import { handleScopedReportGet } from '../../../../lib/api/handlers/reports.ts';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 30;
 
 export async function GET(req: NextRequest) {
-  return handleOwnerReportGet(req, getReturnsReportData, {
+  return handleScopedReportGet(req, getReturnsReportData, {
     label: 'Next.js GET /api/reports/returns error:',
     fallbackMessage: 'Failed to generate returns report',
   });

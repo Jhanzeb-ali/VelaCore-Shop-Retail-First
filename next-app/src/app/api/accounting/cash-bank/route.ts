@@ -4,6 +4,7 @@ import {
   authenticateRequest,
   handleApiError,
   jsonOk,
+  resolveRouteShopScope,
 } from '../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -18,7 +19,11 @@ export async function GET(req: NextRequest) {
     });
     if (!auth.ok) return auth.response;
 
-    const data = await getCashBankOverview();
+    const scope = await resolveRouteShopScope(req, auth.auth);
+    const data = await getCashBankOverview({
+      shopId: scope.shopId,
+      shopIds: scope.shopIds,
+    });
     return jsonOk({ success: true, ...data });
   } catch (error) {
     return handleApiError('Next.js GET /api/accounting/cash-bank error:', error, {

@@ -8,6 +8,7 @@ import {
   handleApiError,
   jsonOk,
   parseJsonWithSchema,
+  resolveRouteShopScope,
 } from '../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -21,6 +22,8 @@ export async function POST(req: NextRequest) {
     });
     if (!auth.ok) return auth.response;
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
+
     const parsed = await parseJsonWithSchema(req, mergeCustomersSchema, {
       fallbackMessage: 'Invalid merge request',
       style: 'legacy',
@@ -29,7 +32,11 @@ export async function POST(req: NextRequest) {
     if (!parsed.ok) return parsed.response;
 
     const result = await mergeCustomers(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
+      {
+        id: auth.auth.user.id,
+        role: auth.auth.user.role,
+        shopId: scope.mode === 'single' ? scope.shopId : null,
+      },
       parsed.data,
       getClientIp(req)
     );

@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { ArrowLeft, CheckCircle2, Plus, Save, ShoppingBag, Trash2 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
+import { useAuth } from '../context/AuthContext.tsx';
+import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
 import { formatDateKarachi, formatPKR, makeIdempotencyKey } from '../lib/format.ts';
 import { SettingsPanelSkeleton } from '../components/Loaders.tsx';
 import {
@@ -48,6 +50,11 @@ export const PurchaseFormPage: React.FC<{
   initialSupplierId?: number;
   initialItemsParam?: string;
 }> = ({ onNavigate, purchaseId, initialSupplierId, initialItemsParam }) => {
+  const { user } = useAuth();
+  const isOwner = user?.role === 'owner';
+  const base = isOwner ? '/owner' : '/seller';
+  const { overrideShopId, setOverrideShopId, effectiveShopId, shopHeaders, needsSelection } =
+    useTargetWriteShop();
   const isEditing = Boolean(purchaseId);
 
   const [products, setProducts] = useState<ProductOption[]>([]);
@@ -84,8 +91,12 @@ export const PurchaseFormPage: React.FC<{
     setError(null);
     try {
       const [prodRes, supRes, detailRes] = await Promise.all([
-        apiFetch<{ products: ProductOption[] }>('/api/products?status=active&pageSize=200'),
-        apiFetch<{ suppliers: SupplierOption[] }>('/api/suppliers?status=active'),
+        apiFetch<{ products: ProductOption[] }>('/api/products?status=active&pageSize=200', {
+          headers: shopHeaders,
+        }),
+        apiFetch<{ suppliers: SupplierOption[] }>('/api/suppliers?status=active', {
+          headers: shopHeaders,
+        }),
         purchaseId
           ? apiFetch<{
               purchase: {
@@ -204,7 +215,7 @@ export const PurchaseFormPage: React.FC<{
     } finally {
       setLoading(false);
     }
-  }, [purchaseId, initialSupplierId, initialItemsParam]);
+  }, [purchaseId, initialSupplierId, initialItemsParam, effectiveShopId]);
 
   useEffect(() => {
     loadFormData();
@@ -438,6 +449,11 @@ export const PurchaseFormPage: React.FC<{
 
   const handleSubmit = async (receiveImmediately: boolean) => {
     if (submitting) return;
+    if (!isEditing && needsSelection) {
+      setError('Please select a target branch before saving this purchase.');
+      setConfirmReceiveOpen(false);
+      return;
+    }
     setError(null);
     let payload: Record<string, unknown>;
     try {
@@ -453,18 +469,20 @@ export const PurchaseFormPage: React.FC<{
       if (isEditing && purchaseId) {
         await apiFetch(`/api/purchases/${purchaseId}`, {
           method: 'PATCH',
+          headers: shopHeaders,
           body: JSON.stringify(payload),
         });
-        onNavigate(`/owner/purchases/${purchaseId}`);
+        onNavigate(`${base}/purchases/${purchaseId}`);
       } else {
         const res = await apiFetch<{ purchase: { id: number } }>('/api/purchases', {
           method: 'POST',
+          headers: shopHeaders,
           body: JSON.stringify({
             ...payload,
             idempotencyKey: makeIdempotencyKey('pur'),
           }),
         });
-        onNavigate(`/owner/purchases/${res.purchase.id}`);
+        onNavigate(`${base}/purchases/${res.purchase.id}`);
       }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to save purchase');
@@ -486,7 +504,7 @@ export const PurchaseFormPage: React.FC<{
         </div>
         <button
           type="button"
-          onClick={() => onNavigate(`/owner/purchases/${purchaseId}`)}
+          onClick={() => onNavigate(`${base}/purchases/${purchaseId}`)}
           className="rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800"
         >
           View Purchase Record
@@ -501,7 +519,7 @@ export const PurchaseFormPage: React.FC<{
         <button
           type="button"
           onClick={() =>
-            onNavigate(isEditing && purchaseId ? `/owner/purchases/${purchaseId}` : '/owner/purchases')
+            onNavigate(isEditing && purchaseId ? `${base}/purchases/${purchaseId}` : `${base}/purchases`)
           }
           className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-slate-900"
         >
@@ -511,12 +529,20 @@ export const PurchaseFormPage: React.FC<{
 
         <button
           type="button"
-          onClick={() => onNavigate('/owner/suppliers')}
+          onClick={() => onNavigate(`${base}/suppliers`)}
           className="text-xs font-medium text-blue-700 hover:underline"
         >
           Manage Suppliers Directory
         </button>
       </div>
+
+      {!isEditing && (
+        <TargetShopBanner
+          label="Purchase Branch"
+          overrideShopId={overrideShopId}
+          setOverrideShopId={setOverrideShopId}
+        />
+      )}
 
       {error && (
         <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-sm text-rose-700">

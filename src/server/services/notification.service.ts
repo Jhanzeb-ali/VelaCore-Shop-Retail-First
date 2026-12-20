@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, lt, or, sql, type SQL } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, lt, or, sql, type SQL } from 'drizzle-orm';
 import { ciLike, sqlCountAllInt, toBool } from '../../db/dialect.ts';
 import {
   getRuntimeDb,
@@ -19,16 +19,19 @@ import {
   getConfiguredExternalProviders,
   type OptionalChannelsConfig,
 } from './notification-channel.service.ts';
+import { assertShopActiveForWrite, ShopAccessError } from './shop-scope.service.ts';
 
 type DbLike = RuntimeDb;
 
 export interface NotificationActor {
   id: number;
   role: 'owner' | 'seller';
+  assignedShopId?: number | null;
 }
 
 export interface CreateNotificationInput {
   recipientUserId: number;
+  shopId?: number | null;
   title: string;
   message: string;
   notificationType: NotificationType;
@@ -65,16 +68,31 @@ export function isSellerPermittedNotificationType(type: string): type is Notific
   return (SELLER_PERMITTED_NOTIFICATION_TYPES as readonly string[]).includes(type);
 }
 
-export async function ensureShopNotificationDefaults(executor?: DbLike) {
+export async function ensureShopNotificationDefaults(
+  executor?: DbLike,
+  shopId?: number | null
+) {
+  if (!shopId || !Number.isInteger(shopId) || shopId <= 0) {
+    throw new ShopAccessError(
+      400,
+      'SHOP_REQUIRED_FOR_WRITE',
+      'A valid shopId is required to access shop notification settings.'
+    );
+  }
   const db = executor ?? getRuntimeDb();
   const { shopNotificationSettings } = getRuntimeTables();
   try {
-    const existing = await db.select().from(shopNotificationSettings).limit(1);
+    const existing = await db
+      .select()
+      .from(shopNotificationSettings)
+      .where(eq(shopNotificationSettings.shopId, shopId))
+      .limit(1);
     if (existing.length > 0) return existing[0];
 
     const [created] = await db
       .insert(shopNotificationSettings)
       .values({
+        shopId,
         lowStockAlertEnabled: true,
         lowStockThresholdOverride: null,
         expiryAlertDaysJson: [7, 30, 60, 90],
@@ -99,15 +117,27 @@ export async function ensureShopNotificationDefaults(executor?: DbLike) {
       .returning();
     return created;
   } catch {
-    const fallback = await db.select().from(shopNotificationSettings).limit(1);
-    if (fallback.length > 0) return fallback[0];
-    throw new Error('Failed to initialize shop notification settings');
+    const byShop = await db
+      .select()
+      .from(shopNotificationSettings)
+      .where(eq(shopNotificationSettings.shopId, shopId))
+      .limit(1);
+    if (byShop.length > 0) return byShop[0];
+    throw new Error(`Failed to initialize notification settings for shop #${shopId}`);
   }
 }
 
-export async function getShopNotificationSettings() {
-  const row = await ensureShopNotificationDefaults();
+export async function getShopNotificationSettings(shopId?: number | null) {
+  if (!shopId || !Number.isInteger(shopId) || shopId <= 0) {
+    throw new ShopAccessError(
+      400,
+      'SHOP_REQUIRED_FOR_WRITE',
+      'A valid shopId is required to load shop notification settings.'
+    );
+  }
+  const row = await ensureShopNotificationDefaults(undefined, shopId);
   return {
+    shopId,
     settings: row,
     providersConfigured: getConfiguredExternalProviders(),
   };
@@ -137,10 +167,19 @@ export async function updateShopNotificationSettings(
     retentionDays?: number;
     optionalChannelsJson?: OptionalChannelsConfig;
   },
-  ipAddress?: string | null
+  ipAddress?: string | null,
+  shopId?: number | null
 ) {
-  const current = await ensureShopNotificationDefaults();
+  if (!shopId || !Number.isInteger(shopId) || shopId <= 0) {
+    throw new ShopAccessError(
+      400,
+      'SHOP_REQUIRED_FOR_WRITE',
+      'Please select a specific active shop before updating shop notification settings.'
+    );
+  }
   const db = getRuntimeDb();
+  await assertShopActiveForWrite(db, shopId, actor);
+  const current = await ensureShopNotificationDefaults(undefined, shopId);
   const { shopNotificationSettings } = getRuntimeTables();
   const normalizedExpiryDays = input.expiryAlertDaysJson
     ? Array.from(new Set(input.expiryAlertDaysJson)).sort((a, b) => a - b)
@@ -190,6 +229,7 @@ export async function updateShopNotificationSettings(
     .returning();
 
   await writeAuditLog({
+    shopId,
     userId: actor.id,
     userRole: actor.role,
     action: 'SHOP_NOTIFICATION_SETTINGS_UPDATED',
@@ -201,6 +241,7 @@ export async function updateShopNotificationSettings(
   });
 
   return {
+    shopId,
     settings: updated,
     providersConfigured: getConfiguredExternalProviders(),
   };
@@ -369,25 +410,45 @@ export async function getActiveOwnerUsers() {
     .where(and(eq(users.role, 'owner'), eq(users.isActive, true)));
 }
 
-export async function getActiveSellerUsers() {
+export async function getActiveSellerUsers(shopId?: number | null) {
   const db = getRuntimeDb();
   const { users } = getRuntimeTables();
+  const conds: SQL[] = [
+    eq(users.role, 'seller'),
+    eq(users.isActive, true),
+    isNull(users.archivedAt),
+  ];
+  if (shopId != null) {
+    conds.push(eq(users.assignedShopId, shopId));
+  }
   return db
-    .select({ id: users.id, fullName: users.fullName, username: users.username, role: users.role })
+    .select({
+      id: users.id,
+      fullName: users.fullName,
+      username: users.username,
+      role: users.role,
+      assignedShopId: users.assignedShopId,
+    })
     .from(users)
-    .where(and(eq(users.role, 'seller'), eq(users.isActive, true)));
+    .where(and(...conds));
 }
 
 export async function createNotification(input: CreateNotificationInput) {
   const db = getRuntimeDb();
   const { notifications, users } = getRuntimeTables();
   const [recipient] = await db
-    .select({ id: users.id, role: users.role, isActive: users.isActive })
+    .select({
+      id: users.id,
+      role: users.role,
+      isActive: users.isActive,
+      assignedShopId: users.assignedShopId,
+      archivedAt: users.archivedAt,
+    })
     .from(users)
     .where(eq(users.id, input.recipientUserId))
     .limit(1);
 
-  if (!recipient || !recipient.isActive) {
+  if (!recipient || !recipient.isActive || recipient.archivedAt) {
     return { created: false as const, reason: 'inactive_or_missing_recipient' as const };
   }
 
@@ -398,8 +459,35 @@ export async function createNotification(input: CreateNotificationInput) {
     return { created: false as const, reason: 'forbidden_for_role' as const };
   }
 
+  // Shop isolation guard for Shopkeepers
+  if (role === 'seller' && input.shopId != null && recipient.assignedShopId !== input.shopId) {
+    return { created: false as const, reason: 'cross_shop_mismatch' as const };
+  }
+
+  if (role === 'seller' && !recipient.assignedShopId && !input.shopId) {
+    return { created: false as const, reason: 'missing_shop_scope' as const };
+  }
+
+  const effectiveShopIdForSettings =
+    input.shopId !== undefined && input.shopId !== null
+      ? input.shopId
+      : role === 'seller'
+      ? (recipient.assignedShopId ?? null)
+      : null;
+  const resolvedNotificationShopId =
+    input.shopId !== undefined
+      ? input.shopId
+      : role === 'seller'
+      ? (recipient.assignedShopId ?? null)
+      : null;
+
   const [shopSettingsRow, prefs] = await Promise.all([
-    ensureShopNotificationDefaults(),
+    effectiveShopIdForSettings && effectiveShopIdForSettings > 0
+      ? ensureShopNotificationDefaults(undefined, effectiveShopIdForSettings)
+      : Promise.resolve({
+          retentionDays: 90,
+          optionalChannelsJson: DEFAULT_OPTIONAL_CHANNELS,
+        }),
     ensureUserNotificationPreferences(recipient.id, role),
   ]);
 
@@ -435,6 +523,7 @@ export async function createNotification(input: CreateNotificationInput) {
   const inserted = await db
     .insert(notifications)
     .values({
+      shopId: resolvedNotificationShopId,
       recipientUserId: recipient.id,
       title: input.title.trim().slice(0, 180),
       message: input.message.trim().slice(0, 1200),
@@ -501,6 +590,8 @@ export async function notifyOwners(
 export async function listUserNotifications(
   actor: NotificationActor,
   params: {
+    shopId?: number | null;
+    shopIds?: number[] | null;
     type: string;
     isRead: 'all' | 'unread' | 'read';
     severity: string;
@@ -510,11 +601,36 @@ export async function listUserNotifications(
   }
 ) {
   const db = getRuntimeDb();
-  const { notifications } = getRuntimeTables();
+  const { notifications, shops } = getRuntimeTables();
   const conditions: SQL[] = [eq(notifications.recipientUserId, actor.id)];
+  const unreadBaseConds: SQL[] = [
+    eq(notifications.recipientUserId, actor.id),
+    eq(notifications.isRead, false),
+  ];
 
   if (actor.role === 'seller') {
     conditions.push(inArray(notifications.notificationType, [...SELLER_PERMITTED_NOTIFICATION_TYPES]));
+    unreadBaseConds.push(inArray(notifications.notificationType, [...SELLER_PERMITTED_NOTIFICATION_TYPES]));
+    if (actor.assignedShopId) {
+      const sellerShopCond = eq(notifications.shopId, actor.assignedShopId);
+      conditions.push(sellerShopCond);
+      unreadBaseConds.push(sellerShopCond);
+    } else {
+      conditions.push(sql`1 = 0`);
+      unreadBaseConds.push(sql`1 = 0`);
+    }
+  } else {
+    if (params.shopId != null) {
+      conditions.push(eq(notifications.shopId, params.shopId));
+      unreadBaseConds.push(eq(notifications.shopId, params.shopId));
+    } else if (params.shopIds && params.shopIds.length > 0) {
+      const ownerShopsCond = or(
+        inArray(notifications.shopId, params.shopIds),
+        isNull(notifications.shopId)
+      )!;
+      conditions.push(ownerShopsCond);
+      unreadBaseConds.push(ownerShopsCond);
+    }
   }
 
   if (params.type && params.type !== 'all') {
@@ -550,14 +666,6 @@ export async function listUserNotifications(
   const whereClause = and(...conditions);
   const offset = (params.page - 1) * params.pageSize;
 
-  const unreadBaseConds: SQL[] = [
-    eq(notifications.recipientUserId, actor.id),
-    eq(notifications.isRead, false),
-  ];
-  if (actor.role === 'seller') {
-    unreadBaseConds.push(inArray(notifications.notificationType, [...SELLER_PERMITTED_NOTIFICATION_TYPES]));
-  }
-
   const [countRes, unreadRes, rows] = await Promise.all([
     db
       .select({ total: sqlCountAllInt() })
@@ -568,8 +676,28 @@ export async function listUserNotifications(
       .from(notifications)
       .where(and(...unreadBaseConds)),
     db
-      .select()
+      .select({
+        id: notifications.id,
+        shopId: notifications.shopId,
+        shopName: shops.name,
+        shopCode: shops.code,
+        recipientUserId: notifications.recipientUserId,
+        title: notifications.title,
+        message: notifications.message,
+        notificationType: notifications.notificationType,
+        severity: notifications.severity,
+        relatedEntityType: notifications.relatedEntityType,
+        relatedEntityId: notifications.relatedEntityId,
+        actionUrl: notifications.actionUrl,
+        metadataJson: notifications.metadataJson,
+        isRead: notifications.isRead,
+        readAt: notifications.readAt,
+        expiresAt: notifications.expiresAt,
+        deduplicationKey: notifications.deduplicationKey,
+        createdAt: notifications.createdAt,
+      })
       .from(notifications)
+      .leftJoin(shops, eq(notifications.shopId, shops.id))
       .where(whereClause)
       .orderBy(desc(notifications.createdAt), desc(notifications.id))
       .limit(params.pageSize)
@@ -591,7 +719,10 @@ export async function listUserNotifications(
   };
 }
 
-export async function getUnreadNotificationCount(actor: NotificationActor): Promise<number> {
+export async function getUnreadNotificationCount(
+  actor: NotificationActor,
+  options?: { shopId?: number | null; shopIds?: number[] | null }
+): Promise<number> {
   const db = getRuntimeDb();
   const { notifications } = getRuntimeTables();
   const conds: SQL[] = [
@@ -600,6 +731,19 @@ export async function getUnreadNotificationCount(actor: NotificationActor): Prom
   ];
   if (actor.role === 'seller') {
     conds.push(inArray(notifications.notificationType, [...SELLER_PERMITTED_NOTIFICATION_TYPES]));
+    if (actor.assignedShopId) {
+      conds.push(eq(notifications.shopId, actor.assignedShopId));
+    } else {
+      conds.push(sql`1 = 0`);
+    }
+  } else {
+    if (options?.shopId != null) {
+      conds.push(eq(notifications.shopId, options.shopId));
+    } else if (options?.shopIds && options.shopIds.length > 0) {
+      conds.push(
+        or(inArray(notifications.shopId, options.shopIds), isNull(notifications.shopId))!
+      );
+    }
   }
 
   const [row] = await db
@@ -640,6 +784,15 @@ export async function markNotificationAsRead(
     };
   }
 
+  if (actor.role === 'seller' && (!actor.assignedShopId || existing.shopId !== actor.assignedShopId)) {
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'FORBIDDEN',
+      error: 'Forbidden: You cannot modify notifications belonging to another branch',
+    };
+  }
+
   if (actor.role === 'seller' && !isSellerPermittedNotificationType(existing.notificationType)) {
     return {
       ok: false as const,
@@ -668,7 +821,14 @@ export async function markNotificationAsRead(
   };
 }
 
-export async function markAllNotificationsAsRead(actor: NotificationActor) {
+export async function markAllNotificationsAsRead(
+  actor: NotificationActor,
+  options?: {
+    category?: NotificationType | 'all';
+    shopId?: number | null;
+    shopIds?: number[] | null;
+  }
+) {
   const db = getRuntimeDb();
   const { notifications } = getRuntimeTables();
   const now = new Date();
@@ -678,6 +838,29 @@ export async function markAllNotificationsAsRead(actor: NotificationActor) {
   ];
   if (actor.role === 'seller') {
     conds.push(inArray(notifications.notificationType, [...SELLER_PERMITTED_NOTIFICATION_TYPES]));
+    if (actor.assignedShopId) {
+      conds.push(eq(notifications.shopId, actor.assignedShopId));
+    } else {
+      conds.push(sql`1 = 0`);
+    }
+    if (options?.category && options.category !== 'all') {
+      if (!isSellerPermittedNotificationType(options.category)) {
+        const unreadCount = await getUnreadNotificationCount(actor);
+        return { updatedCount: 0, unreadCount };
+      }
+      conds.push(eq(notifications.notificationType, options.category));
+    }
+  } else {
+    if (options?.shopId != null) {
+      conds.push(eq(notifications.shopId, options.shopId));
+    } else if (options?.shopIds && options.shopIds.length > 0) {
+      conds.push(
+        or(inArray(notifications.shopId, options.shopIds), isNull(notifications.shopId))!
+      );
+    }
+    if (options?.category && options.category !== 'all') {
+      conds.push(eq(notifications.notificationType, options.category));
+    }
   }
 
   const updated = await db
@@ -689,9 +872,15 @@ export async function markAllNotificationsAsRead(actor: NotificationActor) {
     .where(and(...conds))
     .returning({ id: notifications.id });
 
+  const unreadCount = await getUnreadNotificationCount(
+    actor,
+    actor.role === 'owner'
+      ? { shopId: options?.shopId ?? null, shopIds: options?.shopIds ?? null }
+      : undefined
+  );
   return {
     updatedCount: updated.length,
-    unreadCount: 0,
+    unreadCount,
   };
 }
 
@@ -703,30 +892,103 @@ export async function cleanupNotifications(params: {
   ipAddress?: string | null;
   triggeredBy?: 'cron' | 'manual' | 'system';
 }) {
-  const shopCfg = await ensureShopNotificationDefaults();
   const db = getRuntimeDb();
-  const { notifications } = getRuntimeTables();
+  const { notifications, shopNotificationSettings } = getRuntimeTables();
+  const retentionRows = await db
+    .select({
+      shopId: shopNotificationSettings.shopId,
+      retentionDays: shopNotificationSettings.retentionDays,
+    })
+    .from(shopNotificationSettings);
+  const maxConfiguredRetention = retentionRows.reduce(
+    (max, r) => Math.max(max, Number(r.retentionDays || 0)),
+    0
+  );
+  const defaultRetentionDays = maxConfiguredRetention > 0 ? maxConfiguredRetention : 90;
   const effectiveScope = params.actor && params.actor.role !== 'owner' ? 'mine' : params.scope;
   const now = new Date();
 
-  const conds: SQL[] = [];
-  if (effectiveScope === 'mine' && params.actor) {
-    conds.push(eq(notifications.recipientUserId, params.actor.id));
-  }
+  let deletedCount = 0;
 
   if (params.mode === 'expired') {
-    conds.push(lt(notifications.expiresAt, now));
-  } else {
-    const days = params.olderThanDays ?? shopCfg.retentionDays ?? 90;
-    const cutoff = new Date(now.getTime() - days * 86_400_000);
-    conds.push(eq(notifications.isRead, true));
-    conds.push(lt(notifications.createdAt, cutoff));
-  }
+    const conds: SQL[] = [lt(notifications.expiresAt, now)];
+    if (effectiveScope === 'mine' && params.actor) {
+      conds.push(eq(notifications.recipientUserId, params.actor.id));
+    }
+    const deleted = await db
+      .delete(notifications)
+      .where(and(...conds))
+      .returning({ id: notifications.id });
+    deletedCount = deleted.length;
+  } else if (
+    effectiveScope === 'global' &&
+    params.olderThanDays == null &&
+    retentionRows.length > 0
+  ) {
+    // Honor each shop's configured retention_days individually
+    const configuredShopIds: number[] = [];
+    for (const cfg of retentionRows) {
+      const days = Number(cfg.retentionDays || 0) > 0 ? Number(cfg.retentionDays) : 90;
+      configuredShopIds.push(cfg.shopId);
+      const shopCutoff = new Date(now.getTime() - days * 86_400_000);
+      const deletedShop = await db
+        .delete(notifications)
+        .where(
+          and(
+            eq(notifications.isRead, true),
+            eq(notifications.shopId, cfg.shopId),
+            lt(notifications.createdAt, shopCutoff)
+          )
+        )
+        .returning({ id: notifications.id });
+      deletedCount += deletedShop.length;
+    }
 
-  const deleted = await db
-    .delete(notifications)
-    .where(and(...conds))
-    .returning({ id: notifications.id });
+    // Fallback cleanup for platform/unscoped (shop_id IS NULL) or unconfigured shop rows
+    const fallbackCutoff = new Date(now.getTime() - 90 * 86_400_000);
+    const unscopedConds: SQL[] = [
+      eq(notifications.isRead, true),
+      lt(notifications.createdAt, fallbackCutoff),
+    ];
+    if (configuredShopIds.length > 0) {
+      unscopedConds.push(
+        or(
+          isNull(notifications.shopId),
+          sql`${notifications.shopId} NOT IN (${sql.join(
+            configuredShopIds.map((id) => sql`${id}`),
+            sql`, `
+          )})`
+        )!
+      );
+    }
+    const deletedFallback = await db
+      .delete(notifications)
+      .where(and(...unscopedConds))
+      .returning({ id: notifications.id });
+    deletedCount += deletedFallback.length;
+  } else {
+    let days = params.olderThanDays;
+    if (days == null) {
+      const actorShopRow =
+        effectiveScope === 'mine' && params.actor?.assignedShopId
+          ? retentionRows.find((r) => r.shopId === params.actor?.assignedShopId)
+          : undefined;
+      days =
+        actorShopRow && Number(actorShopRow.retentionDays || 0) > 0
+          ? Number(actorShopRow.retentionDays)
+          : defaultRetentionDays;
+    }
+    const cutoff = new Date(now.getTime() - days * 86_400_000);
+    const conds: SQL[] = [eq(notifications.isRead, true), lt(notifications.createdAt, cutoff)];
+    if (effectiveScope === 'mine' && params.actor) {
+      conds.push(eq(notifications.recipientUserId, params.actor.id));
+    }
+    const deleted = await db
+      .delete(notifications)
+      .where(and(...conds))
+      .returning({ id: notifications.id });
+    deletedCount = deleted.length;
+  }
 
   await writeAuditLog({
     userId: params.actor?.id ?? null,
@@ -737,14 +999,14 @@ export async function cleanupNotifications(params: {
     newValues: {
       mode: params.mode,
       scope: effectiveScope,
-      deletedCount: deleted.length,
+      deletedCount,
       triggeredBy: params.triggeredBy ?? (params.actor ? 'manual' : 'cron'),
     },
     ipAddress: params.ipAddress ?? null,
   });
 
   return {
-    deletedCount: deleted.length,
+    deletedCount,
     mode: params.mode,
     scope: effectiveScope,
   };
@@ -765,11 +1027,14 @@ export async function evaluateProductStockNotifications(
   threshold: number;
 }> {
   const db = getRuntimeDb();
-  const { inventoryBalances, productAlertStates, products } = getRuntimeTables();
-  const [prodRows, breakdownMap, shopCfg] = await Promise.all([
+  const { inventoryBalances, productAlertStates, products, shops } = getRuntimeTables();
+  const [prodRows, breakdownMap] = await Promise.all([
     db
       .select({
         id: products.id,
+        shopId: products.shopId,
+        shopName: shops.name,
+        shopCode: shops.code,
         name: products.name,
         sku: products.sku,
         unit: products.unit,
@@ -779,11 +1044,11 @@ export async function evaluateProductStockNotifications(
         currentQty: products.currentQty,
       })
       .from(products)
+      .leftJoin(shops, eq(products.shopId, shops.id))
       .leftJoin(inventoryBalances, eq(products.id, inventoryBalances.productId))
       .where(eq(products.id, productId))
       .limit(1),
     getProductStockBreakdownMap(db, [productId]),
-    ensureShopNotificationDefaults(),
   ]);
 
   if (prodRows.length === 0) {
@@ -794,6 +1059,9 @@ export async function evaluateProductStockNotifications(
   if (p.status !== 'active') {
     return { action: 'none', saleableQty: 0, threshold: p.minStockLevel };
   }
+
+  const shopCfg = await ensureShopNotificationDefaults(undefined, p.shopId);
+  const shopLabel = p.shopName || `Shop #${p.shopId}`;
 
   const rawQty = p.balanceQty ?? p.currentQty;
   const bd = breakdownMap.get(productId);
@@ -899,14 +1167,18 @@ export async function evaluateProductStockNotifications(
   if (stateAction.kind === 'out_of_stock_alert') {
     const dedupKey = `out-of-stock:p${productId}:c${stateAction.cycle}`;
     await notifyOwners(() => ({
-      title: `Out of Stock: ${p.name}`,
-      message: `${p.name} (${p.sku}) has 0 saleable ${p.unit}(s) remaining and needs restocking.`,
+      shopId: p.shopId,
+      title: `[${shopLabel}] Out of Stock: ${p.name}`,
+      message: `${p.name} (${p.sku}) in ${shopLabel} has 0 saleable ${p.unit}(s) remaining and needs restocking.`,
       notificationType: 'inventory',
       severity: 'critical',
       relatedEntityType: 'product',
       relatedEntityId: productId,
       actionUrl: '/owner/inventory/reorder',
       metadataJson: {
+        shopId: p.shopId,
+        shopName: shopLabel,
+        shopCode: p.shopCode ?? null,
         productId,
         sku: p.sku,
         saleableQty,
@@ -918,10 +1190,11 @@ export async function evaluateProductStockNotifications(
     }));
 
     if (options?.notifySellers) {
-      const sellers = await getActiveSellerUsers();
+      const sellers = await getActiveSellerUsers(p.shopId);
       for (const seller of sellers) {
         await createNotification({
           recipientUserId: seller.id,
+          shopId: p.shopId,
           title: `Out of Stock: ${p.name}`,
           message: `${p.name} (${p.sku}) currently has 0 saleable units available for POS checkout.`,
           notificationType: 'inventory',
@@ -930,6 +1203,8 @@ export async function evaluateProductStockNotifications(
           relatedEntityId: productId,
           actionUrl: '/seller/products',
           metadataJson: {
+            shopId: p.shopId,
+            shopName: shopLabel,
             productId,
             sku: p.sku,
             saleableQty,
@@ -942,14 +1217,18 @@ export async function evaluateProductStockNotifications(
   } else if (stateAction.kind === 'low_stock_alert') {
     const dedupKey = `low-stock:p${productId}:c${stateAction.cycle}`;
     await notifyOwners(() => ({
-      title: `Low Stock Alert: ${p.name}`,
-      message: `${p.name} (${p.sku}) is down to ${saleableQty} ${p.unit}(s) (minimum threshold: ${threshold}).`,
+      shopId: p.shopId,
+      title: `[${shopLabel}] Low Stock Alert: ${p.name}`,
+      message: `${p.name} (${p.sku}) in ${shopLabel} is down to ${saleableQty} ${p.unit}(s) (minimum threshold: ${threshold}).`,
       notificationType: 'inventory',
       severity: 'warning',
       relatedEntityType: 'product',
       relatedEntityId: productId,
       actionUrl: '/owner/analytics/inventory',
       metadataJson: {
+        shopId: p.shopId,
+        shopName: shopLabel,
+        shopCode: p.shopCode ?? null,
         productId,
         sku: p.sku,
         saleableQty,
@@ -961,10 +1240,11 @@ export async function evaluateProductStockNotifications(
     }));
 
     if (options?.notifySellers) {
-      const sellers = await getActiveSellerUsers();
+      const sellers = await getActiveSellerUsers(p.shopId);
       for (const seller of sellers) {
         await createNotification({
           recipientUserId: seller.id,
+          shopId: p.shopId,
           title: `Low Stock Warning: ${p.name}`,
           message: `${p.name} (${p.sku}) has only ${saleableQty} ${p.unit}(s) left in saleable stock.`,
           notificationType: 'inventory',
@@ -973,6 +1253,8 @@ export async function evaluateProductStockNotifications(
           relatedEntityId: productId,
           actionUrl: '/seller/products',
           metadataJson: {
+            shopId: p.shopId,
+            shopName: shopLabel,
             productId,
             sku: p.sku,
             saleableQty,

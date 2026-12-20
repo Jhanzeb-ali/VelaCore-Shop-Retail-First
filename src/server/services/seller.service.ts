@@ -1,4 +1,4 @@
-import { and, desc, eq, gt, isNull } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, isNull } from 'drizzle-orm';
 import { isUniqueConstraintError } from '../../db/dialect.ts';
 import { getRuntimeDb, getRuntimeTables, runInRuntimeTransaction } from '../../db/runtime.ts';
 import { writeAuditLog } from '../security.ts';
@@ -6,9 +6,18 @@ import { hashPassword, validatePasswordStrength } from '../lib/auth/password.ts'
 import { revokeAllUserSessions } from '../lib/auth/session.ts';
 import { triggerSecurityEventNotificationSafe } from './notification-triggers.service.ts';
 
-export async function listSellersWithStats(searchQuery?: string) {
+export async function listSellersWithStats(
+  searchOrOptions?:
+    | string
+    | { searchQuery?: string; shopId?: number | null; includeArchived?: boolean }
+) {
+  const opts =
+    typeof searchOrOptions === 'string'
+      ? { searchQuery: searchOrOptions }
+      : searchOrOptions || {};
+
   const db = getRuntimeDb();
-  const { orders, returns, users } = getRuntimeTables();
+  const { orders, returns, shops, users } = getRuntimeTables();
   const allUsers = await db
     .select({
       id: users.id,
@@ -17,37 +26,53 @@ export async function listSellersWithStats(searchQuery?: string) {
       fullName: users.fullName,
       phone: users.phone,
       role: users.role,
+      assignedShopId: users.assignedShopId,
+      assignedShopCode: shops.code,
+      assignedShopName: shops.name,
+      assignedShopStatus: shops.status,
       isActive: users.isActive,
       mustChangePassword: users.mustChangePassword,
       passwordUpdatedAt: users.passwordUpdatedAt,
       lastLoginAt: users.lastLoginAt,
+      archivedAt: users.archivedAt,
       createdAt: users.createdAt,
     })
     .from(users)
+    .leftJoin(shops, eq(users.assignedShopId, shops.id))
     .orderBy(desc(users.createdAt));
 
-  const q = searchQuery?.trim().toLowerCase() || '';
-  const filteredUsers = q
-    ? allUsers.filter((u) => {
-        const hay = `${u.fullName} ${u.username} ${u.email || ''} ${u.phone || ''}`.toLowerCase();
-        return hay.includes(q);
-      })
-    : allUsers;
+  const q = opts.searchQuery?.trim().toLowerCase() || '';
+  const filteredUsers = allUsers.filter((u) => {
+    if (!opts.includeArchived && u.archivedAt) return false;
+    if (opts.shopId && opts.shopId > 0) {
+      if (u.role === 'owner') return false;
+      if (u.assignedShopId !== opts.shopId) return false;
+    }
+    if (q) {
+      const hay = `${u.fullName} ${u.username} ${u.email || ''} ${u.phone || ''} ${u.assignedShopName || ''} ${u.assignedShopCode || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
 
   const [allOrders, allReturns] = await Promise.all([
     db
       .select({
         sellerId: orders.sellerId,
+        shopId: orders.shopId,
         grandTotalPaisa: orders.grandTotalPaisa,
       })
-      .from(orders),
+      .from(orders)
+      .where(opts.shopId ? eq(orders.shopId, opts.shopId) : undefined),
     db
       .select({
         sellerId: returns.sellerId,
+        shopId: returns.shopId,
         totalRefundPaisa: returns.totalRefundPaisa,
         flaggedForReview: returns.flaggedForReview,
       })
-      .from(returns),
+      .from(returns)
+      .where(opts.shopId ? eq(returns.shopId, opts.shopId) : undefined),
   ]);
 
   return filteredUsers.map((u) => {
@@ -57,7 +82,7 @@ export async function listSellersWithStats(searchQuery?: string) {
     const returnsPaisa = sReturns.reduce((s, r) => s + r.totalRefundPaisa, 0);
     return {
       ...u,
-      status: u.isActive ? 'active' : 'inactive',
+      status: u.archivedAt ? 'archived' : u.isActive ? 'active' : 'inactive',
       orderCount: sOrders.length,
       returnCount: sReturns.length,
       flaggedReturnsCount: sReturns.filter((r) => r.flaggedForReview).length,
@@ -70,7 +95,7 @@ export async function listSellersWithStats(searchQuery?: string) {
 
 export async function getSellerDetail(id: number) {
   const db = getRuntimeDb();
-  const { orders, returns, sessions, users } = getRuntimeTables();
+  const { orders, returns, sessions, shops, users } = getRuntimeTables();
   const rows = await db
     .select({
       id: users.id,
@@ -79,14 +104,20 @@ export async function getSellerDetail(id: number) {
       fullName: users.fullName,
       phone: users.phone,
       role: users.role,
+      assignedShopId: users.assignedShopId,
+      assignedShopCode: shops.code,
+      assignedShopName: shops.name,
+      assignedShopStatus: shops.status,
       isActive: users.isActive,
       mustChangePassword: users.mustChangePassword,
       passwordUpdatedAt: users.passwordUpdatedAt,
       lastLoginAt: users.lastLoginAt,
+      archivedAt: users.archivedAt,
       createdAt: users.createdAt,
       updatedAt: users.updatedAt,
     })
     .from(users)
+    .leftJoin(shops, eq(users.assignedShopId, shops.id))
     .where(eq(users.id, id))
     .limit(1);
 
@@ -116,7 +147,7 @@ export async function getSellerDetail(id: number) {
 
   return {
     ...user,
-    status: user.isActive ? 'active' : 'inactive',
+    status: user.archivedAt ? 'archived' : user.isActive ? 'active' : 'inactive',
     activeSessionCount: activeSessions.length,
     orderCount: userOrders.length,
     returnCount: userReturns.length,
@@ -134,6 +165,7 @@ export async function createSellerAccount(
     email?: string | null;
     phone?: string | null;
     password: string;
+    assignedShopId?: number | null;
   },
   ipAddress?: string | null
 ) {
@@ -142,8 +174,47 @@ export async function createSellerAccount(
     return { ok: false as const, status: 400, code: 'WEAK_PASSWORD', error: pwError };
   }
 
+  const db = getRuntimeDb();
+  const { shops, users } = getRuntimeTables();
+
+  let targetShopId = input.assignedShopId ?? null;
+  if (!targetShopId) {
+    const activeShops = await db
+      .select({ id: shops.id })
+      .from(shops)
+      .where(eq(shops.status, 'active'))
+      .orderBy(desc(shops.isPrimary), asc(shops.id))
+      .limit(2);
+
+    if (activeShops.length === 1) {
+      targetShopId = activeShops[0].id;
+    } else {
+      return {
+        ok: false as const,
+        status: 400,
+        code: 'SHOP_REQUIRED_FOR_WRITE',
+        error:
+          activeShops.length === 0
+            ? 'No active shop exists. Create or activate a shop before creating a shopkeeper.'
+            : 'Multiple active shops exist. Please specify assignedShopId for this shopkeeper.',
+      };
+    }
+  }
+
+  const [shopRow] = await db.select().from(shops).where(eq(shops.id, targetShopId)).limit(1);
+  if (!shopRow) {
+    return { ok: false as const, status: 404, code: 'SHOP_NOT_FOUND', error: 'Assigned shop not found.' };
+  }
+  if (shopRow.status !== 'active') {
+    return {
+      ok: false as const,
+      status: 400,
+      code: 'SHOP_NOT_ACTIVE',
+      error: `Cannot assign shopkeeper to ${shopRow.status} shop (${shopRow.name}).`,
+    };
+  }
+
   const passwordHash = await hashPassword(input.password);
-  const { users } = getRuntimeTables();
 
   try {
     const created = await runInRuntimeTransaction(async (tx) => {
@@ -155,6 +226,7 @@ export async function createSellerAccount(
           fullName: input.fullName,
           phone: input.phone || null,
           role: 'seller', // Never allow creating owner accounts via seller management
+          assignedShopId: shopRow.id,
           passwordHash,
           mustChangePassword: true, // Seller must change temporary password on first login
           passwordUpdatedAt: new Date(),
@@ -167,6 +239,7 @@ export async function createSellerAccount(
           fullName: users.fullName,
           phone: users.phone,
           role: users.role,
+          assignedShopId: users.assignedShopId,
           isActive: users.isActive,
           mustChangePassword: users.mustChangePassword,
           createdAt: users.createdAt,
@@ -174,12 +247,19 @@ export async function createSellerAccount(
 
       await writeAuditLog(
         {
+          shopId: shopRow.id,
           userId: actor.id,
           userRole: actor.role,
           action: 'SELLER_CREATED',
           entityType: 'user',
           entityId: row.id,
-          newValues: { username: row.username, fullName: row.fullName, role: 'seller' },
+          newValues: {
+            username: row.username,
+            fullName: row.fullName,
+            role: 'seller',
+            assignedShopId: shopRow.id,
+            assignedShopName: shopRow.name,
+          },
           ipAddress,
         },
         tx
@@ -196,7 +276,16 @@ export async function createSellerAccount(
       actorId: actor.id,
     });
 
-    return { ok: true as const, seller: { ...created, status: 'active' } };
+    return {
+      ok: true as const,
+      seller: {
+        ...created,
+        assignedShopCode: shopRow.code,
+        assignedShopName: shopRow.name,
+        assignedShopStatus: shopRow.status,
+        status: 'active',
+      },
+    };
   } catch (error: unknown) {
     if (isUniqueConstraintError(error)) {
       return {
@@ -217,25 +306,59 @@ export async function updateSellerAccount(
     fullName?: string;
     phone?: string | null;
     isActive?: boolean;
+    isArchived?: boolean;
+    assignedShopId?: number | null;
     newPassword?: string;
   },
   ipAddress?: string | null
 ) {
   const db = getRuntimeDb();
-  const { users } = getRuntimeTables();
+  const { shops, users } = getRuntimeTables();
   const existingRows = await db.select().from(users).where(eq(users.id, targetId)).limit(1);
   if (existingRows.length === 0) {
     return { ok: false as const, status: 404, code: 'NOT_FOUND', error: 'Account not found' };
   }
 
   const existing = existingRows[0];
-  if (existing.role === 'owner' && input.isActive === false) {
+  if (existing.role === 'owner' && (input.isActive === false || input.isArchived === true)) {
     return {
       ok: false as const,
       status: 400,
       code: 'CANNOT_DEACTIVATE_OWNER',
-      error: 'Cannot deactivate the primary owner account',
+      error: 'Cannot deactivate or archive the primary owner account',
     };
+  }
+
+  if (existing.role === 'owner' && input.assignedShopId !== undefined && input.assignedShopId !== null) {
+    return {
+      ok: false as const,
+      status: 400,
+      code: 'OWNER_NOT_SHOP_SCOPED',
+      error: 'Owner account manages all shops and cannot be locked to a single shop.',
+    };
+  }
+
+  let nextAssignedShopId = existing.assignedShopId;
+  let assignedShopChanged = false;
+  if (input.assignedShopId !== undefined && input.assignedShopId !== null && existing.role !== 'owner') {
+    const [targetShop] = await db
+      .select()
+      .from(shops)
+      .where(eq(shops.id, input.assignedShopId))
+      .limit(1);
+    if (!targetShop) {
+      return { ok: false as const, status: 404, code: 'SHOP_NOT_FOUND', error: 'Target shop not found.' };
+    }
+    if (targetShop.status !== 'active') {
+      return {
+        ok: false as const,
+        status: 400,
+        code: 'SHOP_NOT_ACTIVE',
+        error: `Cannot assign shopkeeper to ${targetShop.status} shop (${targetShop.name}).`,
+      };
+    }
+    assignedShopChanged = existing.assignedShopId !== targetShop.id;
+    nextAssignedShopId = targetShop.id;
   }
 
   if (input.newPassword) {
@@ -254,7 +377,20 @@ export async function updateSellerAccount(
   }
 
   const nextHash = input.newPassword ? await hashPassword(input.newPassword) : existing.passwordHash;
-  const shouldRevokeSessions = input.isActive === false || Boolean(input.newPassword);
+  const nextIsActive =
+    input.isArchived === true
+      ? false
+      : input.isActive !== undefined
+      ? input.isActive
+      : existing.isActive;
+  const nextArchivedAt =
+    input.isArchived === true
+      ? existing.archivedAt ?? new Date()
+      : input.isArchived === false
+      ? null
+      : existing.archivedAt;
+  const shouldRevokeSessions =
+    nextIsActive === false || Boolean(input.newPassword) || assignedShopChanged;
 
   const updated = await runInRuntimeTransaction(async (tx) => {
     const [row] = await tx
@@ -262,7 +398,9 @@ export async function updateSellerAccount(
       .set({
         fullName: input.fullName ?? existing.fullName,
         phone: input.phone !== undefined ? input.phone : existing.phone,
-        isActive: input.isActive ?? existing.isActive,
+        assignedShopId: nextAssignedShopId,
+        isActive: nextIsActive,
+        archivedAt: nextArchivedAt,
         passwordHash: nextHash,
         mustChangePassword: input.newPassword ? true : existing.mustChangePassword,
         passwordUpdatedAt: input.newPassword ? new Date() : existing.passwordUpdatedAt,
@@ -276,9 +414,11 @@ export async function updateSellerAccount(
         fullName: users.fullName,
         phone: users.phone,
         role: users.role,
+        assignedShopId: users.assignedShopId,
         isActive: users.isActive,
         mustChangePassword: users.mustChangePassword,
         lastLoginAt: users.lastLoginAt,
+        archivedAt: users.archivedAt,
         createdAt: users.createdAt,
       });
 
@@ -288,22 +428,32 @@ export async function updateSellerAccount(
 
     await writeAuditLog(
       {
+        shopId: row.assignedShopId ?? null,
         userId: actor.id,
         userRole: actor.role,
         action:
-          input.isActive === false
+          input.isArchived === true
+            ? 'SELLER_ARCHIVED'
+            : input.isActive === false
             ? 'SELLER_DEACTIVATED'
             : input.isActive === true && !existing.isActive
             ? 'SELLER_REACTIVATED'
+            : assignedShopChanged
+            ? 'SELLER_SHOP_REASSIGNED'
             : input.newPassword
             ? 'SELLER_PASSWORD_RESET'
             : 'SELLER_UPDATED',
         entityType: 'user',
         entityId: targetId,
-        previousValues: { fullName: existing.fullName, isActive: existing.isActive },
+        previousValues: {
+          fullName: existing.fullName,
+          isActive: existing.isActive,
+          assignedShopId: existing.assignedShopId,
+        },
         newValues: {
           fullName: row.fullName,
           isActive: row.isActive,
+          assignedShopId: row.assignedShopId,
           passwordReset: Boolean(input.newPassword),
           sessionsRevoked: shouldRevokeSessions,
         },
@@ -341,5 +491,28 @@ export async function updateSellerAccount(
     });
   }
 
-  return { ok: true as const, seller: { ...updated, status: updated.isActive ? 'active' : 'inactive' } };
+  let assignedShopCode: string | null = null;
+  let assignedShopName: string | null = null;
+  let assignedShopStatus: string | null = null;
+  if (updated.assignedShopId) {
+    const [s] = await db
+      .select({ code: shops.code, name: shops.name, status: shops.status })
+      .from(shops)
+      .where(eq(shops.id, updated.assignedShopId))
+      .limit(1);
+    assignedShopCode = s?.code ?? null;
+    assignedShopName = s?.name ?? null;
+    assignedShopStatus = s?.status ?? null;
+  }
+
+  return {
+    ok: true as const,
+    seller: {
+      ...updated,
+      assignedShopCode,
+      assignedShopName,
+      assignedShopStatus,
+      status: updated.archivedAt ? 'archived' : updated.isActive ? 'active' : 'inactive',
+    },
+  };
 }

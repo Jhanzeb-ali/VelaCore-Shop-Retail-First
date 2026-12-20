@@ -25,8 +25,8 @@ export const TURSO_EXPECTED_FOUNDATION_INDEXES = [
 ] as const;
 
 export const SCHEMA_MIGRATION_BATCH_KEY = 'velacore_schema';
-export const EXPECTED_SCHEMA_VERSION = 2;
-export const EXPECTED_SCHEMA_VERSION_KEY = 'v002_perf_indexes';
+export const EXPECTED_SCHEMA_VERSION = 3;
+export const EXPECTED_SCHEMA_VERSION_KEY = 'v003_multi_shop';
 
 export const ALL_EXPECTED_SCHEMA_TABLES: readonly string[] = [
   ...TURSO_FOUNDATION_TABLES,

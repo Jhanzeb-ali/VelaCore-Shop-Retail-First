@@ -14,10 +14,13 @@ import {
 } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatDateTimeKarachi, formatPKR, makeIdempotencyKey } from '../lib/format.ts';
+import { useAuth } from '../context/AuthContext.tsx';
+import { useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
 import { InlineLoader, TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface BatchRow {
   id: number;
+  shopId?: number;
   batchNumber: string;
   productId: number;
   productName: string;
@@ -29,17 +32,17 @@ interface BatchRow {
   batchTrackingEnabled: boolean;
   defaultExpiryAlertDays: number;
   sellingPricePaisa: number;
-  purchaseId: number | null;
-  purchaseNumber: string | null;
-  supplierId: number | null;
-  supplierName: string | null;
+  purchaseId?: number | null;
+  purchaseNumber?: string | null;
+  supplierId?: number | null;
+  supplierName?: string | null;
   manufacturingDate: string | null;
   expiryDate: string | null;
   receivedDate: string;
   initialQuantity: number;
   remainingQuantity: number;
-  unitCostSnapshotPaisa: number;
-  remainingCostValuePaisa: number;
+  unitCostSnapshotPaisa?: number;
+  remainingCostValuePaisa?: number;
   status: string;
   effectiveStatus: string;
   daysUntilExpiry: number | null;
@@ -60,8 +63,8 @@ interface BatchMovementRow {
   quantityChange: number;
   previousQty: number;
   newQty: number;
-  unitCostSnapshotPaisa: number;
-  totalCostPaisa: number;
+  unitCostSnapshotPaisa?: number;
+  totalCostPaisa?: number;
   referenceType: string | null;
   referenceId: number | null;
   reason: string;
@@ -101,6 +104,11 @@ function StatusBadge({ status, days }: { status: string; days: number | null }) 
 }
 
 export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void }> = ({ onNavigate }) => {
+  const { user } = useAuth();
+  const isOwner = user?.role === 'owner';
+  const base = isOwner ? '/owner' : '/seller';
+  const { shopHeaders } = useTargetWriteShop();
+
   const [batches, setBatches] = useState<BatchRow[]>([]);
   const [categories, setCategories] = useState<CategoryOption[]>([]);
   const [suppliers, setSuppliers] = useState<SupplierOption[]>([]);
@@ -136,14 +144,16 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
   useEffect(() => {
     Promise.all([
       apiFetch<{ categories: CategoryOption[] }>('/api/categories?status=all'),
-      apiFetch<{ suppliers: SupplierOption[] }>('/api/suppliers?status=all&pageSize=200'),
+      isOwner
+        ? apiFetch<{ suppliers: SupplierOption[] }>('/api/suppliers?status=all&pageSize=200')
+        : Promise.resolve({ suppliers: [] as SupplierOption[] }),
     ])
       .then(([cats, sups]) => {
         setCategories(cats.categories);
         setSuppliers(sups.suppliers);
       })
       .catch(() => {});
-  }, []);
+  }, [isOwner]);
 
   const loadBatches = useCallback(async () => {
     setLoading(true);
@@ -230,6 +240,10 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
 
       await apiFetch(endpoint, {
         method: 'POST',
+        headers: {
+          ...(batch.shopId ? { 'X-Shop-Id': String(batch.shopId) } : {}),
+          ...(shopHeaders || {}),
+        },
         body: JSON.stringify({
           ...(mode === 'write_off' ? { writeOffType } : {}),
           quantity: qty,
@@ -260,32 +274,36 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <p className="text-xs text-slate-500">
-            FEFO batch tracking, quarantine controls, write-offs, and supplier provenance.
+            {isOwner
+              ? 'FEFO batch tracking, quarantine controls, write-offs, and supplier provenance.'
+              : 'FEFO batch tracking, expiry monitoring, quarantine controls, and write-offs.'}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => onNavigate('/owner/inventory/expiry')}
+            onClick={() => onNavigate(`${base}/inventory/expiry`)}
             className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
             Expiry Monitor
           </button>
           <button
             type="button"
-            onClick={() => onNavigate('/owner/inventory/stock-counts')}
+            onClick={() => onNavigate(`${base}/inventory/stock-counts`)}
             className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
             Stock Counts
           </button>
-          <button
-            type="button"
-            onClick={() => apiDownload('/api/exports/inventory_batches', 'velacore-inventory-batches.csv')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
-          >
-            <Download className="h-3.5 w-3.5" />
-            Export CSV
-          </button>
+          {isOwner && (
+            <button
+              type="button"
+              onClick={() => apiDownload('/api/exports/inventory_batches', 'velacore-inventory-batches.csv')}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Export CSV
+            </button>
+          )}
         </div>
       </div>
 
@@ -302,7 +320,11 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
       )}
 
       {/* Filter Bar */}
-      <div className="rounded-xl border border-slate-200 bg-white p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
+      <div
+        className={`rounded-xl border border-slate-200 bg-white p-4 grid grid-cols-1 sm:grid-cols-2 ${
+          isOwner ? 'lg:grid-cols-6' : 'lg:grid-cols-5'
+        } gap-3`}
+      >
         <div className="relative lg:col-span-2">
           <Search className="h-4 w-4 text-slate-400 absolute left-3 top-2.5" />
           <input
@@ -367,21 +389,23 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
           ))}
         </select>
 
-        <select
-          value={supplierId}
-          onChange={(e) => {
-            setSupplierId(e.target.value);
-            setPage(1);
-          }}
-          className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700"
-        >
-          <option value="">All Suppliers</option>
-          {suppliers.map((s) => (
-            <option key={s.id} value={s.id}>
-              {s.name}
-            </option>
-          ))}
-        </select>
+        {isOwner && (
+          <select
+            value={supplierId}
+            onChange={(e) => {
+              setSupplierId(e.target.value);
+              setPage(1);
+            }}
+            className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700"
+          >
+            <option value="">All Suppliers</option>
+            {suppliers.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name}
+              </option>
+            ))}
+          </select>
+        )}
       </div>
 
       {/* Batches Table */}
@@ -392,21 +416,21 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
               <tr>
                 <th className="px-5 py-3">Batch #</th>
                 <th className="px-4 py-3">Product</th>
-                <th className="px-4 py-3">Supplier / Purchase</th>
+                {isOwner && <th className="px-4 py-3">Supplier / Purchase</th>}
                 <th className="px-4 py-3">Expiry (PKT)</th>
                 <th className="px-4 py-3">Status</th>
                 <th className="px-4 py-3 text-right">Remaining / Init</th>
-                <th className="px-4 py-3 text-right">Unit Cost</th>
-                <th className="px-4 py-3 text-right">Cost Value</th>
+                {isOwner && <th className="px-4 py-3 text-right">Unit Cost</th>}
+                {isOwner && <th className="px-4 py-3 text-right">Cost Value</th>}
                 <th className="px-5 py-3 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
-                <TableRowsSkeleton columns={9} rows={6} />
+                <TableRowsSkeleton columns={isOwner ? 9 : 6} rows={6} />
               ) : batches.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="px-5 py-10 text-center text-slate-500">
+                  <td colSpan={isOwner ? 9 : 6} className="px-5 py-10 text-center text-slate-500">
                     No stock batches match your current filters.
                   </td>
                 </tr>
@@ -427,7 +451,7 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
                       <td className="px-4 py-3">
                         <button
                           type="button"
-                          onClick={() => onNavigate(`/owner/products/${b.productId}`)}
+                          onClick={() => onNavigate(`${base}/products/${b.productId}`)}
                           className="font-medium text-slate-900 hover:text-blue-700 text-left"
                         >
                           {b.productName}
@@ -436,18 +460,20 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
                           {b.sku} · {b.categoryName || 'Uncategorized'}
                         </div>
                       </td>
-                      <td className="px-4 py-3 text-xs text-slate-600">
-                        <div>{b.supplierName || (b.isLegacy ? 'Legacy Opening Balance' : 'Manual / Direct')}</div>
-                        {b.purchaseNumber && b.purchaseId && (
-                          <button
-                            type="button"
-                            onClick={() => onNavigate(`/owner/purchases/${b.purchaseId}`)}
-                            className="font-mono text-[11px] text-blue-700 hover:underline"
-                          >
-                            {b.purchaseNumber}
-                          </button>
-                        )}
-                      </td>
+                      {isOwner && (
+                        <td className="px-4 py-3 text-xs text-slate-600">
+                          <div>{b.supplierName || (b.isLegacy ? 'Legacy Opening Balance' : 'Manual / Direct')}</div>
+                          {b.purchaseNumber && b.purchaseId && (
+                            <button
+                              type="button"
+                              onClick={() => onNavigate(`${base}/purchases/${b.purchaseId}`)}
+                              className="font-mono text-[11px] text-blue-700 hover:underline"
+                            >
+                              {b.purchaseNumber}
+                            </button>
+                          )}
+                        </td>
+                      )}
                       <td className="px-4 py-3 text-xs font-mono">
                         {b.expiryDate ? (
                           <div>
@@ -482,12 +508,16 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
                         <span className="text-slate-400"> / {b.initialQuantity}</span>
                         <span className="text-xs text-slate-500 ml-1">{b.unit}</span>
                       </td>
-                      <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-slate-700">
-                        {formatPKR(b.unitCostSnapshotPaisa)}
-                      </td>
-                      <td className="px-4 py-3 text-right font-mono text-xs font-semibold tabular-nums text-slate-900">
-                        {formatPKR(b.remainingCostValuePaisa)}
-                      </td>
+                      {isOwner && (
+                        <>
+                          <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-slate-700">
+                            {formatPKR(b.unitCostSnapshotPaisa ?? 0)}
+                          </td>
+                          <td className="px-4 py-3 text-right font-mono text-xs font-semibold tabular-nums text-slate-900">
+                            {formatPKR(b.remainingCostValuePaisa ?? 0)}
+                          </td>
+                        </>
+                      )}
                       <td className="px-5 py-3 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1">
                           <button
@@ -593,7 +623,11 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
             ) : (
               detailBatch && (
                 <div className="p-5 overflow-y-auto space-y-4">
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs rounded-lg border border-slate-200 bg-slate-50 p-3">
+                  <div
+                    className={`grid grid-cols-2 ${
+                      isOwner ? 'sm:grid-cols-4' : 'sm:grid-cols-3'
+                    } gap-3 text-xs rounded-lg border border-slate-200 bg-slate-50 p-3`}
+                  >
                     <div>
                       <div className="text-slate-500">Status</div>
                       <div className="mt-1">
@@ -616,12 +650,15 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
                         {detailBatch.expiryDate ? formatDateKarachi(detailBatch.expiryDate) : 'None'}
                       </div>
                     </div>
-                    <div>
-                      <div className="text-slate-500">Unit Cost / Value</div>
-                      <div className="mt-1 font-mono font-semibold text-blue-700">
-                        {formatPKR(detailBatch.unitCostSnapshotPaisa)} ({formatPKR(detailBatch.remainingCostValuePaisa)})
+                    {isOwner && (
+                      <div>
+                        <div className="text-slate-500">Unit Cost / Value</div>
+                        <div className="mt-1 font-mono font-semibold text-blue-700">
+                          {formatPKR(detailBatch.unitCostSnapshotPaisa ?? 0)} (
+                          {formatPKR(detailBatch.remainingCostValuePaisa ?? 0)})
+                        </div>
                       </div>
-                    </div>
+                    )}
                   </div>
 
                   {detailBatch.quarantineReason && (

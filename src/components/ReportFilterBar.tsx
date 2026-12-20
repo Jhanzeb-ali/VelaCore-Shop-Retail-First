@@ -66,6 +66,7 @@ interface ReportFilterBarProps {
   onReset: () => void;
   onExport: (format: 'csv' | 'xlsx' | 'pdf') => void;
   onExportWorkbook?: (workbookType: 'sales_workbook' | 'inventory_workbook' | 'accounting_workbook') => void;
+  isOwner?: boolean;
 }
 
 const DATE_FILTER_CATEGORIES = new Set<ReportCategoryId>([
@@ -94,6 +95,7 @@ export const ReportFilterBar: React.FC<ReportFilterBarProps> = ({
   onReset,
   onExport,
   onExportWorkbook,
+  isOwner = true,
 }) => {
   const showDates = DATE_FILTER_CATEGORIES.has(category);
   const isTax = category === 'tax';
@@ -210,7 +212,7 @@ export const ReportFilterBar: React.FC<ReportFilterBarProps> = ({
               <FileText className="h-3.5 w-3.5" />
               {exportingFormat === 'pdf' ? 'Building PDF...' : 'PDF'}
             </button>
-            {workbookMeta && onExportWorkbook && (
+            {isOwner && workbookMeta && onExportWorkbook && (
               <button
                 type="button"
                 disabled={exportingFormat !== null}
@@ -253,17 +255,17 @@ export const ReportFilterBar: React.FC<ReportFilterBarProps> = ({
             </>
           )}
 
-          {['sales', 'returns', 'refunds', 'products', 'sellers'].includes(category) && options && (
+          {isOwner && ['sales', 'returns', 'refunds', 'products', 'sellers'].includes(category) && options && (
             <select
               aria-label="Filter by staff member"
               value={filters.sellerId}
               onChange={(e) => onChange({ sellerId: e.target.value })}
               className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700"
             >
-              <option value="">All Staff / Sellers</option>
+              <option value="">All Staff / Shopkeepers</option>
               {options.sellers.map((s) => (
                 <option key={s.id} value={String(s.id)}>
-                  {s.fullName} ({s.role})
+                  {s.fullName} ({s.role === 'owner' ? 'Owner' : 'Shopkeeper'})
                 </option>
               ))}
             </select>

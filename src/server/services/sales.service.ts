@@ -33,6 +33,7 @@ import {
   type BatchSaleAllocationResult,
 } from './batch.service.ts';
 import { triggerProductStockEvaluationsSafe } from './notification-triggers.service.ts';
+import { assertShopActiveForWrite, ShopAccessError } from './shop-scope.service.ts';
 
 class CheckoutAbortError extends Error {
   readonly payload: {
@@ -56,6 +57,7 @@ class CheckoutAbortError extends Error {
 export interface SalesActor {
   id: number;
   role: 'owner' | 'seller';
+  shopId?: number | null;
 }
 
 function sanitizeOrderItemsForRole<
@@ -74,18 +76,29 @@ function sanitizeOrderItemsForRole<
   );
 }
 
-export async function getPosCategories() {
+export async function getPosCategories(params?: {
+  shopId?: number | null;
+  shopIds?: number[] | null;
+}) {
   const db = getRuntimeDb();
   const { categories } = getRuntimeTables();
+  const conditions: SQL[] = [eq(categories.status, 'active')];
+  if (params?.shopId && params.shopId > 0) {
+    conditions.push(eq(categories.shopId, params.shopId));
+  } else if (params?.shopIds && params.shopIds.length > 0) {
+    conditions.push(inArray(categories.shopId, params.shopIds));
+  }
+
   const rows = await db
     .select({
       id: categories.id,
+      shopId: categories.shopId,
       name: categories.name,
       slug: categories.slug,
       description: categories.description,
     })
     .from(categories)
-    .where(eq(categories.status, 'active'))
+    .where(and(...conditions))
     .orderBy(asc(categories.name));
 
   return rows;
@@ -95,11 +108,19 @@ export async function getPosCatalog(params: {
   q?: string;
   categoryId?: number;
   inStockOnly?: boolean;
+  shopId?: number | null;
+  shopIds?: number[] | null;
 }) {
   await ensureLegacyStockBatches();
   const db = getRuntimeDb();
-  const { categories, inventoryBalances, products } = getRuntimeTables();
+  const { categories, inventoryBalances, products, shops } = getRuntimeTables();
   const conditions: SQL[] = [eq(products.status, 'active')];
+
+  if (params.shopId && params.shopId > 0) {
+    conditions.push(eq(products.shopId, params.shopId));
+  } else if (params.shopIds && params.shopIds.length > 0) {
+    conditions.push(inArray(products.shopId, params.shopIds));
+  }
 
   if (params.categoryId) {
     conditions.push(eq(products.categoryId, params.categoryId));
@@ -120,6 +141,9 @@ export async function getPosCatalog(params: {
   const rows = await db
     .select({
       id: products.id,
+      shopId: products.shopId,
+      shopCode: shops.code,
+      shopName: shops.name,
       sku: products.sku,
       barcode: products.barcode,
       name: products.name,
@@ -135,6 +159,7 @@ export async function getPosCatalog(params: {
       status: products.status,
     })
     .from(products)
+    .leftJoin(shops, eq(products.shopId, shops.id))
     .leftJoin(categories, eq(products.categoryId, categories.id))
     .leftJoin(inventoryBalances, eq(products.id, inventoryBalances.productId))
     .where(and(...conditions))
@@ -156,6 +181,9 @@ export async function getPosCatalog(params: {
 
     return {
       id: r.id,
+      shopId: r.shopId,
+      shopCode: r.shopCode,
+      shopName: r.shopName,
       sku: r.sku,
       barcode: r.barcode,
       name: r.name,
@@ -173,6 +201,7 @@ export async function getPosCatalog(params: {
       nearestExpiryDate: bd?.nearestExpiryDate || null,
       minStockLevel: r.minStockLevel,
       stockStatus,
+      isSoldOut: saleableQty <= 0,
       status: r.status,
     };
   });
@@ -192,6 +221,7 @@ export interface CheckoutItemInput {
 }
 
 export interface CheckoutInput {
+  shopId?: number | null;
   idempotencyKey?: string;
   customerId?: number | null;
   newCustomer?: {
@@ -219,8 +249,47 @@ export async function processCheckout(
   input: CheckoutInput,
   ipAddress?: string | null
 ) {
-  await ensureShopDefaults();
-  await ensureLegacyStockBatches();
+  let targetShopId: number | null = null;
+  if (actor.role === 'seller') {
+    if (!actor.shopId || actor.shopId <= 0) {
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'SHOP_NOT_ASSIGNED',
+        error: 'No active shop is assigned to this shopkeeper account. Contact the owner.',
+      };
+    }
+    if (input.shopId && input.shopId !== actor.shopId) {
+      await writeAuditLog({
+        shopId: actor.shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'order',
+        entityId: 'checkout',
+        newValues: { requestedShopId: input.shopId, actorShopId: actor.shopId },
+        ipAddress: ipAddress || null,
+      }).catch(() => {});
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'CROSS_SHOP_ACCESS_DENIED',
+        error: 'Access denied: Shopkeepers can only process POS sales for their assigned shop.',
+      };
+    }
+    targetShopId = actor.shopId;
+  } else {
+    targetShopId = input.shopId ?? actor.shopId ?? null;
+    if (!targetShopId || targetShopId <= 0) {
+      return {
+        ok: false as const,
+        status: 400,
+        code: 'SHOP_REQUIRED_FOR_WRITE',
+        error: 'Please select a specific active shop before completing a POS checkout.',
+      };
+    }
+  }
 
   const db = getRuntimeDb();
   const {
@@ -235,7 +304,33 @@ export async function processCheckout(
     products,
     saleBatchAllocations,
     shopSettings,
+    shops,
   } = getRuntimeTables();
+
+  const [shopRow] = await db
+    .select({ id: shops.id, name: shops.name, status: shops.status })
+    .from(shops)
+    .where(eq(shops.id, targetShopId))
+    .limit(1);
+  if (!shopRow) {
+    return {
+      ok: false as const,
+      status: 404,
+      code: 'SHOP_NOT_FOUND',
+      error: `Shop #${targetShopId} was not found`,
+    };
+  }
+  if (shopRow.status !== 'active') {
+    return {
+      ok: false as const,
+      status: actor.role === 'seller' ? 403 : 400,
+      code: actor.role === 'seller' ? 'ASSIGNED_SHOP_INACTIVE' : 'SHOP_NOT_ACTIVE',
+      error: `Shop "${shopRow.name}" is ${shopRow.status}. Activate it before processing sales.`,
+    };
+  }
+
+  await ensureShopDefaults(targetShopId);
+  await ensureLegacyStockBatches();
 
   // Pre-transaction idempotency replay check
   if (input.idempotencyKey) {
@@ -245,6 +340,14 @@ export async function processCheckout(
       .where(eq(orders.idempotencyKey, input.idempotencyKey))
       .limit(1);
     if (existing.length > 0) {
+      if (Number(existing[0].shopId) !== targetShopId) {
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'CROSS_SHOP_ACCESS_DENIED',
+          error: 'Access denied: Order belongs to another shop.',
+        };
+      }
       const [items, orderPayments, invoiceRows] = await Promise.all([
         db.select().from(orderItems).where(eq(orderItems.orderId, existing[0].id)),
         db.select().from(payments).where(eq(payments.orderId, existing[0].id)),
@@ -356,8 +459,14 @@ export async function processCheckout(
       }
     }
 
+    await assertShopActiveForWrite(tx, targetShopId, actor);
+
     // Load shop discount/override policy
-    const settingsRows = await tx.select().from(shopSettings).limit(1);
+    const settingsRows = await tx
+      .select()
+      .from(shopSettings)
+      .where(eq(shopSettings.shopId, targetShopId))
+      .limit(1);
     const settings = settingsRows[0];
     const sellerMaxDiscountPercent = settings?.sellerMaxDiscountPercent ?? 0;
     const allowSellerPriceOverride = toBool(settings?.allowSellerPriceOverride);
@@ -376,25 +485,31 @@ export async function processCheckout(
         const dup = await tx
           .select({ id: customers.id, name: customers.name })
           .from(customers)
-          .where(eq(customers.normalizedPhone, normalizedPhone))
+          .where(
+            and(
+              eq(customers.shopId, targetShopId),
+              eq(customers.normalizedPhone, normalizedPhone)
+            )
+          )
           .limit(1);
         if (dup.length > 0) {
           throw new CheckoutAbortError({
             ok: false,
             status: 409,
             code: 'DUPLICATE_PHONE',
-            error: `Customer "${dup[0].name}" already uses phone ${cleanPhone}. Select them from the customer list instead.`,
+            error: `Customer "${dup[0].name}" already uses phone ${cleanPhone} in this shop. Select them from the customer list instead.`,
           });
         }
       }
 
       const customerCode =
         input.newCustomer.customerCode?.trim().toUpperCase() ||
-        (await nextEntityCode(tx, 'CUS', 'customers', 'customer_code'));
+        (await nextEntityCode(tx, 'CUS', 'customers', 'customer_code', targetShopId));
 
       const [createdCustomer] = await tx
         .insert(customers)
         .values({
+          shopId: targetShopId,
           customerCode,
           name: cleanName,
           phone: cleanPhone,
@@ -412,6 +527,7 @@ export async function processCheckout(
 
       await writeAuditLog(
         {
+          shopId: targetShopId,
           userId: actor.id,
           userRole: actor.role,
           action: 'CUSTOMER_CREATED',
@@ -432,6 +548,7 @@ export async function processCheckout(
       const cust = await tx
         .select({
           id: customers.id,
+          shopId: customers.shopId,
           name: customers.name,
           phone: customers.phone,
           status: customers.status,
@@ -445,6 +562,30 @@ export async function processCheckout(
           status: 404,
           code: 'CUSTOMER_NOT_FOUND',
           error: 'Selected customer was not found',
+        });
+      }
+      if (Number(cust[0].shopId) !== targetShopId) {
+        if (actor.role === 'seller') {
+          await writeAuditLog(
+            {
+              shopId: targetShopId,
+              userId: actor.id,
+              userRole: actor.role,
+              action: 'CROSS_SHOP_ACCESS_DENIED',
+              actionResult: 'denied',
+              entityType: 'customer',
+              entityId: cust[0].id,
+              newValues: { customerShopId: cust[0].shopId, targetShopId },
+              ipAddress: ipAddress || null,
+            },
+            tx
+          ).catch(() => {});
+        }
+        throw new CheckoutAbortError({
+          ok: false,
+          status: 403,
+          code: 'CROSS_SHOP_CUSTOMER_DENIED',
+          error: 'Selected customer belongs to another shop and cannot be used for this sale.',
         });
       }
       if (cust[0].status !== 'active') {
@@ -477,12 +618,13 @@ export async function processCheckout(
       const walkIn = await tx
         .select({ id: customers.id, name: customers.name, phone: customers.phone })
         .from(customers)
-        .where(eq(customers.isWalkIn, true))
+        .where(and(eq(customers.shopId, targetShopId), eq(customers.isWalkIn, true)))
         .limit(1);
       if (walkIn.length === 0) {
         const [createdWalkIn] = await tx
           .insert(customers)
           .values({
+            shopId: targetShopId,
             customerCode: 'CUS-WALKIN',
             name: 'Walk-in Customer',
             status: 'active',
@@ -534,6 +676,31 @@ export async function processCheckout(
       }
 
       const prod = locked.product;
+      if (Number(prod.shopId) !== targetShopId) {
+        if (actor.role === 'seller') {
+          await writeAuditLog(
+            {
+              shopId: targetShopId,
+              userId: actor.id,
+              userRole: actor.role,
+              action: 'CROSS_SHOP_ACCESS_DENIED',
+              actionResult: 'denied',
+              entityType: 'product',
+              entityId: prod.id,
+              newValues: { productShopId: prod.shopId, targetShopId },
+              ipAddress: ipAddress || null,
+            },
+            tx
+          ).catch(() => {});
+        }
+        throw new CheckoutAbortError({
+          ok: false,
+          status: 403,
+          code: 'CROSS_SHOP_PRODUCT_DENIED',
+          error: `Product "${prod.name}" belongs to another shop and cannot be sold here.`,
+        });
+      }
+
       if (prod.status !== 'active') {
         throw new CheckoutAbortError({
           ok: false,
@@ -544,6 +711,14 @@ export async function processCheckout(
       }
 
       const available = locked.balance.quantityOnHand;
+      if (available <= 0) {
+        throw new CheckoutAbortError({
+          ok: false,
+          status: 400,
+          code: 'INSUFFICIENT_STOCK',
+          error: `"${prod.name}" is Sold Out (0 available)`,
+        });
+      }
       if (available < item.quantity) {
         throw new CheckoutAbortError({
           ok: false,
@@ -742,12 +917,17 @@ export async function processCheckout(
         : 'fixed';
 
     const now = new Date();
-    const orderNumber = await nextSequenceCode(tx, 'VEL', 'orders', 'order_number');
-    const invoiceNumber = await nextSequenceCode(tx, 'INV', 'orders', 'invoice_number');
+    const orderNumber = await nextSequenceCode(tx, 'VEL', 'orders', 'order_number', {
+      shopId: targetShopId,
+    });
+    const invoiceNumber = await nextSequenceCode(tx, 'INV', 'orders', 'invoice_number', {
+      shopId: targetShopId,
+    });
 
     const [order] = await tx
       .insert(orders)
       .values({
+        shopId: targetShopId,
         orderNumber,
         invoiceNumber,
         idempotencyKey: input.idempotencyKey || null,
@@ -855,6 +1035,7 @@ export async function processCheckout(
           BigInt(alloc.quantityAllocated) * BigInt(line.unitPurchaseCostPaisa)
         );
         await tx.insert(inventoryMovements).values({
+          shopId: targetShopId,
           productId: line.productId,
           batchId: alloc.batchId,
           batchNumberSnapshot: alloc.batchNumber,
@@ -877,10 +1058,13 @@ export async function processCheckout(
 
     const createdPayments = [];
     if (paidAmountPaisa > 0) {
-      const paymentNumber = await nextSequenceCode(tx, 'PAY', 'payments', 'payment_number');
+      const paymentNumber = await nextSequenceCode(tx, 'PAY', 'payments', 'payment_number', {
+        shopId: targetShopId,
+      });
       const [payRow] = await tx
         .insert(payments)
         .values({
+          shopId: targetShopId,
           paymentNumber,
           referenceType: 'order',
           referenceId: order.id,
@@ -904,6 +1088,7 @@ export async function processCheckout(
 
     const totalCogsPaisa = lineSnapshots.reduce((s, l) => s + l.totalCostSnapshotPaisa, 0);
     await postOrderSaleJournalInTx(tx, {
+      shopId: targetShopId,
       orderId: order.id,
       orderNumber,
       invoiceNumber,
@@ -918,6 +1103,7 @@ export async function processCheckout(
 
     for (const payRow of createdPayments) {
       await postOrderPaymentJournalInTx(tx, {
+        shopId: targetShopId,
         paymentId: payRow.id,
         paymentNumber: payRow.paymentNumber,
         orderId: order.id,
@@ -933,12 +1119,14 @@ export async function processCheckout(
 
     await writeAuditLog(
       {
+        shopId: targetShopId,
         userId: actor.id,
         userRole: actor.role,
         action: 'SALE_CREATED',
         entityType: 'order',
         entityId: order.id,
         newValues: {
+          shopId: targetShopId,
           orderNumber,
           invoiceNumber,
           customerId: resolvedCustomer.id,
@@ -959,12 +1147,14 @@ export async function processCheckout(
     if (totalDiscountPaisa > 0) {
       await writeAuditLog(
         {
+          shopId: targetShopId,
           userId: actor.id,
           userRole: actor.role,
           action: 'DISCOUNT_APPLIED',
           entityType: 'order',
           entityId: order.id,
           newValues: {
+            shopId: targetShopId,
             orderNumber,
             totalDiscountPaisa,
             lineDiscountPaisa: Number(totalLineDiscountBigInt),
@@ -980,12 +1170,14 @@ export async function processCheckout(
     if (overriddenItems.length > 0) {
       await writeAuditLog(
         {
+          shopId: targetShopId,
           userId: actor.id,
           userRole: actor.role,
           action: 'PRICE_OVERRIDDEN',
           entityType: 'order',
           entityId: order.id,
           newValues: {
+            shopId: targetShopId,
             orderNumber,
             overriddenItems,
           },
@@ -997,8 +1189,9 @@ export async function processCheckout(
 
     const issuedInvoice = await issueInvoiceInTx(
       tx,
-      actor,
+      { ...actor, shopId: targetShopId },
       {
+        shopId: targetShopId,
         orderId: order.id,
         invoiceNumber,
         orderNumber,
@@ -1034,6 +1227,9 @@ export async function processCheckout(
     }
     return txRes;
   } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
     if (err instanceof CheckoutAbortError) {
       return err.payload;
     }
@@ -1052,20 +1248,57 @@ export async function listOrders(
     returnStatus: 'all' | 'none' | 'partial' | 'full';
     orderStatus: 'all' | 'completed' | 'cancelled';
     sellerId?: number;
+    shopId?: number | null;
+    shopIds?: number[] | null;
+    ownOnly?: boolean;
     page: number;
     pageSize: number;
   }
 ) {
   const db = getRuntimeDb();
-  const { customers, orderItems, orders, users } = getRuntimeTables();
+  const { customers, orderItems, orders, shops, users } = getRuntimeTables();
   const { start, end } = getDateRangeBounds(params.preset, params.start, params.end);
 
   const conditions: SQL[] = [gte(orders.createdAt, start), lte(orders.createdAt, end)];
 
   if (actor.role === 'seller') {
-    conditions.push(eq(orders.sellerId, actor.id));
-  } else if (params.sellerId) {
-    conditions.push(eq(orders.sellerId, params.sellerId));
+    if (actor.shopId && params.shopId && params.shopId !== actor.shopId) {
+      await writeAuditLog({
+        shopId: actor.shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'order',
+        entityId: 'list',
+        newValues: { requestedShopId: params.shopId, actorShopId: actor.shopId },
+      }).catch(() => {});
+      throw new ShopAccessError(
+        403,
+        'CROSS_SHOP_ACCESS_DENIED',
+        'Access denied: Shopkeepers can only view orders for their assigned shop.'
+      );
+    }
+    const effShopId = actor.shopId ?? params.shopId ?? null;
+    if (effShopId) {
+      conditions.push(eq(orders.shopId, effShopId));
+      if (params.ownOnly) {
+        conditions.push(eq(orders.sellerId, actor.id));
+      } else if (params.sellerId) {
+        conditions.push(eq(orders.sellerId, params.sellerId));
+      }
+    } else {
+      conditions.push(eq(orders.sellerId, actor.id));
+    }
+  } else {
+    if (params.shopId && params.shopId > 0) {
+      conditions.push(eq(orders.shopId, params.shopId));
+    } else if (params.shopIds && params.shopIds.length > 0) {
+      conditions.push(inArray(orders.shopId, params.shopIds));
+    }
+    if (params.sellerId) {
+      conditions.push(eq(orders.sellerId, params.sellerId));
+    }
   }
 
   if (params.paymentStatus !== 'all') {
@@ -1118,6 +1351,9 @@ export async function listOrders(
     db
       .select({
         id: orders.id,
+        shopId: orders.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         orderNumber: orders.orderNumber,
         invoiceNumber: orders.invoiceNumber,
         customerId: orders.customerId,
@@ -1139,6 +1375,7 @@ export async function listOrders(
         createdAt: orders.createdAt,
       })
       .from(orders)
+      .leftJoin(shops, eq(orders.shopId, shops.id))
       .innerJoin(customers, eq(orders.customerId, customers.id))
       .innerJoin(users, eq(orders.sellerId, users.id))
       .where(whereClause)
@@ -1215,7 +1452,11 @@ export async function listOrders(
   };
 }
 
-export async function getOrderDetail(actor: SalesActor, orderId: number) {
+export async function getOrderDetail(
+  actor: SalesActor,
+  orderId: number,
+  shopId?: number | null
+) {
   const db = getRuntimeDb();
   const {
     customers,
@@ -1226,11 +1467,15 @@ export async function getOrderDetail(actor: SalesActor, orderId: number) {
     payments,
     returns,
     saleBatchAllocations,
+    shops,
     users,
   } = getRuntimeTables();
   const orderRows = await db
     .select({
       id: orders.id,
+      shopId: orders.shopId,
+      shopCode: shops.code,
+      shopName: shops.name,
       orderNumber: orders.orderNumber,
       invoiceNumber: orders.invoiceNumber,
       customerId: orders.customerId,
@@ -1257,6 +1502,7 @@ export async function getOrderDetail(actor: SalesActor, orderId: number) {
       createdAt: orders.createdAt,
     })
     .from(orders)
+    .leftJoin(shops, eq(orders.shopId, shops.id))
     .innerJoin(customers, eq(orders.customerId, customers.id))
     .innerJoin(users, eq(orders.sellerId, users.id))
     .where(eq(orders.id, orderId))
@@ -1268,11 +1514,40 @@ export async function getOrderDetail(actor: SalesActor, orderId: number) {
 
   const order = orderRows[0];
 
-  if (actor.role === 'seller' && order.sellerId !== actor.id) {
+  if (actor.role === 'seller') {
+    const effShop = actor.shopId ?? shopId ?? null;
+    if (effShop) {
+      if (Number(order.shopId) !== effShop) {
+        await writeAuditLog({
+          shopId: effShop,
+          userId: actor.id,
+          userRole: actor.role,
+          action: 'CROSS_SHOP_ACCESS_DENIED',
+          actionResult: 'denied',
+          entityType: 'order',
+          entityId: orderId,
+          newValues: { recordShopId: order.shopId, actorShopId: effShop },
+        }).catch(() => {});
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'CROSS_SHOP_ACCESS_DENIED',
+          error: 'Access denied: Order belongs to another shop.',
+        };
+      }
+    } else if (order.sellerId !== actor.id) {
+      return {
+        ok: false as const,
+        status: 403,
+        error: 'Forbidden: You can only view your own order details here',
+      };
+    }
+  } else if (shopId && Number(order.shopId) !== shopId) {
     return {
       ok: false as const,
       status: 403,
-      error: 'Forbidden: You can only view your own order details here',
+      code: 'CROSS_SHOP_ACCESS_DENIED',
+      error: 'Access denied: Order belongs to another shop.',
     };
   }
 
@@ -1499,7 +1774,8 @@ export async function recordOrderPayment(
 
   const amountPaisa = input.amountPkr;
 
-  return runInRuntimeTransaction(async (tx) => {
+  try {
+    return await runInRuntimeTransaction(async (tx) => {
     if (input.idempotencyKey) {
       const existingTx = await tx
         .select()
@@ -1537,6 +1813,7 @@ export async function recordOrderPayment(
     const lockedRows = await tx
       .select({
         id: orders.id,
+        shopId: orders.shopId,
         orderNumber: orders.orderNumber,
         invoiceNumber: orders.invoiceNumber,
         customerId: orders.customerId,
@@ -1557,6 +1834,49 @@ export async function recordOrderPayment(
     }
 
     const o = lockedRows[0];
+    const orderShopId = Number(o.shopId);
+
+    if (actor.role === 'seller') {
+      if (!actor.shopId || actor.shopId <= 0) {
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'SHOP_NOT_ASSIGNED',
+          error: 'No active shop is assigned to this shopkeeper account.',
+        };
+      }
+      if (orderShopId !== actor.shopId) {
+        await writeAuditLog(
+          {
+            shopId: actor.shopId,
+            userId: actor.id,
+            userRole: actor.role,
+            action: 'CROSS_SHOP_ACCESS_DENIED',
+            actionResult: 'denied',
+            entityType: 'order',
+            entityId: orderId,
+            newValues: { recordShopId: orderShopId, actorShopId: actor.shopId },
+            ipAddress: ipAddress || null,
+          },
+          tx
+        ).catch(() => {});
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'CROSS_SHOP_ACCESS_DENIED',
+          error: 'Access denied: Order belongs to another shop.',
+        };
+      }
+    } else if (actor.shopId && orderShopId !== actor.shopId) {
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'CROSS_SHOP_ACCESS_DENIED',
+        error: 'Access denied: Order belongs to another shop.',
+      };
+    }
+
+    await assertShopActiveForWrite(tx, orderShopId, actor);
 
     if (o.orderStatus === 'cancelled') {
       return {
@@ -1564,15 +1884,6 @@ export async function recordOrderPayment(
         status: 400,
         code: 'ORDER_CANCELLED',
         error: 'Cannot record payments on a cancelled order',
-      };
-    }
-
-    if (actor.role === 'seller' && o.sellerId !== actor.id) {
-      return {
-        ok: false as const,
-        status: 403,
-        code: 'FORBIDDEN',
-        error: 'Forbidden: Only the Shop Owner or originating seller can record balance payments',
       };
     }
 
@@ -1642,10 +1953,13 @@ export async function recordOrderPayment(
       })
       .where(eq(orders.id, orderId));
 
-    const paymentNumber = await nextSequenceCode(tx, 'PAY', 'payments', 'payment_number');
+    const paymentNumber = await nextSequenceCode(tx, 'PAY', 'payments', 'payment_number', {
+      shopId: orderShopId,
+    });
     const [payment] = await tx
       .insert(payments)
       .values({
+        shopId: orderShopId,
         paymentNumber,
         referenceType: 'order',
         referenceId: orderId,
@@ -1666,6 +1980,7 @@ export async function recordOrderPayment(
       .returning();
 
     await postOrderPaymentJournalInTx(tx, {
+      shopId: orderShopId,
       paymentId: payment.id,
       paymentNumber,
       orderId,
@@ -1680,6 +1995,7 @@ export async function recordOrderPayment(
 
     await writeAuditLog(
       {
+        shopId: orderShopId,
         userId: actor.id,
         userRole: actor.role,
         action:
@@ -1690,6 +2006,7 @@ export async function recordOrderPayment(
         entityId: orderId,
         previousValues: { paidAmountPaisa: paidSoFar },
         newValues: {
+          shopId: orderShopId,
           paidAmountPaisa: newPaid,
           paymentNumber,
           entryType: input.entryType,
@@ -1717,8 +2034,9 @@ export async function recordOrderPayment(
       }
       const receiptRes = await createPaymentReceiptInTx(
         tx,
-        actor,
+        { ...actor, shopId: orderShopId },
         {
+          shopId: orderShopId,
           paymentId: payment.id,
           orderId,
           sellerId: o.sellerId,
@@ -1747,13 +2065,20 @@ export async function recordOrderPayment(
       deduplicated: false,
     };
   });
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
+    throw err;
+  }
 }
 
 export async function cancelOrder(
   actor: SalesActor,
   orderId: number,
   reason: string,
-  ipAddress?: string | null
+  ipAddress?: string | null,
+  shopId?: number | null
 ) {
   if (actor.role !== 'owner') {
     return {
@@ -1775,10 +2100,12 @@ export async function cancelOrder(
     saleBatchAllocations,
   } = getRuntimeTables();
 
-  const txRes = await runInRuntimeTransaction(async (tx) => {
+  try {
+    const txRes = await runInRuntimeTransaction(async (tx) => {
     const lockedRows = await tx
       .select({
         id: orders.id,
+        shopId: orders.shopId,
         orderNumber: orders.orderNumber,
         invoiceNumber: orders.invoiceNumber,
         customerId: orders.customerId,
@@ -1802,6 +2129,18 @@ export async function cancelOrder(
     }
 
     const ord = lockedRows[0];
+    const orderShopId = Number(ord.shopId);
+    const scopeShopId = shopId ?? actor.shopId ?? null;
+    if (scopeShopId && orderShopId !== scopeShopId) {
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'CROSS_SHOP_ACCESS_DENIED',
+        error: 'Access denied: Order belongs to another shop.',
+      };
+    }
+
+    await assertShopActiveForWrite(tx, orderShopId, actor);
 
     if (ord.orderStatus === 'cancelled') {
       return {
@@ -1891,6 +2230,7 @@ export async function cancelOrder(
 
           const nextRunningQty = runningPrevQty + alloc.quantityAllocated;
           await tx.insert(inventoryMovements).values({
+            shopId: orderShopId,
             productId: item.productId,
             batchId: alloc.batchId,
             batchNumberSnapshot: alloc.batchNumberSnapshot,
@@ -1913,6 +2253,7 @@ export async function cancelOrder(
         }
       } else {
         await tx.insert(inventoryMovements).values({
+          shopId: orderShopId,
           productId: item.productId,
           movementType: 'sale_cancellation',
           quantityChange: item.quantity,
@@ -1934,10 +2275,13 @@ export async function cancelOrder(
     const paidSoFar = Number(ord.paidAmountPaisa);
     let reversalPayment = null;
     if (paidSoFar > 0) {
-      const revPayNum = await nextSequenceCode(tx, 'PAY', 'payments', 'payment_number');
+      const revPayNum = await nextSequenceCode(tx, 'PAY', 'payments', 'payment_number', {
+        shopId: orderShopId,
+      });
       const [revPay] = await tx
         .insert(payments)
         .values({
+          shopId: orderShopId,
           paymentNumber: revPayNum,
           referenceType: 'order',
           referenceId: orderId,
@@ -1967,6 +2311,7 @@ export async function cancelOrder(
 
     if (reversalPayment) {
       await postOrderPaymentJournalInTx(tx, {
+        shopId: orderShopId,
         paymentId: reversalPayment.id,
         paymentNumber: reversalPayment.paymentNumber,
         orderId,
@@ -1981,6 +2326,7 @@ export async function cancelOrder(
     }
 
     await postOrderCancellationJournalInTx(tx, {
+      shopId: orderShopId,
       orderId,
       orderNumber: ord.orderNumber,
       invoiceNumber: ord.invoiceNumber,
@@ -2012,6 +2358,7 @@ export async function cancelOrder(
 
     await writeAuditLog(
       {
+        shopId: orderShopId,
         userId: actor.id,
         userRole: actor.role,
         action: 'ORDER_CANCELLED',
@@ -2022,6 +2369,7 @@ export async function cancelOrder(
           paidAmountPaisa: paidSoFar,
         },
         newValues: {
+          shopId: orderShopId,
           orderStatus: 'cancelled',
           cancelReason: cleanReason,
           restockedItems: items.map((i) => ({
@@ -2043,13 +2391,19 @@ export async function cancelOrder(
     };
   });
 
-  if (txRes.ok) {
-    await triggerProductStockEvaluationsSafe(txRes._restockedProductIds);
-    return {
-      ok: true as const,
-      status: txRes.status,
-      order: txRes.order,
-    };
+    if (txRes.ok) {
+      await triggerProductStockEvaluationsSafe(txRes._restockedProductIds);
+      return {
+        ok: true as const,
+        status: txRes.status,
+        order: txRes.order,
+      };
+    }
+    return txRes;
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
+    throw err;
   }
-  return txRes;
 }

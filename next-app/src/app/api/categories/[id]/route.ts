@@ -1,6 +1,7 @@
 import type { NextRequest } from 'next/server';
 import { updateCategorySchema } from '@velacore/server/lib/validations/catalog.ts';
 import {
+  deleteCategorySafe,
   getCategoryById,
   updateCategory,
 } from '@velacore/server/services/category.service.ts';
@@ -12,6 +13,10 @@ import {
   jsonOk,
   parseJsonWithSchema,
   parsePositiveIntId,
+  parseRawJson,
+  requireOwnerActionReauth,
+  resolveRouteShopScope,
+  toShopScopedActor,
 } from '../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -34,7 +39,13 @@ export async function GET(
       return apiError(400, 'VALIDATION_ERROR', 'Invalid category ID');
     }
 
-    const category = await getCategoryById(id, auth.auth.user.role);
+    const scope = await resolveRouteShopScope(req, auth.auth);
+    const category = await getCategoryById(
+      id,
+      auth.auth.user.role,
+      scope.mode === 'single' ? scope.shopId : null,
+      toShopScopedActor(auth.auth)
+    );
     if (!category) {
       return apiError(404, 'NOT_FOUND', 'Category not found');
     }
@@ -53,7 +64,6 @@ export async function PATCH(
 ) {
   try {
     const auth = await authenticateRequest(req, {
-      ownerOnly: true,
       permission: 'categories:manage',
     });
     if (!auth.ok) return auth.response;
@@ -64,13 +74,19 @@ export async function PATCH(
       return apiError(400, 'VALIDATION_ERROR', 'Invalid category ID');
     }
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
+
     const parsed = await parseJsonWithSchema(req, updateCategorySchema, {
       fallbackMessage: 'Invalid category update',
     });
     if (!parsed.ok) return parsed.response;
 
     const result = await updateCategory(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
+      {
+        id: auth.auth.user.id,
+        role: auth.auth.user.role,
+        shopId: scope.mode === 'single' ? scope.shopId : null,
+      },
       id,
       parsed.data,
       getClientIp(req)
@@ -87,19 +103,47 @@ export async function PATCH(
   }
 }
 
-export async function DELETE(req: NextRequest) {
+export async function DELETE(
+  req: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
   try {
     const auth = await authenticateRequest(req, {
       ownerOnly: true,
-      permission: 'categories:manage',
+      permission: 'records:delete',
     });
     if (!auth.ok) return auth.response;
 
-    return apiError(
-      405,
-      'ARCHIVE_ONLY',
-      'Permanent deletion of categories is disabled to protect historical product references. Archive the category instead.'
+    const { id: rawId } = await params;
+    const id = parsePositiveIntId(rawId);
+    if (!id) {
+      return apiError(400, 'VALIDATION_ERROR', 'Invalid category ID');
+    }
+
+    const rawRes = await parseRawJson(req, { allowEmpty: true });
+    if (!rawRes.ok) return rawRes.response;
+
+    const reauth = await requireOwnerActionReauth(req, auth.auth, {
+      actionType: 'delete',
+      entityType: 'category',
+      entityId: id,
+      body: (rawRes.data && typeof rawRes.data === 'object' ? rawRes.data : null) as Record<
+        string,
+        unknown
+      > | null,
+    });
+    if (!reauth.ok) return reauth.response;
+
+    const res = await deleteCategorySafe(
+      { id: auth.auth.user.id, role: auth.auth.user.role },
+      id,
+      getClientIp(req)
     );
+    if (!res.ok) {
+      return apiError(res.status, res.code, res.error);
+    }
+
+    return jsonOk({ success: true, message: 'Category deleted successfully' });
   } catch (error) {
     return handleApiError('Next.js DELETE /api/categories/[id] error:', error, {
       fallbackMessage: 'Failed to delete category',

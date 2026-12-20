@@ -6,6 +6,7 @@ import {
   handleApiError,
   jsonOk,
   parsePositiveIntId,
+  resolveRouteShopScope,
 } from '../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -30,8 +31,15 @@ export async function GET(
       });
     }
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
+
     const profile = await getCustomerProfile(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
+      {
+        id: auth.auth.user.id,
+        role: auth.auth.user.role,
+        shopId: scope.mode === 'single' ? scope.shopId : null,
+        ipAddress: auth.auth.ipAddress ?? null,
+      },
       id
     );
     if (!profile) {

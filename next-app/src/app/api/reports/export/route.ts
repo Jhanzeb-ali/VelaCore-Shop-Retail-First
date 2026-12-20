@@ -8,6 +8,7 @@ import {
   getClientIp,
   handleApiError,
   parseJsonWithSchema,
+  resolveRouteShopScope,
 } from '../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -16,7 +17,9 @@ export const maxDuration = 60;
 
 export async function POST(req: NextRequest) {
   try {
-    const auth = await authenticateRequest(req);
+    const auth = await authenticateRequest(req, {
+      permission: 'reports:sales',
+    });
     if (!auth.ok) return auth.response;
 
     const parsed = await parseJsonWithSchema(req, reportExportSchema, {
@@ -25,15 +28,24 @@ export async function POST(req: NextRequest) {
     });
     if (!parsed.ok) return parsed.response;
 
+    const scope = await resolveRouteShopScope(req, auth.auth, {
+      body: parsed.data.filters?.shopId
+        ? { shopId: parsed.data.filters.shopId }
+        : undefined,
+    });
+
     const result = await generateReportExport({
       actor: {
         id: auth.auth.user.id,
         role: auth.auth.user.role,
         fullName: auth.auth.user.fullName,
+        assignedShopId: auth.auth.user.assignedShopId ?? null,
       },
       reportType: parsed.data.reportType,
       format: parsed.data.format,
       filters: parsed.data.filters,
+      shopId: scope.shopId,
+      shopIds: scope.shopIds,
       paperOrientation: parsed.data.paperOrientation,
       ipAddress: getClientIp(req),
     });

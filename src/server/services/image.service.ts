@@ -149,6 +149,7 @@ function decodeStrictBase64Payload(
 export async function storeValidatedProductImage(params: {
   actorId: number;
   actorRole: string;
+  shopId?: number | null;
   fileName: string;
   declaredMimeType: SupportedMime;
   dataBase64: string;
@@ -243,6 +244,7 @@ export async function storeValidatedProductImage(params: {
 
   try {
     await db.insert(uploadedAssets).values({
+      shopId: params.shopId ?? null,
       storageKey,
       fileName: safeDisplayName,
       mimeType: detectedMime,
@@ -258,12 +260,14 @@ export async function storeValidatedProductImage(params: {
   }
 
   await writeAuditLog({
+    shopId: params.shopId ?? null,
     userId: params.actorId,
     userRole: params.actorRole,
     action: params.purpose === 'logo' ? 'SHOP_LOGO_UPLOADED' : 'PRODUCT_IMAGE_UPLOADED',
     entityType: 'uploaded_asset',
     entityId: storageKey,
     newValues: {
+      shopId: params.shopId ?? null,
       storageKey,
       mimeType: detectedMime,
       sizeBytes: uploadRes.sizeBytes,
@@ -275,6 +279,7 @@ export async function storeValidatedProductImage(params: {
 
   return {
     ok: true as const,
+    shopId: params.shopId ?? null,
     storageKey,
     url: `${LOGO_PATH_PREFIX}${storageKey}`,
     mimeType: detectedMime,
@@ -287,6 +292,7 @@ export async function storeValidatedProductImage(params: {
 export async function storeValidatedExpenseAttachment(params: {
   actorId: number;
   actorRole: string;
+  shopId?: number | null;
   fileName: string;
   declaredMimeType: SupportedAttachmentMime;
   dataBase64: string;
@@ -302,6 +308,7 @@ export async function storeValidatedExpenseAttachment(params: {
 export async function storeValidatedDocument(params: {
   actorId: number;
   actorRole: string;
+  shopId?: number | null;
   fileName: string;
   declaredMimeType: SupportedAttachmentMime;
   dataBase64: string;
@@ -317,6 +324,7 @@ export async function storeValidatedDocument(params: {
 async function storeValidatedPrivateAttachmentOrDocument(params: {
   actorId: number;
   actorRole: string;
+  shopId?: number | null;
   fileName: string;
   declaredMimeType: SupportedAttachmentMime;
   dataBase64: string;
@@ -412,6 +420,7 @@ async function storeValidatedPrivateAttachmentOrDocument(params: {
 
   try {
     await db.insert(uploadedAssets).values({
+      shopId: params.shopId ?? null,
       storageKey,
       fileName: safeDisplayName,
       mimeType: detectedMime,
@@ -427,6 +436,7 @@ async function storeValidatedPrivateAttachmentOrDocument(params: {
   }
 
   await writeAuditLog({
+    shopId: params.shopId ?? null,
     userId: params.actorId,
     userRole: params.actorRole,
     action:
@@ -434,6 +444,7 @@ async function storeValidatedPrivateAttachmentOrDocument(params: {
     entityType: 'uploaded_asset',
     entityId: storageKey,
     newValues: {
+      shopId: params.shopId ?? null,
       storageKey,
       fileName: safeDisplayName,
       mimeType: detectedMime,
@@ -446,6 +457,7 @@ async function storeValidatedPrivateAttachmentOrDocument(params: {
 
   return {
     ok: true as const,
+    shopId: params.shopId ?? null,
     storageKey,
     fileName: safeDisplayName,
     url: `${LOGO_PATH_PREFIX}${storageKey}`,
@@ -513,6 +525,7 @@ export function getUploadPolicyForPurpose(purpose: UploadPurpose) {
 
 export async function createDirectR2UploadGrant(params: {
   actorId: number;
+  shopId?: number | null;
   purpose: UploadPurpose;
   fileName: string;
   declaredMimeType: SupportedAttachmentMime;
@@ -570,6 +583,7 @@ export async function createDirectR2UploadGrant(params: {
 
     return {
       ok: true as const,
+      shopId: params.shopId ?? null,
       storageKey,
       fileName: safeDisplayName,
       purpose: params.purpose,
@@ -601,6 +615,7 @@ export async function createDirectR2UploadGrant(params: {
 export async function completeDirectR2Upload(params: {
   actorId: number;
   actorRole: string;
+  shopId?: number | null;
   purpose: UploadPurpose;
   storageKey: string;
   fileName: string;
@@ -767,6 +782,7 @@ export async function completeDirectR2Upload(params: {
 
   try {
     await db.insert(uploadedAssets).values({
+      shopId: params.shopId ?? null,
       storageKey: params.storageKey,
       fileName: safeDisplayName,
       mimeType: detectedMime,
@@ -782,12 +798,14 @@ export async function completeDirectR2Upload(params: {
   }
 
   await writeAuditLog({
+    shopId: params.shopId ?? null,
     userId: params.actorId,
     userRole: params.actorRole,
     action: policy.auditAction,
     entityType: 'uploaded_asset',
     entityId: params.storageKey,
     newValues: {
+      shopId: params.shopId ?? null,
       storageKey: params.storageKey,
       fileName: safeDisplayName,
       mimeType: detectedMime,
@@ -801,6 +819,7 @@ export async function completeDirectR2Upload(params: {
 
   return {
     ok: true as const,
+    shopId: params.shopId ?? null,
     storageKey: params.storageKey,
     fileName: safeDisplayName,
     url: `${LOGO_PATH_PREFIX}${params.storageKey}`,
@@ -936,6 +955,7 @@ export type AssetMetadataResolution =
   | {
       allowed: true;
       isPublic: boolean;
+      shopId: number | null;
       storageKey: string;
       mimeType: string;
       fileName: string;
@@ -954,6 +974,7 @@ export type AssetSignedUrlResolution =
   | {
       allowed: true;
       isPublic: boolean;
+      shopId: number | null;
       storageKey: string;
       signedUrl: string;
       expiresAt: string;
@@ -971,7 +992,9 @@ export type AssetSignedUrlResolution =
 
 export async function resolveAuthorizedAssetMetadata(params: {
   storageKey: string;
-  authUser: { id: number; role: UserRole } | null;
+  authUser: { id: number; role: UserRole; assignedShopId?: number | null } | null;
+  shopId?: number | null;
+  ipAddress?: string | null;
 }): Promise<AssetMetadataResolution> {
   const { storageKey, authUser } = params;
 
@@ -1021,28 +1044,29 @@ export async function resolveAuthorizedAssetMetadata(params: {
         .where(eq(databaseBackups.objectKey, storageKey))
         .limit(1),
       db
-        .select({ id: expenses.id })
+        .select({ id: expenses.id, shopId: expenses.shopId })
         .from(expenses)
         .where(eq(expenses.attachmentStorageKey, storageKey))
         .limit(1),
       db
-        .select({ id: products.id })
+        .select({ id: products.id, shopId: products.shopId })
         .from(products)
         .where(eq(products.imageStorageKey, storageKey))
         .limit(1),
       db
-        .select({ id: shopSettings.id })
+        .select({ id: shopSettings.id, shopId: shopSettings.shopId })
         .from(shopSettings)
         .where(eq(shopSettings.shopLogoUrl, expectedLogoUrl))
         .limit(1),
       db
-        .select({ id: invoices.id })
+        .select({ id: invoices.id, shopId: invoices.shopId })
         .from(invoices)
         .where(eq(invoices.shopLogoUrlSnapshot, expectedLogoUrl))
         .limit(1),
       db
         .select({
           id: uploadedAssets.id,
+          shopId: uploadedAssets.shopId,
           storageKey: uploadedAssets.storageKey,
           fileName: uploadedAssets.fileName,
           mimeType: uploadedAssets.mimeType,
@@ -1080,6 +1104,31 @@ export async function resolveAuthorizedAssetMetadata(params: {
     (productRef.length > 0 || shopLogoRef.length > 0 || invoiceLogoRef.length > 0);
 
   const assetMeta = assetRows[0] || null;
+  const resolvedShopId =
+    assetMeta?.shopId ??
+    expenseRef[0]?.shopId ??
+    productRef[0]?.shopId ??
+    shopLogoRef[0]?.shopId ??
+    invoiceLogoRef[0]?.shopId ??
+    null;
+
+  const logCrossShopDeny = async () => {
+    if (!authUser) return;
+    await writeAuditLog({
+      shopId: authUser.assignedShopId ?? null,
+      userId: authUser.id,
+      userRole: authUser.role,
+      action: 'CROSS_SHOP_ACCESS_DENIED',
+      actionResult: 'denied',
+      entityType: 'uploaded_asset',
+      entityId: storageKey,
+      newValues: {
+        assignedShopId: authUser.assignedShopId ?? null,
+        assetShopId: resolvedShopId,
+      },
+      ipAddress: params.ipAddress ?? null,
+    }).catch(() => {});
+  };
 
   if (isExpenseAsset) {
     if (!authUser) {
@@ -1090,12 +1139,12 @@ export async function resolveAuthorizedAssetMetadata(params: {
         message: 'Authentication required to access expense receipts.',
       };
     }
-    if (authUser.role !== 'owner' || !hasPermission(authUser.role, 'expenses:manage')) {
+    if (!hasPermission(authUser.role, 'expenses:manage')) {
       return {
         allowed: false,
         status: 403,
         code: 'FORBIDDEN',
-        message: 'Forbidden: Only authorized shop owners can access expense receipts.',
+        message: 'Forbidden: You do not have permission to access expense receipts.',
       };
     }
     if (!assetMeta) {
@@ -1104,6 +1153,24 @@ export async function resolveAuthorizedAssetMetadata(params: {
         status: 404,
         code: 'NOT_FOUND',
         message: 'Expense receipt not found.',
+      };
+    }
+    if (authUser.role === 'seller') {
+      if (!authUser.assignedShopId || !resolvedShopId || resolvedShopId !== authUser.assignedShopId) {
+        await logCrossShopDeny();
+        return {
+          allowed: false,
+          status: 403,
+          code: 'CROSS_SHOP_ACCESS_DENIED',
+          message: 'Access denied: Expense receipt belongs to another shop.',
+        };
+      }
+    } else if (params.shopId != null && resolvedShopId != null && resolvedShopId !== params.shopId) {
+      return {
+        allowed: false,
+        status: 403,
+        code: 'CROSS_SHOP_ACCESS_DENIED',
+        message: 'Access denied: Expense receipt belongs to another shop.',
       };
     }
   } else if (isPrivateDocument) {
@@ -1131,13 +1198,24 @@ export async function resolveAuthorizedAssetMetadata(params: {
         message: 'Document not found.',
       };
     }
-    if (authUser.role !== 'owner' && assetMeta.uploadedBy !== authUser.id) {
-      return {
-        allowed: false,
-        status: 403,
-        code: 'FORBIDDEN',
-        message: 'Forbidden: You do not have permission to access this document.',
-      };
+    if (authUser.role !== 'owner') {
+      if (
+        assetMeta.uploadedBy !== authUser.id ||
+        (resolvedShopId != null && resolvedShopId !== authUser.assignedShopId)
+      ) {
+        if (resolvedShopId != null && resolvedShopId !== authUser.assignedShopId) {
+          await logCrossShopDeny();
+        }
+        return {
+          allowed: false,
+          status: 403,
+          code:
+            resolvedShopId != null && resolvedShopId !== authUser.assignedShopId
+              ? 'CROSS_SHOP_ACCESS_DENIED'
+              : 'FORBIDDEN',
+          message: 'Forbidden: You do not have permission to access this document.',
+        };
+      }
     }
   } else if (isLinkedPublicAsset) {
     if (!assetMeta) {
@@ -1167,13 +1245,24 @@ export async function resolveAuthorizedAssetMetadata(params: {
         message: 'Image not found.',
       };
     }
-    if (authUser.role !== 'owner' && assetMeta.uploadedBy !== authUser.id) {
-      return {
-        allowed: false,
-        status: 403,
-        code: 'FORBIDDEN',
-        message: 'Forbidden: Access to this asset is restricted.',
-      };
+    if (authUser.role !== 'owner') {
+      if (
+        assetMeta.uploadedBy !== authUser.id ||
+        (resolvedShopId != null && resolvedShopId !== authUser.assignedShopId)
+      ) {
+        if (resolvedShopId != null && resolvedShopId !== authUser.assignedShopId) {
+          await logCrossShopDeny();
+        }
+        return {
+          allowed: false,
+          status: 403,
+          code:
+            resolvedShopId != null && resolvedShopId !== authUser.assignedShopId
+              ? 'CROSS_SHOP_ACCESS_DENIED'
+              : 'FORBIDDEN',
+          message: 'Forbidden: Access to this asset is restricted.',
+        };
+      }
     }
   }
 
@@ -1189,6 +1278,7 @@ export async function resolveAuthorizedAssetMetadata(params: {
   return {
     allowed: true,
     isPublic: isLinkedPublicAsset,
+    shopId: resolvedShopId,
     storageKey: assetMeta.storageKey,
     mimeType: assetMeta.mimeType,
     fileName: assetMeta.fileName || storageKey,
@@ -1200,13 +1290,17 @@ export async function resolveAuthorizedAssetMetadata(params: {
 
 export async function createAuthorizedAssetSignedGetUrl(params: {
   storageKey: string;
-  authUser: { id: number; role: UserRole } | null;
+  authUser: { id: number; role: UserRole; assignedShopId?: number | null } | null;
+  shopId?: number | null;
+  ipAddress?: string | null;
   expiresInSeconds?: number;
   disposition?: 'inline' | 'attachment';
 }): Promise<AssetSignedUrlResolution> {
   const meta = await resolveAuthorizedAssetMetadata({
     storageKey: params.storageKey,
     authUser: params.authUser,
+    shopId: params.shopId,
+    ipAddress: params.ipAddress,
   });
   if (!meta.allowed) return meta;
 
@@ -1225,6 +1319,7 @@ export async function createAuthorizedAssetSignedGetUrl(params: {
     return {
       allowed: true,
       isPublic: meta.isPublic,
+      shopId: meta.shopId,
       storageKey: meta.storageKey,
       signedUrl: presigned.url,
       expiresAt: presigned.expiresAt,
@@ -1257,7 +1352,9 @@ export async function createAuthorizedAssetSignedGetUrl(params: {
 
 export async function resolveAndReadAuthorizedAsset(params: {
   storageKey: string;
-  authUser: { id: number; role: UserRole } | null;
+  authUser: { id: number; role: UserRole; assignedShopId?: number | null } | null;
+  shopId?: number | null;
+  ipAddress?: string | null;
 }): Promise<AssetAccessResolution> {
   const meta = await resolveAuthorizedAssetMetadata(params);
   if (!meta.allowed) return meta;
@@ -1453,7 +1550,7 @@ export async function getStorageStatusSummary(options?: {
       .select({ key: products.imageStorageKey })
       .from(products)
       .where(isNotNull(products.imageStorageKey)),
-    db.select({ shopLogoUrl: shopSettings.shopLogoUrl }).from(shopSettings).limit(1),
+    db.select({ shopLogoUrl: shopSettings.shopLogoUrl }).from(shopSettings),
     db
       .select({ shopLogoUrlSnapshot: invoices.shopLogoUrlSnapshot })
       .from(invoices)
@@ -1480,7 +1577,9 @@ export async function getStorageStatusSummary(options?: {
     const k = extractImageStorageKeyFromUrl(url);
     if (k) referencedLogos.add(k);
   };
-  collectLogoKey(shopRows[0]?.shopLogoUrl);
+  for (const sr of shopRows) {
+    collectLogoKey(sr.shopLogoUrl);
+  }
   for (const inv of invoiceLogoRows) {
     collectLogoKey(inv.shopLogoUrlSnapshot);
   }

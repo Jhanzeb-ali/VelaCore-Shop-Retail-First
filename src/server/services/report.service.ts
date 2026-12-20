@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gte, inArray, lte, ne, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, isNull, lte, ne, or, sql, type AnyColumn, type SQL } from 'drizzle-orm';
 import {
   ciLike,
   sqlCastInt,
@@ -34,9 +34,17 @@ import { getCustomerReportsAndInsights } from './customer.service.ts';
 import { listExpenses } from './expense.service.ts';
 import { getSupplierReports } from './supplier.service.ts';
 
+export interface ReportScopeOptions {
+  shopId?: number | null;
+  shopIds?: number[] | null;
+  sellerScopeId?: number | null;
+  paginationDisabled?: boolean;
+}
+
 export interface ReportMeta {
   reportType: ReportType;
   title: string;
+  shopId?: number | null;
   range: {
     preset: string;
     label: string;
@@ -59,17 +67,52 @@ export interface PaginationMeta {
   totalPages: number;
 }
 
+function resolveReportScope(
+  filters?: { shopId?: number },
+  options?: { shopId?: number | null; shopIds?: number[] | null }
+): { shopId: number | null; shopIds: number[] | null } {
+  const optShopId = options?.shopId && Number.isInteger(options.shopId) && options.shopId > 0 ? options.shopId : null;
+  if (optShopId) {
+    return { shopId: optShopId, shopIds: null };
+  }
+  const optShopIds =
+    options?.shopIds && options.shopIds.length > 0
+      ? options.shopIds.filter((id) => Number.isInteger(id) && id > 0)
+      : null;
+  const filterShopId =
+    filters?.shopId && Number.isInteger(filters.shopId) && filters.shopId > 0 ? filters.shopId : null;
+
+  if (optShopIds && optShopIds.length > 0) {
+    if (filterShopId && optShopIds.includes(filterShopId)) {
+      return { shopId: filterShopId, shopIds: null };
+    }
+    return { shopId: null, shopIds: optShopIds };
+  }
+  return { shopId: filterShopId, shopIds: null };
+}
+
+function buildShopColCond(
+  column: AnyColumn,
+  scope: { shopId: number | null; shopIds: number[] | null }
+): SQL | undefined {
+  if (scope.shopId) return eq(column, scope.shopId);
+  if (scope.shopIds && scope.shopIds.length > 0) return inArray(column, scope.shopIds);
+  return undefined;
+}
+
 function buildMeta(
   reportType: ReportType,
   title: string,
   filters: ReportFilterInput,
   scope: 'owner' | 'seller_scoped' = 'owner',
-  notes: string[] = []
+  notes: string[] = [],
+  shopId?: number | null
 ): ReportMeta {
   const bounds = getDateRangeBounds(filters.preset, filters.start, filters.end);
   return {
     reportType,
     title,
+    shopId: shopId ?? null,
     range: {
       preset: filters.preset,
       label: bounds.label,
@@ -119,42 +162,98 @@ function normalizeSearch(q?: string): string {
   return (q || '').trim().toLowerCase();
 }
 
-export async function getReportFilterOptions() {
+export async function getReportFilterOptions(scopeInput?: {
+  shopId?: number | null;
+  shopIds?: number[] | null;
+}) {
   const db = getRuntimeDb();
-  const { users, categories, customers, suppliers, expenseCategories, products } = getRuntimeTables();
-  const [sellerRows, categoryRows, customerRows, supplierRows, expCategoryRows, productRows] =
+  const { users, categories, customers, suppliers, expenseCategories, products, shops } = getRuntimeTables();
+  const scope = resolveReportScope(undefined, scopeInput);
+
+  const userShopCond = scope.shopId
+    ? or(eq(users.assignedShopId, scope.shopId), eq(users.role, 'owner'))
+    : scope.shopIds
+      ? or(inArray(users.assignedShopId, scope.shopIds), eq(users.role, 'owner'))
+      : undefined;
+  const catShopCond = buildShopColCond(categories.shopId, scope);
+  const custShopCond = buildShopColCond(customers.shopId, scope);
+  const supShopCond = buildShopColCond(suppliers.shopId, scope);
+  const prodShopCond = buildShopColCond(products.shopId, scope);
+  const expCatShopCond = scope.shopId
+    ? or(isNull(expenseCategories.shopId), eq(expenseCategories.shopId, scope.shopId))
+    : scope.shopIds
+      ? or(isNull(expenseCategories.shopId), inArray(expenseCategories.shopId, scope.shopIds))
+      : undefined;
+
+  const [shopRows, sellerRows, categoryRows, customerRows, supplierRows, expCategoryRows, productRows] =
     await Promise.all([
       db
-        .select({ id: users.id, fullName: users.fullName, username: users.username, role: users.role, isActive: users.isActive })
-        .from(users)
-        .orderBy(asc(users.fullName)),
-      db.select({ id: categories.id, name: categories.name }).from(categories).orderBy(asc(categories.name)),
+        .select({
+          id: shops.id,
+          code: shops.code,
+          name: shops.name,
+          city: shops.city,
+          status: shops.status,
+          isPrimary: shops.isPrimary,
+        })
+        .from(shops)
+        .where(ne(shops.status, 'archived'))
+        .orderBy(desc(shops.isPrimary), asc(shops.name)),
       db
-        .select({ id: customers.id, customerCode: customers.customerCode, name: customers.name, isWalkIn: customers.isWalkIn })
+        .select({
+          id: users.id,
+          fullName: users.fullName,
+          username: users.username,
+          role: users.role,
+          assignedShopId: users.assignedShopId,
+          isActive: users.isActive,
+        })
+        .from(users)
+        .where(userShopCond)
+        .orderBy(asc(users.fullName)),
+      db
+        .select({ id: categories.id, shopId: categories.shopId, name: categories.name })
+        .from(categories)
+        .where(catShopCond)
+        .orderBy(asc(categories.name)),
+      db
+        .select({
+          id: customers.id,
+          shopId: customers.shopId,
+          customerCode: customers.customerCode,
+          name: customers.name,
+          isWalkIn: customers.isWalkIn,
+        })
         .from(customers)
-        .where(eq(customers.status, 'active'))
+        .where(and(eq(customers.status, 'active'), custShopCond))
         .orderBy(asc(customers.name))
         .limit(200),
       db
-        .select({ id: suppliers.id, supplierCode: suppliers.supplierCode, name: suppliers.name })
+        .select({
+          id: suppliers.id,
+          shopId: suppliers.shopId,
+          supplierCode: suppliers.supplierCode,
+          name: suppliers.name,
+        })
         .from(suppliers)
-        .where(ne(suppliers.status, 'archived'))
+        .where(and(ne(suppliers.status, 'archived'), supShopCond))
         .orderBy(asc(suppliers.name))
         .limit(200),
       db
-        .select({ id: expenseCategories.id, name: expenseCategories.name })
+        .select({ id: expenseCategories.id, shopId: expenseCategories.shopId, name: expenseCategories.name })
         .from(expenseCategories)
-        .where(eq(expenseCategories.status, 'active'))
+        .where(and(eq(expenseCategories.status, 'active'), expCatShopCond))
         .orderBy(asc(expenseCategories.name)),
       db
-        .select({ id: products.id, sku: products.sku, name: products.name })
+        .select({ id: products.id, shopId: products.shopId, sku: products.sku, name: products.name })
         .from(products)
-        .where(eq(products.status, 'active'))
+        .where(and(eq(products.status, 'active'), prodShopCond))
         .orderBy(asc(products.name))
         .limit(300),
     ]);
 
   return {
+    shops: shopRows.map((s) => ({ ...s, isPrimary: toBool(s.isPrimary) })),
     sellers: sellerRows.map((s) => ({ ...s, isActive: toBool(s.isActive) })),
     categories: categoryRows,
     customers: customerRows.map((c) => ({ ...c, isWalkIn: toBool(c.isWalkIn) })),
@@ -170,18 +269,22 @@ export async function getReportFilterOptions() {
 // ============================================================================
 export async function getSalesReportData(
   filters: ReportFilterInput,
-  options: { sellerScopeId?: number | null; paginationDisabled?: boolean } = {}
+  options: ReportScopeOptions = {}
 ) {
   const db = getRuntimeDb();
-  const { orders, users, customers, orderItems, returns, payments } = getRuntimeTables();
+  const { orders, users, customers, orderItems, returns, payments, shops } = getRuntimeTables();
   const bounds = getDateRangeBounds(filters.preset, filters.start, filters.end);
+  const scope = resolveReportScope(filters, options);
   const sellerFilter = options.sellerScopeId || filters.sellerId || null;
   const search = normalizeSearch(filters.q);
 
-  const orderConditions = [
+  const orderConditions: SQL[] = [
     gte(orders.soldAt, bounds.start),
     lte(orders.soldAt, bounds.end),
   ];
+
+  const orderShopCond = buildShopColCond(orders.shopId, scope);
+  if (orderShopCond) orderConditions.push(orderShopCond);
 
   if (filters.orderStatus === 'cancelled') {
     orderConditions.push(eq(orders.orderStatus, 'cancelled'));
@@ -206,6 +309,9 @@ export async function getSalesReportData(
   const rawOrders = await db
     .select({
       id: orders.id,
+      shopId: orders.shopId,
+      shopCode: shops.code,
+      shopName: shops.name,
       orderNumber: orders.orderNumber,
       invoiceNumber: orders.invoiceNumber,
       customerId: orders.customerId,
@@ -226,6 +332,7 @@ export async function getSalesReportData(
       createdAt: orders.createdAt,
     })
     .from(orders)
+    .leftJoin(shops, eq(orders.shopId, shops.id))
     .innerJoin(users, eq(orders.sellerId, users.id))
     .leftJoin(customers, eq(orders.customerId, customers.id))
     .where(and(...orderConditions))
@@ -251,7 +358,7 @@ export async function getSalesReportData(
   const filteredOrders = rawOrders.filter((o) => {
     if (matchingOrderIdsByCatalog && !matchingOrderIdsByCatalog.has(o.id)) return false;
     if (search) {
-      const hay = `${o.orderNumber} ${o.invoiceNumber} ${o.customerName} ${o.sellerName} ${o.paymentMethodSummary || ''}`.toLowerCase();
+      const hay = `${o.orderNumber} ${o.invoiceNumber} ${o.customerName} ${o.sellerName} ${o.shopName || ''} ${o.paymentMethodSummary || ''}`.toLowerCase();
       if (!hay.includes(search)) return false;
     }
     return true;
@@ -265,13 +372,16 @@ export async function getSalesReportData(
     return true;
   });
 
-  const returnConds = [gte(returns.createdAt, bounds.start), lte(returns.createdAt, bounds.end)];
+  const returnConds: SQL[] = [gte(returns.createdAt, bounds.start), lte(returns.createdAt, bounds.end)];
+  const returnShopCond = buildShopColCond(returns.shopId, scope);
+  if (returnShopCond) returnConds.push(returnShopCond);
   if (sellerFilter) returnConds.push(eq(returns.sellerId, sellerFilter));
   if (filters.customerId) returnConds.push(eq(returns.customerId, filters.customerId));
 
   const periodReturnsByDate = await db
     .select({
       id: returns.id,
+      shopId: returns.shopId,
       orderId: returns.orderId,
       sellerId: returns.sellerId,
       sellerName: users.fullName,
@@ -283,7 +393,9 @@ export async function getSalesReportData(
     .innerJoin(users, eq(returns.sellerId, users.id))
     .where(and(...returnConds));
 
-  const paymentConds = [gte(payments.receivedAt, bounds.start), lte(payments.receivedAt, bounds.end)];
+  const paymentConds: SQL[] = [gte(payments.receivedAt, bounds.start), lte(payments.receivedAt, bounds.end)];
+  const payShopCond = buildShopColCond(payments.shopId, scope);
+  if (payShopCond) paymentConds.push(payShopCond);
   if (sellerFilter) paymentConds.push(eq(payments.sellerId, sellerFilter));
   if (filters.paymentMethod && filters.paymentMethod !== 'all') {
     paymentConds.push(ciLike(payments.paymentMethod, filters.paymentMethod));
@@ -476,7 +588,8 @@ export async function getSalesReportData(
           ? 'Showing cancelled orders only; cancelled orders are excluded from revenue totals.'
           : 'Cancelled orders are strictly excluded from gross and net sales totals.',
         `Returns view mode: ${filters.viewMode === 'original_order' ? 'Matched to original order date' : 'Recognized on return transaction date (PKT)'}.`,
-      ]
+      ],
+      scope.shopId
     ),
     range: {
       label: bounds.label,
@@ -511,15 +624,18 @@ export async function getSalesReportData(
 // ============================================================================
 export async function getReturnsReportData(
   filters: ReportFilterInput,
-  options: { sellerScopeId?: number | null; paginationDisabled?: boolean } = {}
+  options: ReportScopeOptions = {}
 ) {
   const db = getRuntimeDb();
-  const { returns, orders, users, customers, returnItems } = getRuntimeTables();
+  const { returns, orders, users, customers, returnItems, shops } = getRuntimeTables();
   const bounds = getDateRangeBounds(filters.preset, filters.start, filters.end);
+  const scope = resolveReportScope(filters, options);
   const sellerFilter = options.sellerScopeId || filters.sellerId || null;
   const search = normalizeSearch(filters.q);
 
-  const conds = [gte(returns.createdAt, bounds.start), lte(returns.createdAt, bounds.end)];
+  const conds: SQL[] = [gte(returns.createdAt, bounds.start), lte(returns.createdAt, bounds.end)];
+  const returnShopCond = buildShopColCond(returns.shopId, scope);
+  if (returnShopCond) conds.push(returnShopCond);
   if (sellerFilter) {
     conds.push(or(eq(returns.sellerId, sellerFilter), eq(orders.sellerId, sellerFilter))!);
   }
@@ -542,6 +658,9 @@ export async function getReturnsReportData(
   const rawReturns = await db
     .select({
       id: returns.id,
+      shopId: returns.shopId,
+      shopCode: shops.code,
+      shopName: shops.name,
       returnNumber: returns.returnNumber,
       orderId: returns.orderId,
       orderNumber: orders.orderNumber,
@@ -560,6 +679,7 @@ export async function getReturnsReportData(
       createdAt: returns.createdAt,
     })
     .from(returns)
+    .leftJoin(shops, eq(returns.shopId, shops.id))
     .innerJoin(orders, eq(returns.orderId, orders.id))
     .leftJoin(customers, eq(returns.customerId, customers.id))
     .where(and(...conds))
@@ -605,7 +725,7 @@ export async function getReturnsReportData(
         if (!items.some((i) => i.productId === filters.productId)) return false;
       }
       if (search) {
-        const hay = `${r.returnNumber} ${r.orderNumber} ${r.invoiceNumber} ${r.customerName} ${r.reason} ${r.processedByName} ${r.originalSellerName}`.toLowerCase();
+        const hay = `${r.returnNumber} ${r.orderNumber} ${r.invoiceNumber} ${r.customerName} ${r.reason} ${r.processedByName} ${r.originalSellerName} ${r.shopName || ''}`.toLowerCase();
         if (!hay.includes(search)) return false;
       }
       return true;
@@ -644,7 +764,8 @@ export async function getReturnsReportData(
       [
         'Return creation value is tracked separately from actual cash/bank/store-credit refund payouts.',
         'Original Sale Seller and Return Processing Staff are tracked independently.',
-      ]
+      ],
+      scope.shopId
     ),
     summary: {
       returnCount: filtered.length,
@@ -670,15 +791,19 @@ export async function getReturnsReportData(
 
 export async function getRefundsReportData(
   filters: ReportFilterInput,
-  options: { sellerScopeId?: number | null; paginationDisabled?: boolean } = {}
+  options: ReportScopeOptions = {}
 ) {
   const db = getRuntimeDb();
-  const { refunds, returns, orders, customers, users } = getRuntimeTables();
+  const { refunds, returns, orders, customers, shops, users } = getRuntimeTables();
   const bounds = getDateRangeBounds(filters.preset, filters.start, filters.end);
+  const scope = resolveReportScope(filters, options);
   const sellerFilter = options.sellerScopeId || filters.sellerId || null;
   const search = normalizeSearch(filters.q);
 
-  const conds = [gte(refunds.refundedAt, bounds.start), lte(refunds.refundedAt, bounds.end)];
+  const conds: SQL[] = [gte(refunds.refundedAt, bounds.start), lte(refunds.refundedAt, bounds.end)];
+  const refundShopCond = buildShopColCond(refunds.shopId, scope);
+  const returnShopCond = buildShopColCond(returns.shopId, scope);
+  if (refundShopCond) conds.push(refundShopCond);
   if (sellerFilter) conds.push(eq(refunds.processedByUserId, sellerFilter));
   if (filters.customerId) conds.push(eq(refunds.customerId, filters.customerId));
   if (filters.paymentMethod && filters.paymentMethod !== 'all') {
@@ -692,6 +817,9 @@ export async function getRefundsReportData(
     db
       .select({
         id: refunds.id,
+        shopId: refunds.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         refundNumber: refunds.refundNumber,
         returnId: refunds.returnId,
         returnNumber: returns.returnNumber,
@@ -709,6 +837,7 @@ export async function getRefundsReportData(
         refundedAt: refunds.refundedAt,
       })
       .from(refunds)
+      .leftJoin(shops, eq(refunds.shopId, shops.id))
       .innerJoin(returns, eq(refunds.returnId, returns.id))
       .innerJoin(orders, eq(refunds.orderId, orders.id))
       .leftJoin(customers, eq(refunds.customerId, customers.id))
@@ -727,6 +856,7 @@ export async function getRefundsReportData(
         and(
           gte(returns.createdAt, bounds.start),
           lte(returns.createdAt, bounds.end),
+          returnShopCond,
           sellerFilter ? eq(returns.sellerId, sellerFilter) : undefined
         )
       ),
@@ -734,7 +864,7 @@ export async function getRefundsReportData(
 
   const filtered = refundRows.filter((rf) => {
     if (!search) return true;
-    const hay = `${rf.refundNumber} ${rf.returnNumber} ${rf.invoiceNumber} ${rf.customerName} ${rf.refundMethod} ${rf.processedByName} ${rf.referenceNumber || ''}`.toLowerCase();
+    const hay = `${rf.refundNumber} ${rf.returnNumber} ${rf.invoiceNumber} ${rf.customerName} ${rf.refundMethod} ${rf.processedByName} ${rf.shopName || ''} ${rf.referenceNumber || ''}`.toLowerCase();
     return hay.includes(search);
   });
 
@@ -772,7 +902,8 @@ export async function getRefundsReportData(
       options.sellerScopeId ? 'seller_scoped' : 'owner',
       [
         'Shows settled refund payouts recorded in the refunds ledger; unpaid pending return liabilities are shown separately.',
-      ]
+      ],
+      scope.shopId
     ),
     summary: {
       refundCount: filtered.length,
@@ -791,20 +922,33 @@ export async function getRefundsReportData(
 // ============================================================================
 // 3. PROFIT & LOSS REPORT (Wraps Phase 9 accounting engine + legacy fields)
 // ============================================================================
-export async function getProfitLossReportData(filters: ReportFilterInput) {
+export async function getProfitLossReportData(
+  filters: ReportFilterInput,
+  options: { shopId?: number | null; shopIds?: number[] | null } = {}
+) {
+  const scope = resolveReportScope(filters, options);
   const pl = await getFinancialProfitAndLoss({
     preset: filters.preset,
     start: filters.start,
     end: filters.end,
+    shopId: scope.shopId,
+    shopIds: scope.shopIds,
   });
 
   // Also return legacy keys expected by older /api/reports/profit-loss consumers
   return {
-    meta: buildMeta('profit-loss', 'Profit & Loss Statement', filters, 'owner', [
-      pl.accountingBasis.cogsMethod,
-      pl.accountingBasis.inventoryPurchasesNote,
-      pl.accountingBasis.netProfitCaveat,
-    ]),
+    meta: buildMeta(
+      'profit-loss',
+      'Profit & Loss Statement',
+      filters,
+      'owner',
+      [
+        pl.accountingBasis.cogsMethod,
+        pl.accountingBasis.inventoryPurchasesNote,
+        pl.accountingBasis.netProfitCaveat,
+      ],
+      scope.shopId
+    ),
     range: pl.range,
     costingMethod: pl.accountingBasis.cogsMethod,
     accountingBasis: pl.accountingBasis,
@@ -829,17 +973,23 @@ export async function getProfitLossReportData(filters: ReportFilterInput) {
 // ============================================================================
 export async function getInventoryStockReportData(
   filters: ReportFilterInput,
-  options: { paginationDisabled?: boolean } = {}
+  options: ReportScopeOptions = {}
 ) {
   const db = getRuntimeDb();
-  const { products, categories, inventoryBalances, inventoryBatches } = getRuntimeTables();
+  const { products, categories, inventoryBalances, inventoryBatches, shops } = getRuntimeTables();
   await ensureLegacyStockBatches();
+  const scope = resolveReportScope(filters, options);
+  const productShopCond = buildShopColCond(products.shopId, scope);
+  const batchShopCond = buildShopColCond(inventoryBatches.shopId, scope);
   const todayYmd = todayKarachiYmd();
   const plus30Ymd = shiftKarachiDays(todayYmd, 30);
   const [rows, breakdownMap, expiring30Rows] = await Promise.all([
     db
       .select({
         id: products.id,
+        shopId: products.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         sku: products.sku,
         name: products.name,
         brand: products.brand,
@@ -855,10 +1005,16 @@ export async function getInventoryStockReportData(
         expiryTrackingEnabled: products.expiryTrackingEnabled,
       })
       .from(products)
+      .leftJoin(shops, eq(products.shopId, shops.id))
       .leftJoin(categories, eq(products.categoryId, categories.id))
       .leftJoin(inventoryBalances, eq(products.id, inventoryBalances.productId))
+      .where(productShopCond)
       .orderBy(asc(products.name)),
-    getProductStockBreakdownMap(),
+    getProductStockBreakdownMap(db, undefined, {
+      skipEnsureLegacy: true,
+      shopId: scope.shopId,
+      shopIds: scope.shopIds,
+    }),
     db
       .select({
         productId: inventoryBatches.productId,
@@ -868,6 +1024,7 @@ export async function getInventoryStockReportData(
       .where(
         and(
           eq(inventoryBatches.status, 'active'),
+          batchShopCond,
           sql`${inventoryBatches.remainingQuantity} > 0`,
           sql`${inventoryBatches.expiryDate} IS NOT NULL`,
           sql`${inventoryBatches.expiryDate} >= ${todayYmd}`,
@@ -884,7 +1041,7 @@ export async function getInventoryStockReportData(
     if (filters.categoryId && p.categoryId !== filters.categoryId) return false;
     if (filters.productId && p.id !== filters.productId) return false;
     if (search) {
-      const hay = `${p.sku} ${p.name} ${p.brand || ''} ${p.categoryName || ''}`.toLowerCase();
+      const hay = `${p.sku} ${p.name} ${p.brand || ''} ${p.categoryName || ''} ${p.shopName || ''}`.toLowerCase();
       if (!hay.includes(search)) return false;
     }
     return true;
@@ -973,10 +1130,17 @@ export async function getInventoryStockReportData(
     : paginateArray(enrichedItems, filters.page, filters.pageSize);
 
   return {
-    meta: buildMeta('inventory', 'Inventory Stock & WAC Valuation Report', filters, 'owner', [
-      'Stock valuation uses Weighted Average Cost (WAC) synchronized with inventory ledger movements.',
-      'Saleable qty excludes expired and quarantined batches.',
-    ]),
+    meta: buildMeta(
+      'inventory',
+      'Inventory Stock & WAC Valuation Report',
+      filters,
+      'owner',
+      [
+        'Stock valuation uses Weighted Average Cost (WAC) synchronized with inventory ledger movements.',
+        'Saleable qty excludes expired and quarantined batches.',
+      ],
+      scope.shopId
+    ),
     summary: {
       activeProducts: active.length,
       totalUnits,
@@ -999,14 +1163,17 @@ export async function getInventoryStockReportData(
 
 export async function getInventoryMovementsReportData(
   filters: ReportFilterInput,
-  options: { paginationDisabled?: boolean } = {}
+  options: ReportScopeOptions = {}
 ) {
   const db = getRuntimeDb();
-  const { inventoryMovements, products, categories, inventoryBatches, users } = getRuntimeTables();
+  const { inventoryMovements, products, categories, inventoryBatches, shops, users } = getRuntimeTables();
   const bounds = getDateRangeBounds(filters.preset, filters.start, filters.end);
+  const scope = resolveReportScope(filters, options);
   const search = normalizeSearch(filters.q);
 
-  const conds = [gte(inventoryMovements.createdAt, bounds.start), lte(inventoryMovements.createdAt, bounds.end)];
+  const conds: SQL[] = [gte(inventoryMovements.createdAt, bounds.start), lte(inventoryMovements.createdAt, bounds.end)];
+  const movShopCond = buildShopColCond(inventoryMovements.shopId, scope);
+  if (movShopCond) conds.push(movShopCond);
   if (filters.productId) conds.push(eq(inventoryMovements.productId, filters.productId));
   if (filters.categoryId) conds.push(eq(products.categoryId, filters.categoryId));
   if (filters.movementType !== 'all') conds.push(eq(inventoryMovements.movementType, filters.movementType));
@@ -1014,6 +1181,9 @@ export async function getInventoryMovementsReportData(
   const rows = await db
     .select({
       id: inventoryMovements.id,
+      shopId: inventoryMovements.shopId,
+      shopCode: shops.code,
+      shopName: shops.name,
       productId: inventoryMovements.productId,
       sku: products.sku,
       productName: products.name,
@@ -1034,6 +1204,7 @@ export async function getInventoryMovementsReportData(
       createdAt: inventoryMovements.createdAt,
     })
     .from(inventoryMovements)
+    .leftJoin(shops, eq(inventoryMovements.shopId, shops.id))
     .innerJoin(products, eq(inventoryMovements.productId, products.id))
     .leftJoin(categories, eq(products.categoryId, categories.id))
     .leftJoin(inventoryBatches, eq(inventoryMovements.batchId, inventoryBatches.id))
@@ -1043,7 +1214,7 @@ export async function getInventoryMovementsReportData(
 
   const filtered = rows.filter((m) => {
     if (!search) return true;
-    const hay = `${m.sku} ${m.productName} ${m.batchNumber || ''} ${m.movementType} ${m.reason} ${m.userName}`.toLowerCase();
+    const hay = `${m.sku} ${m.productName} ${m.batchNumber || ''} ${m.movementType} ${m.reason} ${m.userName} ${m.shopName || ''}`.toLowerCase();
     return hay.includes(search);
   });
 
@@ -1100,8 +1271,9 @@ export async function getInventoryMovementsReportData(
 
 export async function getExpiryReportData(
   filters: ReportFilterInput,
-  options: { paginationDisabled?: boolean } = {}
+  options: ReportScopeOptions = {}
 ) {
+  const scope = resolveReportScope(filters, options);
   const windowMap: Record<string, 'all' | 'expired' | '7' | '30' | '60' | '90' | 'missing'> = {
     all: 'all',
     expired: 'expired',
@@ -1113,20 +1285,30 @@ export async function getExpiryReportData(
   };
 
   const data = await getExpirySummaryAndList({
+    shopId: scope.shopId,
+    shopIds: scope.shopIds,
     window: windowMap[filters.expiryWindow] || 'all',
     q: filters.q,
     categoryId: filters.categoryId,
     supplierId: filters.supplierId,
     status: 'all',
+    role: 'owner',
     page: options.paginationDisabled ? 1 : filters.page,
     pageSize: options.paginationDisabled ? 10000 : filters.pageSize,
   });
 
   return {
-    meta: buildMeta('expiry', 'Batch & Expiry Monitoring Report', filters, 'owner', [
-      `Evaluated against today in Asia/Karachi (${data.todayYmd}).`,
-      'Expired or quarantined batches are blocked from normal FEFO POS sale allocation.',
-    ]),
+    meta: buildMeta(
+      'expiry',
+      'Batch & Expiry Monitoring Report',
+      filters,
+      'owner',
+      [
+        `Evaluated against today in Asia/Karachi (${data.todayYmd}).`,
+        'Expired or quarantined batches are blocked from normal FEFO POS sale allocation.',
+      ],
+      scope.shopId
+    ),
     todayYmd: data.todayYmd,
     summary: data.summary,
     items: data.items,
@@ -1139,12 +1321,16 @@ export async function getExpiryReportData(
 // ============================================================================
 export async function getProductPerformanceReportData(
   filters: ReportFilterInput,
-  options: { sellerScopeId?: number | null; paginationDisabled?: boolean } = {}
+  options: ReportScopeOptions = {}
 ) {
   const db = getRuntimeDb();
-  const { products, categories, inventoryBalances, orderItems, orders, returnItems, returns } = getRuntimeTables();
+  const { products, categories, inventoryBalances, orderItems, orders, returnItems, returns, shops } = getRuntimeTables();
   await ensureLegacyStockBatches();
   const bounds = getDateRangeBounds(filters.preset, filters.start, filters.end);
+  const scope = resolveReportScope(filters, options);
+  const productShopCond = buildShopColCond(products.shopId, scope);
+  const orderShopCond = buildShopColCond(orders.shopId, scope);
+  const returnShopCond = buildShopColCond(returns.shopId, scope);
   const sellerFilter = options.sellerScopeId || filters.sellerId || null;
   const search = normalizeSearch(filters.q);
 
@@ -1152,6 +1338,9 @@ export async function getProductPerformanceReportData(
     db
       .select({
         id: products.id,
+        shopId: products.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         sku: products.sku,
         name: products.name,
         brand: products.brand,
@@ -1164,16 +1353,22 @@ export async function getProductPerformanceReportData(
         status: products.status,
       })
       .from(products)
+      .leftJoin(shops, eq(products.shopId, shops.id))
       .leftJoin(categories, eq(products.categoryId, categories.id))
       .leftJoin(inventoryBalances, eq(products.id, inventoryBalances.productId))
       .where(
         and(
           ne(products.status, 'archived'),
+          productShopCond,
           filters.categoryId ? eq(products.categoryId, filters.categoryId) : undefined,
           filters.productId ? eq(products.id, filters.productId) : undefined
         )
       ),
-    getProductStockBreakdownMap(),
+    getProductStockBreakdownMap(db, undefined, {
+      skipEnsureLegacy: true,
+      shopId: scope.shopId,
+      shopIds: scope.shopIds,
+    }),
     db
       .select({
         productId: orderItems.productId,
@@ -1188,6 +1383,7 @@ export async function getProductPerformanceReportData(
       .where(
         and(
           ne(orders.orderStatus, 'cancelled'),
+          orderShopCond,
           gte(orders.soldAt, bounds.start),
           lte(orders.soldAt, bounds.end),
           sellerFilter ? eq(orders.sellerId, sellerFilter) : undefined
@@ -1212,6 +1408,7 @@ export async function getProductPerformanceReportData(
       .where(
         and(
           ne(orders.orderStatus, 'cancelled'),
+          returnShopCond,
           gte(returns.createdAt, bounds.start),
           lte(returns.createdAt, bounds.end),
           sellerFilter ? eq(returns.sellerId, sellerFilter) : undefined
@@ -1226,7 +1423,7 @@ export async function getProductPerformanceReportData(
   const rows = allProducts
     .filter((p) => {
       if (!search) return true;
-      const hay = `${p.sku} ${p.name} ${p.brand || ''} ${p.categoryName || ''}`.toLowerCase();
+      const hay = `${p.sku} ${p.name} ${p.brand || ''} ${p.categoryName || ''} ${p.shopName || ''}`.toLowerCase();
       return hay.includes(search);
     })
     .map((p) => {
@@ -1250,6 +1447,9 @@ export async function getProductPerformanceReportData(
 
       const base = {
         id: p.id,
+        shopId: p.shopId,
+        shopCode: p.shopCode,
+        shopName: p.shopName,
         sku: p.sku,
         name: p.name,
         brand: p.brand,
@@ -1346,10 +1546,14 @@ export async function getProductPerformanceReportData(
 // ============================================================================
 // 6. CATEGORY PERFORMANCE REPORT (Owner only)
 // ============================================================================
-export async function getCategoryPerformanceReportData(filters: ReportFilterInput) {
+export async function getCategoryPerformanceReportData(
+  filters: ReportFilterInput,
+  options: { shopId?: number | null; shopIds?: number[] | null } = {}
+) {
+  const scope = resolveReportScope(filters, options);
   const productPerf = await getProductPerformanceReportData(
     { ...filters, page: 1, pageSize: 10000 },
-    { paginationDisabled: true }
+    { shopId: scope.shopId, shopIds: scope.shopIds, paginationDisabled: true }
   );
 
   const catMap = new Map<
@@ -1372,7 +1576,9 @@ export async function getCategoryPerformanceReportData(filters: ReportFilterInpu
   >();
 
   for (const p of productPerf.products) {
-    const key = String(p.categoryId ?? 'uncat');
+    const key = scope.shopId
+      ? String(p.categoryId ?? 'uncat')
+      : (p.categoryName || 'Uncategorized').trim().toLowerCase();
     const cur = catMap.get(key) || {
       categoryId: p.categoryId,
       categoryName: p.categoryName,
@@ -1417,9 +1623,14 @@ export async function getCategoryPerformanceReportData(filters: ReportFilterInpu
     .sort((a, b) => b.netRevenuePaisa - a.netRevenuePaisa);
 
   return {
-    meta: buildMeta('categories', 'Category Performance Report', filters, 'owner', [
-      'Aggregated across active products with historical net sales, returns, and WAC COGS.',
-    ]),
+    meta: buildMeta(
+      'categories',
+      'Category Performance Report',
+      filters,
+      'owner',
+      ['Aggregated across active products with historical net sales, returns, and WAC COGS.'],
+      scope.shopId
+    ),
     summary: {
       categoryCount: rows.length,
       totalGrossRevenuePaisa: rows.reduce((s, c) => s + c.grossRevenuePaisa, 0),
@@ -1435,10 +1646,23 @@ export async function getCategoryPerformanceReportData(filters: ReportFilterInpu
 // ============================================================================
 // 7. SELLER PERFORMANCE REPORT (Owner only — Original Seller vs Return Processor)
 // ============================================================================
-export async function getSellerPerformanceReportData(filters: ReportFilterInput) {
+export async function getSellerPerformanceReportData(
+  filters: ReportFilterInput,
+  options: { shopId?: number | null; shopIds?: number[] | null } = {}
+) {
   const db = getRuntimeDb();
-  const { users, orders, returns, refunds, payments } = getRuntimeTables();
+  const { users, orders, returns, refunds, payments, shops } = getRuntimeTables();
   const bounds = getDateRangeBounds(filters.preset, filters.start, filters.end);
+  const scope = resolveReportScope(filters, options);
+  const orderShopCond = buildShopColCond(orders.shopId, scope);
+  const returnShopCond = buildShopColCond(returns.shopId, scope);
+  const refundShopCond = buildShopColCond(refunds.shopId, scope);
+  const payShopCond = buildShopColCond(payments.shopId, scope);
+  const userShopCond = scope.shopId
+    ? or(eq(users.assignedShopId, scope.shopId), eq(users.role, 'owner'))
+    : scope.shopIds
+      ? or(inArray(users.assignedShopId, scope.shopIds), eq(users.role, 'owner'))
+      : undefined;
   const search = normalizeSearch(filters.q);
 
   const [allUsers, periodOrders, periodReturns, periodRefunds, periodPayments] = await Promise.all([
@@ -1449,9 +1673,13 @@ export async function getSellerPerformanceReportData(filters: ReportFilterInput)
         username: users.username,
         role: users.role,
         isActive: users.isActive,
+        assignedShopId: users.assignedShopId,
+        shopCode: shops.code,
+        shopName: shops.name,
       })
       .from(users)
-      .where(filters.sellerId ? eq(users.id, filters.sellerId) : undefined)
+      .leftJoin(shops, eq(users.assignedShopId, shops.id))
+      .where(and(userShopCond, filters.sellerId ? eq(users.id, filters.sellerId) : undefined))
       .orderBy(asc(users.fullName)),
     db
       .select({
@@ -1466,6 +1694,7 @@ export async function getSellerPerformanceReportData(filters: ReportFilterInput)
       .where(
         and(
           ne(orders.orderStatus, 'cancelled'),
+          orderShopCond,
           gte(orders.soldAt, bounds.start),
           lte(orders.soldAt, bounds.end),
           filters.sellerId ? eq(orders.sellerId, filters.sellerId) : undefined
@@ -1481,7 +1710,7 @@ export async function getSellerPerformanceReportData(filters: ReportFilterInput)
       })
       .from(returns)
       .innerJoin(orders, eq(returns.orderId, orders.id))
-      .where(and(gte(returns.createdAt, bounds.start), lte(returns.createdAt, bounds.end))),
+      .where(and(gte(returns.createdAt, bounds.start), lte(returns.createdAt, bounds.end), returnShopCond)),
     db
       .select({
         id: refunds.id,
@@ -1494,17 +1723,20 @@ export async function getSellerPerformanceReportData(filters: ReportFilterInput)
         and(
           gte(refunds.refundedAt, bounds.start),
           lte(refunds.refundedAt, bounds.end),
+          refundShopCond,
           ne(refunds.status, 'voided')
         )
       ),
     db
       .select({
-        sellerId: payments.sellerId,
+        userId: payments.userId,
+        entryType: payments.entryType,
+        referenceType: payments.referenceType,
         transactionType: payments.transactionType,
         amountPaisa: payments.amountPaisa,
       })
       .from(payments)
-      .where(and(gte(payments.receivedAt, bounds.start), lte(payments.receivedAt, bounds.end))),
+      .where(and(gte(payments.receivedAt, bounds.start), lte(payments.receivedAt, bounds.end), payShopCond)),
   ]);
 
   const map = new Map<
@@ -1515,6 +1747,9 @@ export async function getSellerPerformanceReportData(filters: ReportFilterInput)
       username: string;
       role: string;
       isActive: boolean;
+      assignedShopId: number | null;
+      shopCode: string | null;
+      shopName: string | null;
       ordersCount: number;
       grossSalesPaisa: number;
       discountsGivenPaisa: number;
@@ -1537,6 +1772,9 @@ export async function getSellerPerformanceReportData(filters: ReportFilterInput)
       username: u.username,
       role: u.role,
       isActive: toBool(u.isActive),
+      assignedShopId: u.assignedShopId,
+      shopCode: u.shopCode ?? null,
+      shopName: u.shopName ?? null,
       ordersCount: 0,
       grossSalesPaisa: 0,
       discountsGivenPaisa: 0,
@@ -1564,12 +1802,10 @@ export async function getSellerPerformanceReportData(filters: ReportFilterInput)
   }
 
   for (const r of periodReturns) {
-    // Original sale seller attribution
     const orig = map.get(r.originalSellerId);
     if (orig) {
       orig.originalOrderReturnsPaisa += r.totalRefundPaisa;
     }
-    // Counter processor attribution
     const proc = map.get(r.processedBySellerId);
     if (proc) {
       proc.returnsProcessedCount += 1;
@@ -1586,35 +1822,58 @@ export async function getSellerPerformanceReportData(filters: ReportFilterInput)
   }
 
   for (const p of periodPayments) {
-    const cur = map.get(p.sellerId);
+    const cur = map.get(p.userId);
     if (!cur) continue;
-    if (p.transactionType === 'sale_payment' || p.transactionType === 'partial_payment') {
+    if (
+      p.transactionType === 'sale_payment' ||
+      p.transactionType === 'partial_payment' ||
+      (p.referenceType === 'order' && p.entryType === 'adjustment')
+    ) {
       cur.paymentReceiptsCollectedPaisa += p.amountPaisa;
     } else if (p.transactionType === 'payment_reversal') {
-      cur.paymentReceiptsCollectedPaisa = Math.max(0, cur.paymentReceiptsCollectedPaisa - p.amountPaisa);
+      cur.paymentReceiptsCollectedPaisa -= p.amountPaisa;
     }
   }
 
   const rows = Array.from(map.values())
     .map((s) => {
+      const paymentReceiptsCollectedPaisa = Math.max(0, s.paymentReceiptsCollectedPaisa);
       const netSalesAfterOrigReturnsPaisa = s.grossSalesPaisa - s.originalOrderReturnsPaisa;
       return {
         ...s,
+        paymentReceiptsCollectedPaisa,
         netSalesAfterOrigReturnsPaisa,
         averageOrderValuePaisa: s.ordersCount > 0 ? Math.round(s.grossSalesPaisa / s.ordersCount) : 0,
       };
     })
     .filter((s) => {
+      if (
+        s.role === 'owner' &&
+        s.ordersCount === 0 &&
+        s.originalOrderReturnsPaisa === 0 &&
+        s.returnsProcessedCount === 0 &&
+        s.refundsDisbursedCount === 0 &&
+        s.paymentReceiptsCollectedPaisa === 0
+      ) {
+        return false;
+      }
       if (!search) return true;
-      return `${s.fullName} ${s.username} ${s.role}`.toLowerCase().includes(search);
+      return `${s.fullName} ${s.username} ${s.role} ${s.shopName || ''}`.toLowerCase().includes(search);
     })
     .sort((a, b) => b.grossSalesPaisa - a.grossSalesPaisa || b.ordersCount - a.ordersCount);
 
   return {
-    meta: buildMeta('sellers', 'Seller Performance Report', filters, 'owner', [
-      'Original Order Returns reflects returns against sales originally made by that staff member.',
-      'Returns Processed & Refunds Disbursed tracks counter activity executed by that staff member.',
-    ]),
+    meta: buildMeta(
+      'sellers',
+      'Shopkeeper & Staff Performance Report',
+      filters,
+      'owner',
+      [
+        'Original Order Returns reflects returns against sales originally made by that staff member.',
+        'Returns Processed & Refunds Disbursed tracks counter activity executed by that staff member.',
+      ],
+      scope.shopId
+    ),
     summary: {
       staffCount: rows.length,
       totalOrders: rows.reduce((s, r) => s + r.ordersCount, 0),
@@ -1635,10 +1894,15 @@ export async function getSellerPerformanceReportData(filters: ReportFilterInput)
 // ============================================================================
 export async function getCustomerReportData(
   filters: ReportFilterInput,
-  options: { sellerScopeId?: number | null; paginationDisabled?: boolean } = {}
+  options: ReportScopeOptions = {}
 ) {
-  await ensureShopDefaults();
+  const scope = resolveReportScope(filters, options);
+  if (scope.shopId) {
+    await ensureShopDefaults(scope.shopId);
+  }
   const insights = await getCustomerReportsAndInsights({
+    shopId: scope.shopId,
+    shopIds: scope.shopIds,
     preset: filters.preset,
     start: filters.start,
     end: filters.end,
@@ -1649,7 +1913,7 @@ export async function getCustomerReportData(
   const search = normalizeSearch(filters.q);
   const filtered = insights.customers.filter((c) => {
     if (!search) return true;
-    const hay = `${c.customerCode || ''} ${c.name} ${c.phone || ''} ${c.city || ''}`.toLowerCase();
+    const hay = `${c.customerCode || ''} ${c.name} ${c.phone || ''} ${c.city || ''} ${c.shopName || ''}`.toLowerCase();
     return hay.includes(search);
   });
 
@@ -1674,7 +1938,8 @@ export async function getCustomerReportData(
       'Customer Performance & Balances Report',
       filters,
       options.sellerScopeId ? 'seller_scoped' : 'owner',
-      [insights.inactiveRuleDescription]
+      [insights.inactiveRuleDescription],
+      scope.shopId
     ),
     summary: insights.summary,
     topBuyers: insights.highestPurchasingCustomers.slice(0, 10),
@@ -1691,9 +1956,12 @@ export async function getCustomerReportData(
 // ============================================================================
 export async function getSupplierReportData(
   filters: ReportFilterInput,
-  options: { paginationDisabled?: boolean } = {}
+  options: ReportScopeOptions = {}
 ) {
+  const scope = resolveReportScope(filters, options);
   const data = await getSupplierReports({
+    shopId: scope.shopId,
+    shopIds: scope.shopIds,
     preset: filters.preset,
     start: filters.start,
     end: filters.end,
@@ -1705,7 +1973,7 @@ export async function getSupplierReportData(
   const search = normalizeSearch(filters.q);
   const filtered = data.suppliers.filter((s) => {
     if (!search) return true;
-    const hay = `${s.supplierCode || ''} ${s.name} ${s.contactPerson || ''} ${s.phone || ''} ${s.city || ''}`.toLowerCase();
+    const hay = `${s.supplierCode || ''} ${s.name} ${s.contactPerson || ''} ${s.phone || ''} ${s.city || ''} ${s.shopName || ''}`.toLowerCase();
     return hay.includes(search);
   });
 
@@ -1717,9 +1985,14 @@ export async function getSupplierReportData(
     : paginateArray(filtered, filters.page, filters.pageSize);
 
   return {
-    meta: buildMeta('suppliers', 'Supplier Performance & Payables Report', filters, 'owner', [
-      'Outstanding payables include received stock purchase bills minus settled supplier payments.',
-    ]),
+    meta: buildMeta(
+      'suppliers',
+      'Supplier Performance & Payables Report',
+      filters,
+      'owner',
+      ['Outstanding payables include received stock purchase bills minus settled supplier payments.'],
+      scope.shopId
+    ),
     summary: data.summary,
     topSuppliers: data.topSuppliersByVolume.slice(0, 10),
     outstandingPayables: data.outstandingPayables,
@@ -1730,14 +2003,17 @@ export async function getSupplierReportData(
 
 export async function getPurchaseReportData(
   filters: ReportFilterInput,
-  options: { paginationDisabled?: boolean } = {}
+  options: ReportScopeOptions = {}
 ) {
   const db = getRuntimeDb();
-  const { stockPurchases, suppliers, users, stockPurchaseItems } = getRuntimeTables();
+  const { stockPurchases, suppliers, users, stockPurchaseItems, shops } = getRuntimeTables();
   const bounds = getDateRangeBounds(filters.preset, filters.start, filters.end);
+  const scope = resolveReportScope(filters, options);
   const search = normalizeSearch(filters.q);
 
-  const conds = [gte(stockPurchases.purchaseDate, bounds.start), lte(stockPurchases.purchaseDate, bounds.end)];
+  const conds: SQL[] = [gte(stockPurchases.purchaseDate, bounds.start), lte(stockPurchases.purchaseDate, bounds.end)];
+  const purchaseShopCond = buildShopColCond(stockPurchases.shopId, scope);
+  if (purchaseShopCond) conds.push(purchaseShopCond);
   if (filters.supplierId) conds.push(eq(stockPurchases.supplierId, filters.supplierId));
   if (filters.purchaseStatus !== 'all') {
     conds.push(eq(stockPurchases.purchaseStatus, filters.purchaseStatus));
@@ -1750,6 +2026,9 @@ export async function getPurchaseReportData(
     db
       .select({
         id: stockPurchases.id,
+        shopId: stockPurchases.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         purchaseNumber: stockPurchases.purchaseNumber,
         supplierId: stockPurchases.supplierId,
         supplierName: sql<string>`coalesce(${suppliers.name}, ${stockPurchases.supplierName}, 'Unspecified Supplier')`,
@@ -1766,6 +2045,7 @@ export async function getPurchaseReportData(
         createdByName: users.fullName,
       })
       .from(stockPurchases)
+      .leftJoin(shops, eq(stockPurchases.shopId, shops.id))
       .leftJoin(suppliers, eq(stockPurchases.supplierId, suppliers.id))
       .innerJoin(users, eq(stockPurchases.createdBy, users.id))
       .where(and(...conds))
@@ -1795,7 +2075,7 @@ export async function getPurchaseReportData(
     })
     .filter((p) => {
       if (!search) return true;
-      const hay = `${p.purchaseNumber} ${p.supplierName} ${p.supplierInvoiceNumber || ''}`.toLowerCase();
+      const hay = `${p.purchaseNumber} ${p.supplierName} ${p.supplierInvoiceNumber || ''} ${p.shopName || ''}`.toLowerCase();
       return hay.includes(search);
     });
 
@@ -1813,9 +2093,14 @@ export async function getPurchaseReportData(
     : paginateArray(filtered, filters.page, filters.pageSize);
 
   return {
-    meta: buildMeta('purchases', 'Stock Purchases Report', filters, 'owner', [
-      'Stock purchases represent Inventory Asset acquisitions and are strictly separated from Operating Expenses.',
-    ]),
+    meta: buildMeta(
+      'purchases',
+      'Stock Purchases Report',
+      filters,
+      'owner',
+      ['Stock purchases represent Inventory Asset acquisitions and are strictly separated from Operating Expenses.'],
+      scope.shopId
+    ),
     summary: {
       purchaseCount: filtered.length,
       receivedCount: received.length,
@@ -1835,12 +2120,15 @@ export async function getPurchaseReportData(
 // ============================================================================
 export async function getExpenseReportData(
   filters: ReportFilterInput,
-  options: { paginationDisabled?: boolean } = {}
+  options: ReportScopeOptions = {}
 ) {
+  const scope = resolveReportScope(filters, options);
   const paidStatus =
     filters.paymentStatus === 'all' ? 'all' : (filters.paymentStatus as 'paid' | 'partial' | 'unpaid');
 
   const res = await listExpenses({
+    shopId: scope.shopId,
+    shopIds: scope.shopIds,
     q: filters.q,
     categoryId: filters.categoryId,
     status: 'posted',
@@ -1854,10 +2142,17 @@ export async function getExpenseReportData(
   });
 
   return {
-    meta: buildMeta('expenses', 'Operating Expenses Report', filters, 'owner', [
-      'Includes posted operating expenses only (drafts and reversed entries are excluded).',
-      'Inventory stock purchases are excluded from operating expenses.',
-    ]),
+    meta: buildMeta(
+      'expenses',
+      'Operating Expenses Report',
+      filters,
+      'owner',
+      [
+        'Includes posted operating expenses only (drafts and reversed entries are excluded).',
+        'Inventory stock purchases are excluded from operating expenses.',
+      ],
+      scope.shopId
+    ),
     summary: res.summary,
     categoryBreakdown: res.categoryBreakdown,
     expenses: res.expenses,
@@ -1870,7 +2165,7 @@ export async function getExpenseReportData(
 // ============================================================================
 export async function getPaymentCashReportData(
   filters: ReportFilterInput,
-  options: { paginationDisabled?: boolean } = {}
+  options: ReportScopeOptions = {}
 ) {
   const db = getRuntimeDb();
   const {
@@ -1884,8 +2179,15 @@ export async function getPaymentCashReportData(
     expenses,
     cashAccountMovements,
     chartOfAccounts,
+    shops,
   } = getRuntimeTables();
   const bounds = getDateRangeBounds(filters.preset, filters.start, filters.end);
+  const scope = resolveReportScope(filters, options);
+  const payShopCond = buildShopColCond(payments.shopId, scope);
+  const refundShopCond = buildShopColCond(refunds.shopId, scope);
+  const ppShopCond = buildShopColCond(purchasePayments.shopId, scope);
+  const epShopCond = buildShopColCond(expensePayments.shopId, scope);
+  const cmShopCond = buildShopColCond(cashAccountMovements.shopId, scope);
   const search = normalizeSearch(filters.q);
 
   const [
@@ -1897,11 +2199,20 @@ export async function getPaymentCashReportData(
     expensePayRows,
     cashMoveRows,
   ] = await Promise.all([
-    getCashBankOverview(),
-    getCashFlowReport({ preset: filters.preset, start: filters.start, end: filters.end }),
+    getCashBankOverview({ shopId: scope.shopId, shopIds: scope.shopIds }),
+    getCashFlowReport({
+      preset: filters.preset,
+      start: filters.start,
+      end: filters.end,
+      shopId: scope.shopId,
+      shopIds: scope.shopIds,
+    }),
     db
       .select({
         id: payments.id,
+        shopId: payments.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         refNumber: payments.paymentNumber,
         stream: sql<string>`'customer_payment'`,
         transactionType: payments.transactionType,
@@ -1915,18 +2226,23 @@ export async function getPaymentCashReportData(
         occurredAt: payments.receivedAt,
       })
       .from(payments)
+      .leftJoin(shops, eq(payments.shopId, shops.id))
       .leftJoin(customers, eq(payments.customerId, customers.id))
       .innerJoin(users, eq(payments.userId, users.id))
       .where(
         and(
           gte(payments.receivedAt, bounds.start),
           lte(payments.receivedAt, bounds.end),
+          payShopCond,
           inArray(payments.transactionType, ['sale_payment', 'partial_payment', 'payment_reversal'])
         )
       ),
     db
       .select({
         id: refunds.id,
+        shopId: refunds.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         refNumber: refunds.refundNumber,
         stream: sql<string>`'customer_refund'`,
         transactionType: refunds.status,
@@ -1940,18 +2256,23 @@ export async function getPaymentCashReportData(
         occurredAt: refunds.refundedAt,
       })
       .from(refunds)
+      .leftJoin(shops, eq(refunds.shopId, shops.id))
       .leftJoin(customers, eq(refunds.customerId, customers.id))
       .innerJoin(users, eq(refunds.processedByUserId, users.id))
       .where(
         and(
           gte(refunds.refundedAt, bounds.start),
           lte(refunds.refundedAt, bounds.end),
+          refundShopCond,
           ne(refunds.status, 'voided')
         )
       ),
     db
       .select({
         id: purchasePayments.id,
+        shopId: purchasePayments.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         refNumber: purchasePayments.paymentNumber,
         stream: sql<string>`'supplier_payment'`,
         transactionType: purchasePayments.entryType,
@@ -1965,12 +2286,16 @@ export async function getPaymentCashReportData(
         occurredAt: purchasePayments.paidAt,
       })
       .from(purchasePayments)
+      .leftJoin(shops, eq(purchasePayments.shopId, shops.id))
       .innerJoin(stockPurchases, eq(purchasePayments.purchaseId, stockPurchases.id))
       .innerJoin(users, eq(purchasePayments.recordedBy, users.id))
-      .where(and(gte(purchasePayments.paidAt, bounds.start), lte(purchasePayments.paidAt, bounds.end))),
+      .where(and(gte(purchasePayments.paidAt, bounds.start), lte(purchasePayments.paidAt, bounds.end), ppShopCond)),
     db
       .select({
         id: expensePayments.id,
+        shopId: expensePayments.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         refNumber: expensePayments.paymentNumber,
         stream: sql<string>`'expense_payment'`,
         transactionType: expensePayments.entryType,
@@ -1984,12 +2309,16 @@ export async function getPaymentCashReportData(
         occurredAt: expensePayments.paidAt,
       })
       .from(expensePayments)
+      .leftJoin(shops, eq(expensePayments.shopId, shops.id))
       .innerJoin(expenses, eq(expensePayments.expenseId, expenses.id))
       .innerJoin(users, eq(expensePayments.recordedBy, users.id))
-      .where(and(gte(expensePayments.paidAt, bounds.start), lte(expensePayments.paidAt, bounds.end))),
+      .where(and(gte(expensePayments.paidAt, bounds.start), lte(expensePayments.paidAt, bounds.end), epShopCond)),
     db
       .select({
         id: cashAccountMovements.id,
+        shopId: cashAccountMovements.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         refNumber: cashAccountMovements.movementNumber,
         stream: cashAccountMovements.movementType,
         transactionType: cashAccountMovements.movementType,
@@ -2003,13 +2332,17 @@ export async function getPaymentCashReportData(
         occurredAt: cashAccountMovements.movementDate,
       })
       .from(cashAccountMovements)
+      .leftJoin(shops, eq(cashAccountMovements.shopId, shops.id))
       .innerJoin(chartOfAccounts, eq(cashAccountMovements.accountId, chartOfAccounts.id))
       .innerJoin(users, eq(cashAccountMovements.createdBy, users.id))
-      .where(and(gte(cashAccountMovements.movementDate, bounds.start), lte(cashAccountMovements.movementDate, bounds.end))),
+      .where(and(gte(cashAccountMovements.movementDate, bounds.start), lte(cashAccountMovements.movementDate, bounds.end), cmShopCond)),
   ]);
 
   type UnifiedCashEntry = {
     rowKey: string;
+    shopId: number | null;
+    shopCode: string | null;
+    shopName: string | null;
     refNumber: string;
     stream: string;
     direction: 'inflow' | 'outflow' | 'non_cash';
@@ -2029,6 +2362,9 @@ export async function getPaymentCashReportData(
     const isRev = r.transactionType === 'payment_reversal' || r.entryType === 'reversal';
     unified.push({
       rowKey: `pay-${r.id}`,
+      shopId: r.shopId ?? null,
+      shopCode: r.shopCode ?? null,
+      shopName: r.shopName ?? null,
       refNumber: r.refNumber,
       stream: isRev ? 'Customer Payment Reversal' : 'Customer Payment Collection',
       direction: isRev ? 'outflow' : 'inflow',
@@ -2047,6 +2383,9 @@ export async function getPaymentCashReportData(
     const isNonCash = r.paymentMethod === 'store_credit' || r.paymentMethod === 'balance_adjustment';
     unified.push({
       rowKey: `ref-${r.id}`,
+      shopId: r.shopId ?? null,
+      shopCode: r.shopCode ?? null,
+      shopName: r.shopName ?? null,
       refNumber: r.refNumber,
       stream: isNonCash ? `Customer Credit/Adj (${r.paymentMethod})` : 'Customer Refund Paid',
       direction: isNonCash ? 'non_cash' : 'outflow',
@@ -2065,6 +2404,9 @@ export async function getPaymentCashReportData(
     const isRev = r.entryType === 'reversal';
     unified.push({
       rowKey: `ppay-${r.id}`,
+      shopId: r.shopId ?? null,
+      shopCode: r.shopCode ?? null,
+      shopName: r.shopName ?? null,
       refNumber: r.refNumber,
       stream: isRev ? 'Supplier Payment Reversal' : 'Supplier Purchase Payment',
       direction: isRev ? 'inflow' : 'outflow',
@@ -2083,6 +2425,9 @@ export async function getPaymentCashReportData(
     const isRev = r.entryType === 'reversal';
     unified.push({
       rowKey: `epay-${r.id}`,
+      shopId: r.shopId ?? null,
+      shopCode: r.shopCode ?? null,
+      shopName: r.shopName ?? null,
       refNumber: r.refNumber,
       stream: isRev ? 'Expense Payment Reversal' : 'Operating Expense Payment',
       direction: isRev ? 'inflow' : 'outflow',
@@ -2101,6 +2446,9 @@ export async function getPaymentCashReportData(
     const isIn = r.entryType === 'inflow';
     unified.push({
       rowKey: `cm-${r.id}`,
+      shopId: r.shopId ?? null,
+      shopCode: r.shopCode ?? null,
+      shopName: r.shopName ?? null,
       refNumber: r.refNumber,
       stream: `Treasury (${r.stream.replace(/_/g, ' ')})`,
       direction: isIn ? 'inflow' : 'outflow',
@@ -2121,7 +2469,7 @@ export async function getPaymentCashReportData(
         if (u.paymentMethod.toLowerCase() !== filters.paymentMethod.toLowerCase()) return false;
       }
       if (search) {
-        const hay = `${u.refNumber} ${u.stream} ${u.paymentMethod} ${u.counterparty} ${u.recordedByName} ${u.referenceNumber || ''}`.toLowerCase();
+        const hay = `${u.refNumber} ${u.stream} ${u.paymentMethod} ${u.counterparty} ${u.recordedByName} ${u.shopName || ''} ${u.referenceNumber || ''}`.toLowerCase();
         if (!hay.includes(search)) return false;
       }
       return true;
@@ -2165,10 +2513,17 @@ export async function getPaymentCashReportData(
     Math.abs(Math.min(0, cashFlow.summary.otherCashAdjustmentsNetPaisa));
 
   return {
-    meta: buildMeta('payments', 'Payments & Cash Movement Report', filters, 'owner', [
-      cashOverview.bookBalanceDisclaimer,
-      'Store credit and balance-adjustment refunds are labeled non-cash so actual cash/bank outflows remain accurate.',
-    ]),
+    meta: buildMeta(
+      'payments',
+      'Payments & Cash Movement Report',
+      filters,
+      'owner',
+      [
+        cashOverview.bookBalanceDisclaimer,
+        'Store credit and balance-adjustment refunds are labeled non-cash so actual cash/bank outflows remain accurate.',
+      ],
+      scope.shopId
+    ),
     bookBalanceDisclaimer: cashOverview.bookBalanceDisclaimer,
     accounts: cashOverview.accounts,
     totalCashPositionPaisa: cashOverview.totalCashPositionPaisa,
@@ -2196,9 +2551,10 @@ function bucketForAgeDays(ageDays: number): '0-7d' | '8-30d' | '31-60d' | '61-90
 
 export async function getReceivablesAgingReportData(
   filters: ReportFilterInput,
-  options: { paginationDisabled?: boolean } = {}
+  options: ReportScopeOptions = {}
 ) {
-  const report = await getCustomerReceivablesReport();
+  const scope = resolveReportScope(filters, options);
+  const report = await getCustomerReceivablesReport({ shopId: scope.shopId, shopIds: scope.shopIds });
   const search = normalizeSearch(filters.q);
 
   const agingTotals = { '0-7d': 0, '8-30d': 0, '31-60d': 0, '61-90d': 0, '90+d': 0 };
@@ -2206,7 +2562,7 @@ export async function getReceivablesAgingReportData(
     .filter((o) => {
       if (filters.customerId && o.customerId !== filters.customerId) return false;
       if (search) {
-        const hay = `${o.orderNumber} ${o.invoiceNumber} ${o.customerName} ${o.customerPhone || ''} ${o.sellerName}`.toLowerCase();
+        const hay = `${o.orderNumber} ${o.invoiceNumber} ${o.customerName} ${o.customerPhone || ''} ${o.sellerName} ${o.shopName || ''}`.toLowerCase();
         if (!hay.includes(search)) return false;
       }
       return true;
@@ -2257,9 +2613,14 @@ export async function getReceivablesAgingReportData(
     : paginateArray(mappedOrders, filters.page, filters.pageSize);
 
   return {
-    meta: buildMeta('receivables', 'Customer Receivables Aging Report', filters, 'owner', [
-      'Aged from original sale/invoice date (PKT) because separate credit-term due dates are not stored on invoices.',
-    ]),
+    meta: buildMeta(
+      'receivables',
+      'Customer Receivables Aging Report',
+      filters,
+      'owner',
+      ['Aged from original sale/invoice date (PKT) because separate credit-term due dates are not stored on invoices.'],
+      scope.shopId
+    ),
     summary: {
       totalReceivablesPaisa: mappedOrders.reduce((s, o) => s + o.balanceDuePaisa, 0),
       unpaidOrdersCount: mappedOrders.length,
@@ -2274,9 +2635,10 @@ export async function getReceivablesAgingReportData(
 
 export async function getPayablesAgingReportData(
   filters: ReportFilterInput,
-  options: { paginationDisabled?: boolean } = {}
+  options: ReportScopeOptions = {}
 ) {
-  const report = await getSupplierPayablesReport();
+  const scope = resolveReportScope(filters, options);
+  const report = await getSupplierPayablesReport({ shopId: scope.shopId, shopIds: scope.shopIds });
   const search = normalizeSearch(filters.q);
 
   const agingTotals = { '0-7d': 0, '8-30d': 0, '31-60d': 0, '61-90d': 0, '90+d': 0 };
@@ -2284,7 +2646,7 @@ export async function getPayablesAgingReportData(
     .filter((p) => {
       if (filters.supplierId && p.supplierId !== filters.supplierId) return false;
       if (search) {
-        const hay = `${p.purchaseNumber} ${p.supplierName} ${p.supplierInvoiceNumber || ''}`.toLowerCase();
+        const hay = `${p.purchaseNumber} ${p.supplierName} ${p.supplierInvoiceNumber || ''} ${p.shopName || ''}`.toLowerCase();
         if (!hay.includes(search)) return false;
       }
       return true;
@@ -2306,9 +2668,14 @@ export async function getPayablesAgingReportData(
     : paginateArray(mappedPurchases, filters.page, filters.pageSize);
 
   return {
-    meta: buildMeta('payables', 'Supplier Payables Aging Report', filters, 'owner', [
-      'Aged from supplier purchase date (PKT) because separate supplier due dates are not stored.',
-    ]),
+    meta: buildMeta(
+      'payables',
+      'Supplier Payables Aging Report',
+      filters,
+      'owner',
+      ['Aged from supplier purchase date (PKT) because separate supplier due dates are not stored.'],
+      scope.shopId
+    ),
     summary: {
       totalPayablesPaisa: mappedPurchases.reduce((s, p) => s + p.amountDuePaisa, 0),
       unpaidPurchasesCount: mappedPurchases.length,

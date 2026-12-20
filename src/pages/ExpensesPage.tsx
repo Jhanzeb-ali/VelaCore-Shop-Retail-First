@@ -16,6 +16,9 @@ import {
 } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatDateTimeKarachi, formatPKR, makeIdempotencyKey } from '../lib/format.ts';
+import { useAuth } from '../context/AuthContext.tsx';
+import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
+import { OwnerPasswordConfirmModal } from '../components/OwnerPasswordConfirmModal.tsx';
 import { DatePresetSelector, type AnalyticsPreset } from '../components/AnalyticsControls.tsx';
 import { InlineLoader, TableRowsSkeleton } from '../components/Loaders.tsx';
 
@@ -143,6 +146,10 @@ function toKarachiTodayYmd() {
 }
 
 export const ExpensesPage: React.FC = () => {
+  const { user } = useAuth();
+  const isOwner = user?.role === 'owner';
+  const { overrideShopId, setOverrideShopId, shopHeaders, needsSelection } = useTargetWriteShop();
+
   const [data, setData] = useState<ExpenseListResponse | null>(null);
   const [categories, setCategories] = useState<ExpenseCategory[]>([]);
   const [expenseAccounts, setExpenseAccounts] = useState<CoaAccount[]>([]);
@@ -188,6 +195,7 @@ export const ExpensesPage: React.FC = () => {
 
   const [reverseModalExpense, setReverseModalExpense] = useState<ExpenseRow | null>(null);
   const [reverseReason, setReverseReason] = useState('');
+  const [confirmReverseAuthExpense, setConfirmReverseAuthExpense] = useState<ExpenseRow | null>(null);
 
   const [categoriesModalOpen, setCategoriesModalOpen] = useState(false);
   const [newCatName, setNewCatName] = useState('');
@@ -202,7 +210,9 @@ export const ExpensesPage: React.FC = () => {
   const loadMetadata = useCallback(async () => {
     const [catRes, coaRes] = await Promise.all([
       apiFetch<{ categories: ExpenseCategory[] }>('/api/expense-categories?includeArchived=true'),
-      apiFetch<{ accounts: CoaAccount[] }>('/api/accounting/accounts'),
+      isOwner
+        ? apiFetch<{ accounts: CoaAccount[] }>('/api/accounting/accounts')
+        : Promise.resolve({ accounts: [] as CoaAccount[] }),
     ]);
     setCategories(catRes.categories);
     const activeExpCats = catRes.categories.filter((c) => c.status === 'active');
@@ -214,7 +224,7 @@ export const ExpensesPage: React.FC = () => {
     if (activeExpCoa.length > 0) {
       setNewCatAccountId((prev) => prev || String(activeExpCoa[0].id));
     }
-  }, []);
+  }, [isOwner]);
 
   const loadExpenses = useCallback(async () => {
     if (filterPreset === 'custom' && (!customStart || !customEnd)) return;
@@ -281,13 +291,19 @@ export const ExpensesPage: React.FC = () => {
       setError('Supported attachments: JPEG, PNG, WebP, or PDF.');
       return;
     }
-    setUploadingAttachment(true);
+      if (needsSelection) {
+        setError('Select a branch above before uploading an attachment.');
+        e.target.value = '';
+        return;
+      }
+      setUploadingAttachment(true);
     try {
       const dataBase64 = await readFileAsBase64(file);
       const res = await apiFetch<{
         attachment: { url: string; storageKey: string };
       }>('/api/expenses/attachments', {
         method: 'POST',
+        ...(shopHeaders ? { headers: shopHeaders } : {}),
         body: JSON.stringify({
           fileName: file.name,
           mimeType: file.type,
@@ -309,6 +325,10 @@ export const ExpensesPage: React.FC = () => {
 
   const handleSaveExpense = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!editingDraftId && needsSelection) {
+      setError('Select an active shop branch before recording an expense.');
+      return;
+    }
     setError(null);
     setBanner(null);
     setSubmitting(true);
@@ -350,6 +370,7 @@ export const ExpensesPage: React.FC = () => {
 
         await apiFetch('/api/expenses', {
           method: 'POST',
+          ...(shopHeaders ? { headers: shopHeaders } : {}),
           body: JSON.stringify({
             categoryId: Number(categoryId),
             description,
@@ -459,35 +480,46 @@ export const ExpensesPage: React.FC = () => {
     }
   };
 
-  const handleReverseExpense = async (e: React.FormEvent) => {
+  const handleReverseExpense = (e: React.FormEvent) => {
     e.preventDefault();
     if (!reverseModalExpense) return;
-    setError(null);
-    setSubmitting(true);
-    try {
-      await apiFetch(`/api/expenses/${reverseModalExpense.id}/reverse`, {
-        method: 'POST',
-        body: JSON.stringify({ reason: reverseReason.trim() }),
-      });
-      setBanner(`Expense ${reverseModalExpense.expenseNumber} reversed with offsetting ledger entries.`);
-      const targetId = reverseModalExpense.id;
-      setReverseModalExpense(null);
-      setReverseReason('');
-      await Promise.all([loadExpenses(), loadMetadata()]);
-      if (detail?.expense.id === targetId) await openDetail(targetId);
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to reverse expense');
-    } finally {
-      setSubmitting(false);
+    if (reverseReason.trim().length < 3) {
+      setError('Enter a reversal reason (at least 3 characters).');
+      return;
     }
+    const target = reverseModalExpense;
+    setReverseModalExpense(null);
+    setConfirmReverseAuthExpense(target);
+  };
+
+  const executeAuthorizedReverseExpense = async (confirmationToken: string) => {
+    if (!confirmReverseAuthExpense) return;
+    setError(null);
+    const targetId = confirmReverseAuthExpense.id;
+    const targetNum = confirmReverseAuthExpense.expenseNumber;
+    await apiFetch(`/api/expenses/${targetId}/reverse`, {
+      method: 'POST',
+      headers: { 'X-Owner-Action-Token': confirmationToken },
+      body: JSON.stringify({ reason: reverseReason.trim() }),
+    });
+    setBanner(`Expense ${targetNum} reversed with offsetting ledger entries.`);
+    setConfirmReverseAuthExpense(null);
+    setReverseReason('');
+    await Promise.all([loadExpenses(), loadMetadata()]);
+    if (detail?.expense.id === targetId) await openDetail(targetId);
   };
 
   const handleCreateCategory = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (needsSelection) {
+      setError('Select an active shop branch before creating an expense category.');
+      return;
+    }
     setError(null);
     try {
       await apiFetch('/api/expense-categories', {
         method: 'POST',
+        ...(shopHeaders ? { headers: shopHeaders } : {}),
         body: JSON.stringify({
           name: newCatName.trim(),
           accountId: Number(newCatAccountId),
@@ -541,36 +573,38 @@ export const ExpensesPage: React.FC = () => {
             Operating expenses are posted to Double-Entry Chart of Accounts. Stock purchases are tracked separately under Inventory Assets (1200).
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setCategoriesModalOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-          >
-            <FolderPlus className="h-3.5 w-3.5" />
-            Manage Categories
-          </button>
-          <button
-            type="button"
-            onClick={() =>
-              void apiDownload(`/api/accounting/export/expenses?${exportUrlQuery()}`, `velacore-expenses-${filterPreset}.csv`)
-            }
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-          >
-            <Download className="h-3.5 w-3.5" />
-            Export CSV
-          </button>
-          <button
-            type="button"
-            onClick={() =>
-              void apiDownload(`/api/accounting/reports/expenses/pdf?${exportUrlQuery()}`, `velacore-expenses-${filterPreset}.pdf`)
-            }
-            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
-          >
-            <FileText className="h-3.5 w-3.5" />
-            PDF Report
-          </button>
-        </div>
+        {isOwner && (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setCategoriesModalOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <FolderPlus className="h-3.5 w-3.5" />
+              Manage Categories
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                void apiDownload(`/api/accounting/export/expenses?${exportUrlQuery()}`, `velacore-expenses-${filterPreset}.csv`)
+              }
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Export CSV
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                void apiDownload(`/api/accounting/reports/expenses/pdf?${exportUrlQuery()}`, `velacore-expenses-${filterPreset}.pdf`)
+              }
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
+            >
+              <FileText className="h-3.5 w-3.5" />
+              PDF Report
+            </button>
+          </div>
+        )}
       </div>
 
       {banner && (
@@ -661,6 +695,15 @@ export const ExpensesPage: React.FC = () => {
               </button>
             )}
           </div>
+
+          {!editingDraftId && (
+            <TargetShopBanner
+              label="Expense Branch"
+              compact
+              overrideShopId={overrideShopId}
+              setOverrideShopId={setOverrideShopId}
+            />
+          )}
 
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">Category</label>
@@ -854,11 +897,13 @@ export const ExpensesPage: React.FC = () => {
 
           <button
             type="submit"
-            disabled={submitting || uploadingAttachment}
+            disabled={submitting || uploadingAttachment || (!editingDraftId && needsSelection)}
             className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-blue-700 py-2.5 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-50"
           >
             <Plus className="h-4 w-4" />
-            {submitting
+            {!editingDraftId && needsSelection
+              ? 'Select Branch Above'
+              : submitting
               ? 'Saving...'
               : editingDraftId
               ? 'Update Draft Expense'
@@ -1104,7 +1149,7 @@ export const ExpensesPage: React.FC = () => {
                                 <Wallet className="h-3.5 w-3.5" />
                               </button>
                             )}
-                            {row.status === 'posted' && (
+                            {isOwner && row.status === 'posted' && (
                               <button
                                 type="button"
                                 onClick={() => {
@@ -1440,15 +1485,27 @@ export const ExpensesPage: React.FC = () => {
               </button>
               <button
                 type="submit"
-                disabled={submitting}
-                className="rounded-lg bg-rose-700 px-4 py-2 text-xs font-medium text-white hover:bg-rose-800 disabled:opacity-50"
+                className="rounded-lg bg-rose-700 px-4 py-2 text-xs font-medium text-white hover:bg-rose-800"
               >
-                {submitting ? 'Reversing...' : 'Confirm Reversal'}
+                Continue to Password Verification
               </button>
             </div>
           </form>
         </div>
       )}
+
+      <OwnerPasswordConfirmModal
+        open={Boolean(confirmReverseAuthExpense)}
+        title={`Authorize Expense Reversal ${confirmReverseAuthExpense?.expenseNumber || ''}`}
+        description="Reversing a posted operating expense creates offsetting double-entry journal lines and restores cash/bank balances."
+        actionLabel="Reverse Expense"
+        danger
+        actionType="void"
+        entityType="expense"
+        entityId={confirmReverseAuthExpense?.id ?? null}
+        onConfirm={executeAuthorizedReverseExpense}
+        onClose={() => setConfirmReverseAuthExpense(null)}
+      />
 
       {/* Expense Categories Manager Modal */}
       {categoriesModalOpen && (

@@ -11,6 +11,7 @@ import {
   handleApiError,
   jsonOk,
   parseJsonWithSchema,
+  resolveRouteShopScope,
 } from '../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -25,7 +26,11 @@ export async function GET(req: NextRequest) {
     });
     if (!auth.ok) return auth.response;
 
-    const accounts = await listChartOfAccounts();
+    const scope = await resolveRouteShopScope(req, auth.auth);
+    const accounts = await listChartOfAccounts({
+      shopId: scope.shopId,
+      shopIds: scope.shopIds,
+    });
     return jsonOk({ success: true, accounts });
   } catch (error) {
     return handleApiError('Next.js GET /api/accounting/accounts error:', error, {

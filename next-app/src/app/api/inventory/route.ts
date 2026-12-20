@@ -6,6 +6,7 @@ import {
   handleApiError,
   jsonOk,
   parseQueryWithSchema,
+  resolveRouteShopScope,
 } from '../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -19,6 +20,8 @@ export async function GET(req: NextRequest) {
     });
     if (!auth.ok) return auth.response;
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
+
     const parsed = parseQueryWithSchema(req, listInventoryQuerySchema, {
       fallbackMessage: 'Invalid query',
     });
@@ -27,6 +30,8 @@ export async function GET(req: NextRequest) {
     const result = await listInventory({
       ...parsed.data,
       role: auth.auth.user.role,
+      shopId: scope.mode === 'single' ? scope.shopId : null,
+      shopIds: scope.mode === 'all' ? scope.shopIds : null,
     });
 
     return jsonOk({

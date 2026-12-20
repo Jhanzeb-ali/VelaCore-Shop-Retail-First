@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gte, inArray, lte, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, isNull, lte, or, sql, type SQL } from 'drizzle-orm';
 import {
   getRuntimeDb,
   getRuntimeTables,
@@ -27,19 +27,179 @@ import { isValidStorageKey } from './r2-storage.service.ts';
 export interface ExpenseActor {
   id: number;
   role: string;
+  shopId?: number | null;
 }
 
-export async function listExpenseCategories(includeArchived = false) {
+async function resolveExpenseWriteShopId(
+  actor: ExpenseActor,
+  requestedShopId: number | null | undefined,
+  entityType: string,
+  entityId: string | number,
+  ipAddress?: string | null
+) {
+  if (actor.role === 'seller') {
+    if (!actor.shopId || actor.shopId <= 0) {
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'SHOP_NOT_ASSIGNED',
+        error: 'No active shop is assigned to this shopkeeper account. Contact the owner.',
+      };
+    }
+    if (
+      requestedShopId !== undefined &&
+      requestedShopId !== null &&
+      requestedShopId !== actor.shopId
+    ) {
+      await writeAuditLog({
+        shopId: actor.shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType,
+        entityId,
+        newValues: { requestedShopId, actorShopId: actor.shopId },
+        ipAddress: ipAddress || null,
+      }).catch(() => {});
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'CROSS_SHOP_ACCESS_DENIED',
+        error: 'Access denied: Shopkeepers can only manage expenses for their assigned shop.',
+      };
+    }
+    return { ok: true as const, shopId: actor.shopId };
+  }
+
+  const targetShopId = requestedShopId ?? actor.shopId ?? null;
+  if (!targetShopId || targetShopId <= 0) {
+    return {
+      ok: false as const,
+      status: 400,
+      code: 'SHOP_REQUIRED_FOR_WRITE',
+      error: 'Please select a specific active shop before recording an expense.',
+    };
+  }
+  return { ok: true as const, shopId: targetShopId };
+}
+
+async function assertExpenseActiveShop(
+  actor: ExpenseActor,
+  shopId: number,
+  exec: Pick<RuntimeDb, 'select'> = getRuntimeDb()
+) {
+  const { shops } = getRuntimeTables();
+  const [shopRow] = await exec
+    .select({ id: shops.id, name: shops.name, status: shops.status })
+    .from(shops)
+    .where(eq(shops.id, shopId))
+    .limit(1);
+
+  if (!shopRow) {
+    return {
+      ok: false as const,
+      status: 404,
+      code: 'SHOP_NOT_FOUND',
+      error: `Shop #${shopId} was not found`,
+    };
+  }
+  if (shopRow.status !== 'active') {
+    return {
+      ok: false as const,
+      status: actor.role === 'seller' ? 403 : 400,
+      code: actor.role === 'seller' ? 'ASSIGNED_SHOP_INACTIVE' : 'SHOP_NOT_ACTIVE',
+      error: `Shop "${shopRow.name}" is ${shopRow.status}. Activate it before modifying expenses.`,
+    };
+  }
+  return { ok: true as const, shop: shopRow };
+}
+
+async function assertExpenseRecordAccess(
+  actor: ExpenseActor,
+  recordShopId: number,
+  requestedShopId: number | null | undefined,
+  entityType: string,
+  entityId: string | number,
+  ipAddress?: string | null
+) {
+  if (actor.role === 'seller') {
+    if (!actor.shopId || actor.shopId <= 0) {
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'SHOP_NOT_ASSIGNED',
+        error: 'No active shop is assigned to this shopkeeper account. Contact the owner.',
+      };
+    }
+    if (recordShopId !== actor.shopId || (requestedShopId && requestedShopId !== actor.shopId)) {
+      await writeAuditLog({
+        shopId: actor.shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType,
+        entityId,
+        newValues: {
+          recordShopId,
+          requestedShopId: requestedShopId ?? null,
+          actorShopId: actor.shopId,
+        },
+        ipAddress: ipAddress || null,
+      }).catch(() => {});
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'CROSS_SHOP_ACCESS_DENIED',
+        error: 'Access denied: This expense belongs to another shop.',
+      };
+    }
+  } else if (requestedShopId && requestedShopId > 0 && recordShopId !== requestedShopId) {
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'CROSS_SHOP_ACCESS_DENIED',
+      error: `Expense belongs to Shop #${recordShopId}, outside selected Shop #${requestedShopId}.`,
+    };
+  }
+  return { ok: true as const };
+}
+
+export async function listExpenseCategories(
+  includeArchived = false,
+  scope?: { shopId?: number | null; shopIds?: number[] | null }
+) {
   const db = getRuntimeDb();
   const { chartOfAccounts, expenseCategories, expenses } = getRuntimeTables();
   await ensureAccountingDefaults();
 
-  const whereClause = includeArchived ? undefined : eq(expenseCategories.status, 'active');
+  const catConds: SQL[] = [];
+  if (!includeArchived) {
+    catConds.push(eq(expenseCategories.status, 'active'));
+  }
+  if (scope?.shopId && scope.shopId > 0) {
+    catConds.push(or(isNull(expenseCategories.shopId), eq(expenseCategories.shopId, scope.shopId))!);
+  } else if (scope?.shopIds && scope.shopIds.length > 0) {
+    catConds.push(
+      or(isNull(expenseCategories.shopId), inArray(expenseCategories.shopId, scope.shopIds))!
+    );
+  }
+  const whereClause = catConds.length > 0 ? and(...catConds) : undefined;
+
+  const usageConds: SQL[] = [];
+  if (scope?.shopId && scope.shopId > 0) {
+    usageConds.push(eq(expenses.shopId, scope.shopId));
+  } else if (scope?.shopIds && scope.shopIds.length > 0) {
+    usageConds.push(inArray(expenses.shopId, scope.shopIds));
+  }
+  const usageWhere = usageConds.length > 0 ? and(...usageConds) : undefined;
 
   const [rows, usageRows] = await Promise.all([
     db
       .select({
         id: expenseCategories.id,
+        shopId: expenseCategories.shopId,
         name: expenseCategories.name,
         normalizedName: expenseCategories.normalizedName,
         accountId: expenseCategories.accountId,
@@ -65,6 +225,7 @@ export async function listExpenseCategories(includeArchived = false) {
         ),
       })
       .from(expenses)
+      .where(usageWhere)
       .groupBy(expenses.categoryId),
   ]);
 
@@ -85,6 +246,7 @@ export async function listExpenseCategories(includeArchived = false) {
 export async function createExpenseCategory(
   actor: ExpenseActor,
   input: {
+    shopId?: number | null;
     name: string;
     accountId: number;
     description?: string | null;
@@ -95,12 +257,43 @@ export async function createExpenseCategory(
   const { chartOfAccounts, expenseCategories } = getRuntimeTables();
   await ensureAccountingDefaults();
 
+  let targetShopId: number | null = null;
+  if (actor.role === 'seller') {
+    const scopeRes = await resolveExpenseWriteShopId(
+      actor,
+      input.shopId,
+      'expense_category',
+      'new',
+      ipAddress
+    );
+    if (!scopeRes.ok) return scopeRes;
+    const shopCheck = await assertExpenseActiveShop(actor, scopeRes.shopId, db);
+    if (!shopCheck.ok) return shopCheck;
+    targetShopId = scopeRes.shopId;
+  } else {
+    targetShopId = input.shopId ?? actor.shopId ?? null;
+    if (targetShopId !== null && targetShopId > 0) {
+      const shopCheck = await assertExpenseActiveShop(actor, targetShopId, db);
+      if (!shopCheck.ok) return shopCheck;
+    } else {
+      targetShopId = null;
+    }
+  }
+
   const norm = normalizeNameKey(input.name);
+  const dupCond =
+    targetShopId === null
+      ? and(isNull(expenseCategories.shopId), eq(expenseCategories.normalizedName, norm))
+      : and(
+          or(isNull(expenseCategories.shopId), eq(expenseCategories.shopId, targetShopId)),
+          eq(expenseCategories.normalizedName, norm)
+        );
+
   const [dup, accRows] = await Promise.all([
     db
       .select({ id: expenseCategories.id, name: expenseCategories.name })
       .from(expenseCategories)
-      .where(eq(expenseCategories.normalizedName, norm))
+      .where(dupCond)
       .limit(1),
     db.select().from(chartOfAccounts).where(eq(chartOfAccounts.id, input.accountId)).limit(1),
   ]);
@@ -127,6 +320,7 @@ export async function createExpenseCategory(
   const [created] = await db
     .insert(expenseCategories)
     .values({
+      shopId: targetShopId,
       name: input.name.trim(),
       normalizedName: norm,
       accountId: acc.id,
@@ -137,6 +331,7 @@ export async function createExpenseCategory(
     .returning();
 
   await writeAuditLog({
+    shopId: targetShopId,
     userId: actor.id,
     userRole: actor.role,
     action: 'EXPENSE_CATEGORY_CREATED',
@@ -153,6 +348,7 @@ export async function updateExpenseCategory(
   actor: ExpenseActor,
   id: number,
   input: {
+    shopId?: number | null;
     name?: string;
     accountId?: number;
     description?: string | null;
@@ -174,6 +370,53 @@ export async function updateExpenseCategory(
     return { ok: false as const, status: 404, code: 'NOT_FOUND', error: 'Expense category not found' };
   }
   const existing = existingRows[0];
+
+  if (actor.role === 'seller') {
+    if (!actor.shopId || actor.shopId <= 0) {
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'SHOP_NOT_ASSIGNED',
+        error: 'No active shop is assigned to this shopkeeper account.',
+      };
+    }
+    if (existing.shopId === null || Number(existing.shopId) !== actor.shopId) {
+      await writeAuditLog({
+        shopId: actor.shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'expense_category',
+        entityId: id,
+        newValues: { categoryShopId: existing.shopId, actorShopId: actor.shopId },
+        ipAddress: ipAddress || null,
+      }).catch(() => {});
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'CROSS_SHOP_ACCESS_DENIED',
+        error: 'Access denied: Shopkeepers can only modify custom categories created for their assigned shop.',
+      };
+    }
+  } else if (
+    input.shopId !== undefined &&
+    input.shopId !== null &&
+    existing.shopId !== null &&
+    Number(existing.shopId) !== input.shopId
+  ) {
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'CROSS_SHOP_ACCESS_DENIED',
+      error: `Category belongs to Shop #${existing.shopId}, outside selected Shop #${input.shopId}.`,
+    };
+  }
+
+  if (existing.shopId !== null) {
+    const shopCheck = await assertExpenseActiveShop(actor, Number(existing.shopId), db);
+    if (!shopCheck.ok) return shopCheck;
+  }
 
   if (existing.normalizedName === 'other' && input.status === 'archived') {
     return {
@@ -207,10 +450,17 @@ export async function updateExpenseCategory(
   if (input.name !== undefined) {
     const norm = normalizeNameKey(input.name);
     if (norm !== existing.normalizedName) {
+      const dupCond =
+        existing.shopId === null
+          ? and(isNull(expenseCategories.shopId), eq(expenseCategories.normalizedName, norm))
+          : and(
+              or(isNull(expenseCategories.shopId), eq(expenseCategories.shopId, existing.shopId)),
+              eq(expenseCategories.normalizedName, norm)
+            );
       const dup = await db
         .select({ id: expenseCategories.id })
         .from(expenseCategories)
-        .where(eq(expenseCategories.normalizedName, norm))
+        .where(dupCond)
         .limit(1);
       if (dup.length > 0) {
         return {
@@ -240,6 +490,7 @@ export async function updateExpenseCategory(
     .returning();
 
   await writeAuditLog({
+    shopId: existing.shopId ?? null,
     userId: actor.id,
     userRole: actor.role,
     action: 'EXPENSE_CATEGORY_UPDATED',
@@ -264,12 +515,19 @@ export async function listExpenses(query: {
   end?: string;
   page: number;
   pageSize: number;
+  shopId?: number | null;
+  shopIds?: number[] | null;
 }) {
   const db = getRuntimeDb();
-  const { chartOfAccounts, expenseCategories, expenses, users } = getRuntimeTables();
+  const { chartOfAccounts, expenseCategories, expenses, shops, users } = getRuntimeTables();
   await ensureAccountingDefaults();
 
   const conds: SQL[] = [];
+  if (query.shopId && query.shopId > 0) {
+    conds.push(eq(expenses.shopId, query.shopId));
+  } else if (query.shopIds && query.shopIds.length > 0) {
+    conds.push(inArray(expenses.shopId, query.shopIds));
+  }
   if (query.categoryId) {
     conds.push(eq(expenses.categoryId, query.categoryId));
   }
@@ -353,6 +611,9 @@ export async function listExpenses(query: {
     db
       .select({
         id: expenses.id,
+        shopId: expenses.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         expenseNumber: expenses.expenseNumber,
         categoryId: expenses.categoryId,
         category: expenses.category,
@@ -379,6 +640,7 @@ export async function listExpenses(query: {
         updatedAt: expenses.updatedAt,
       })
       .from(expenses)
+      .leftJoin(shops, eq(expenses.shopId, shops.id))
       .leftJoin(expenseCategories, eq(expenses.categoryId, expenseCategories.id))
       .leftJoin(chartOfAccounts, eq(expenses.accountId, chartOfAccounts.id))
       .leftJoin(users, eq(expenses.createdBy, users.id))
@@ -425,7 +687,10 @@ export async function listExpenses(query: {
   };
 }
 
-export async function getExpenseDetail(id: number) {
+export async function getExpenseDetail(
+  id: number,
+  scope?: { actor?: ExpenseActor; shopId?: number | null; ipAddress?: string | null }
+) {
   const db = getRuntimeDb();
   const {
     chartOfAccounts,
@@ -434,6 +699,7 @@ export async function getExpenseDetail(id: number) {
     expenses,
     journalEntries,
     journalEntryLines,
+    shops,
     users,
   } = getRuntimeTables();
   await ensureAccountingDefaults();
@@ -441,6 +707,9 @@ export async function getExpenseDetail(id: number) {
   const rows = await db
     .select({
       id: expenses.id,
+      shopId: expenses.shopId,
+      shopCode: shops.code,
+      shopName: shops.name,
       expenseNumber: expenses.expenseNumber,
       categoryId: expenses.categoryId,
       category: expenses.category,
@@ -469,6 +738,7 @@ export async function getExpenseDetail(id: number) {
       updatedAt: expenses.updatedAt,
     })
     .from(expenses)
+    .leftJoin(shops, eq(expenses.shopId, shops.id))
     .leftJoin(expenseCategories, eq(expenses.categoryId, expenseCategories.id))
     .leftJoin(chartOfAccounts, eq(expenses.accountId, chartOfAccounts.id))
     .leftJoin(users, eq(expenses.createdBy, users.id))
@@ -480,6 +750,25 @@ export async function getExpenseDetail(id: number) {
   }
 
   const exp = rows[0];
+  if (scope?.actor) {
+    const access = await assertExpenseRecordAccess(
+      scope.actor,
+      Number(exp.shopId),
+      scope.shopId,
+      'expense',
+      id,
+      scope.ipAddress
+    );
+    if (!access.ok) return access;
+  } else if (scope?.shopId && Number(exp.shopId) !== scope.shopId) {
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'CROSS_SHOP_ACCESS_DENIED',
+      error: `Expense belongs to Shop #${exp.shopId}, outside selected Shop #${scope.shopId}.`,
+    };
+  }
+
   let reversedByName: string | null = null;
   if (exp.reversedBy) {
     const revUser = await db
@@ -493,6 +782,7 @@ export async function getExpenseDetail(id: number) {
   const payRows = await db
     .select({
       id: expensePayments.id,
+      shopId: expensePayments.shopId,
       paymentNumber: expensePayments.paymentNumber,
       amountPaisa: expensePayments.amountPaisa,
       entryType: expensePayments.entryType,
@@ -567,6 +857,7 @@ export async function getExpenseDetail(id: number) {
 
 async function resolveExpenseCategoryInTx(
   tx: RuntimeDb,
+  targetShopId: number,
   input: { categoryId?: number | null; category?: string }
 ) {
   const { chartOfAccounts, expenseCategories } = getRuntimeTables();
@@ -580,7 +871,17 @@ async function resolveExpenseCategoryInTx(
     if (!cat || cat.status !== 'active') {
       return {
         ok: false as const,
+        status: 400,
+        code: 'INVALID_CATEGORY',
         error: 'Selected expense category was not found or is archived',
+      };
+    }
+    if (cat.shopId !== null && Number(cat.shopId) !== targetShopId) {
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'CROSS_SHOP_ACCESS_DENIED',
+        error: 'Selected expense category belongs to another shop',
       };
     }
     const [acc] = await tx
@@ -591,6 +892,8 @@ async function resolveExpenseCategoryInTx(
     if (!acc || !toBool(acc.isActive) || acc.accountType !== 'expense') {
       return {
         ok: false as const,
+        status: 400,
+        code: 'INVALID_CATEGORY',
         error: 'Mapped expense account in Chart of Accounts is inactive or invalid',
       };
     }
@@ -602,12 +905,20 @@ async function resolveExpenseCategoryInTx(
     const rows = await tx
       .select()
       .from(expenseCategories)
-      .where(eq(expenseCategories.normalizedName, norm))
+      .where(
+        and(
+          eq(expenseCategories.normalizedName, norm),
+          or(isNull(expenseCategories.shopId), eq(expenseCategories.shopId, targetShopId))
+        )
+      )
+      .orderBy(desc(expenseCategories.shopId))
       .limit(1);
     const cat = rows[0];
     if (!cat || cat.status !== 'active') {
       return {
         ok: false as const,
+        status: 400,
+        code: 'INVALID_CATEGORY',
         error: `Expense category "${input.category}" not found or is archived`,
       };
     }
@@ -619,18 +930,26 @@ async function resolveExpenseCategoryInTx(
     if (!acc || !toBool(acc.isActive) || acc.accountType !== 'expense') {
       return {
         ok: false as const,
+        status: 400,
+        code: 'INVALID_CATEGORY',
         error: 'Mapped expense account in Chart of Accounts is inactive or invalid',
       };
     }
     return { ok: true as const, category: cat, account: acc };
   }
 
-  return { ok: false as const, error: 'Expense category is required' };
+  return {
+    ok: false as const,
+    status: 400,
+    code: 'INVALID_CATEGORY',
+    error: 'Expense category is required',
+  };
 }
 
 export async function createExpense(
   actor: ExpenseActor,
   input: {
+    shopId?: number | null;
     categoryId?: number | null;
     category?: string;
     description: string;
@@ -648,7 +967,20 @@ export async function createExpense(
   },
   ipAddress?: string | null
 ) {
+  const scopeRes = await resolveExpenseWriteShopId(
+    actor,
+    input.shopId,
+    'expense',
+    'create',
+    ipAddress
+  );
+  if (!scopeRes.ok) return scopeRes;
+  const targetShopId = scopeRes.shopId;
+
   const db = getRuntimeDb();
+  const shopCheck = await assertExpenseActiveShop(actor, targetShopId, db);
+  if (!shopCheck.ok) return shopCheck;
+
   const { expenses, uploadedAssets } = getRuntimeTables();
 
   if (input.idempotencyKey) {
@@ -658,6 +990,14 @@ export async function createExpense(
       .where(eq(expenses.idempotencyKey, input.idempotencyKey))
       .limit(1);
     if (existing.length > 0) {
+      if (Number(existing[0].shopId) !== targetShopId) {
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'CROSS_SHOP_ACCESS_DENIED',
+          error: 'Idempotency key belongs to another shop.',
+        };
+      }
       return { ok: true as const, status: 200 as const, expense: existing[0], deduplicated: true };
     }
   }
@@ -716,7 +1056,7 @@ export async function createExpense(
       };
     }
     const asset = await db
-      .select({ storageKey: uploadedAssets.storageKey })
+      .select({ storageKey: uploadedAssets.storageKey, shopId: uploadedAssets.shopId })
       .from(uploadedAssets)
       .where(eq(uploadedAssets.storageKey, input.attachmentStorageKey))
       .limit(1);
@@ -728,6 +1068,14 @@ export async function createExpense(
         error: 'Uploaded receipt attachment was not found. Please upload again.',
       };
     }
+    if (asset[0].shopId !== null && Number(asset[0].shopId) !== targetShopId) {
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'CROSS_SHOP_ACCESS_DENIED',
+        error: 'Uploaded attachment belongs to another shop.',
+      };
+    }
     validatedAttachmentKey = asset[0].storageKey;
     validatedAttachmentUrl = `/api/images/${asset[0].storageKey}`;
   }
@@ -735,6 +1083,9 @@ export async function createExpense(
   return runInRuntimeTransaction(async (tx) => {
     const { chartOfAccounts, expensePayments, expenses } = getRuntimeTables();
     await ensureAccountingDefaults(tx);
+
+    const shopCheckTx = await assertExpenseActiveShop(actor, targetShopId, tx);
+    if (!shopCheckTx.ok) return shopCheckTx;
 
     if (input.idempotencyKey) {
       const existingTx = await tx
@@ -747,20 +1098,23 @@ export async function createExpense(
       }
     }
 
-    const catRes = await resolveExpenseCategoryInTx(tx, {
+    const catRes = await resolveExpenseCategoryInTx(tx, targetShopId, {
       categoryId: input.categoryId,
       category: input.category,
     });
     if (!catRes.ok) {
-      return { ok: false as const, status: 400, code: 'INVALID_CATEGORY', error: catRes.error };
+      return { ok: false as const, status: catRes.status, code: catRes.code, error: catRes.error };
     }
 
     const now = new Date();
-    const expenseNumber = await nextSequenceCode(tx, 'EXP', 'expenses', 'expense_number');
+    const expenseNumber = await nextSequenceCode(tx, 'EXP', 'expenses', 'expense_number', {
+      shopId: targetShopId,
+    });
 
     const [created] = await tx
       .insert(expenses)
       .values({
+        shopId: targetShopId,
         expenseNumber,
         category: catRes.category.name,
         categoryId: catRes.category.id,
@@ -788,6 +1142,7 @@ export async function createExpense(
 
     if (input.status === 'posted') {
       await postJournalEntryInTx(tx, {
+        shopId: targetShopId,
         entryDate: expenseDate,
         description: `Operating expense ${expenseNumber}: ${created.description}`,
         sourceType: 'expense',
@@ -817,10 +1172,13 @@ export async function createExpense(
           .where(eq(chartOfAccounts.code, cashCode))
           .limit(1);
 
-        const payNum = await nextSequenceCode(tx, 'EPAY', 'expense_payments', 'payment_number');
+        const payNum = await nextSequenceCode(tx, 'EPAY', 'expense_payments', 'payment_number', {
+          shopId: targetShopId,
+        });
         const [epRow] = await tx
           .insert(expensePayments)
           .values({
+            shopId: targetShopId,
             paymentNumber: payNum,
             expenseId: created.id,
             amountPaisa: paidAmountPaisa,
@@ -838,6 +1196,7 @@ export async function createExpense(
         createdPayment = epRow;
 
         await postJournalEntryInTx(tx, {
+          shopId: targetShopId,
           entryDate: expenseDate,
           description: `Expense payment ${payNum} for ${expenseNumber}`,
           sourceType: 'expense_payment',
@@ -863,6 +1222,7 @@ export async function createExpense(
 
     await writeAuditLog(
       {
+        shopId: targetShopId,
         userId: actor.id,
         userRole: actor.role,
         action: input.status === 'posted' ? 'EXPENSE_POSTED' : 'EXPENSE_DRAFT_CREATED',
@@ -892,6 +1252,7 @@ export async function updateDraftExpense(
   actor: ExpenseActor,
   id: number,
   input: {
+    shopId?: number | null;
     categoryId?: number;
     category?: string;
     description?: string;
@@ -919,6 +1280,21 @@ export async function updateDraftExpense(
       return { ok: false as const, status: 404, code: 'NOT_FOUND', error: 'Expense not found' };
     }
     const existing = lockedRows[0];
+    const expenseShopId = Number(existing.shopId);
+
+    const access = await assertExpenseRecordAccess(
+      actor,
+      expenseShopId,
+      input.shopId,
+      'expense',
+      id,
+      ipAddress
+    );
+    if (!access.ok) return access;
+
+    const shopCheck = await assertExpenseActiveShop(actor, expenseShopId, tx);
+    if (!shopCheck.ok) return shopCheck;
+
     if (existing.status !== 'draft') {
       return {
         ok: false as const,
@@ -933,12 +1309,12 @@ export async function updateDraftExpense(
     let nextAccountId = existing.accountId ? Number(existing.accountId) : null;
 
     if (input.categoryId !== undefined || input.category !== undefined) {
-      const catRes = await resolveExpenseCategoryInTx(tx, {
+      const catRes = await resolveExpenseCategoryInTx(tx, expenseShopId, {
         categoryId: input.categoryId,
         category: input.category,
       });
       if (!catRes.ok) {
-        return { ok: false as const, status: 400, code: 'INVALID_CATEGORY', error: catRes.error };
+        return { ok: false as const, status: catRes.status, code: catRes.code, error: catRes.error };
       }
       nextCategory = catRes.category.name;
       nextCategoryId = catRes.category.id;
@@ -978,7 +1354,7 @@ export async function updateDraftExpense(
           };
         }
         const assetRows = await tx
-          .select({ storageKey: uploadedAssets.storageKey })
+          .select({ storageKey: uploadedAssets.storageKey, shopId: uploadedAssets.shopId })
           .from(uploadedAssets)
           .where(eq(uploadedAssets.storageKey, input.attachmentStorageKey))
           .limit(1);
@@ -988,6 +1364,14 @@ export async function updateDraftExpense(
             status: 400,
             code: 'ATTACHMENT_NOT_FOUND',
             error: 'Uploaded receipt attachment was not found. Please upload again.',
+          };
+        }
+        if (assetRows[0].shopId !== null && Number(assetRows[0].shopId) !== expenseShopId) {
+          return {
+            ok: false as const,
+            status: 403,
+            code: 'CROSS_SHOP_ACCESS_DENIED',
+            error: 'Uploaded attachment belongs to another shop.',
           };
         }
         nextAttachmentStorageKey = assetRows[0].storageKey;
@@ -1034,6 +1418,7 @@ export async function updateDraftExpense(
 
     await writeAuditLog(
       {
+        shopId: expenseShopId,
         userId: actor.id,
         userRole: actor.role,
         action: 'EXPENSE_DRAFT_UPDATED',
@@ -1054,6 +1439,7 @@ export async function postDraftExpense(
   actor: ExpenseActor,
   id: number,
   input: {
+    shopId?: number | null;
     paidAmountPkr?: number; // paisa via Zod
     paymentMethod?: string;
     referenceNumber?: string | null;
@@ -1078,6 +1464,7 @@ export async function postDraftExpense(
     const lockedRows = await tx
       .select({
         id: expenses.id,
+        shopId: expenses.shopId,
         expenseNumber: expenses.expenseNumber,
         category: expenses.category,
         categoryId: expenses.categoryId,
@@ -1096,6 +1483,20 @@ export async function postDraftExpense(
       return { ok: false as const, status: 404, code: 'NOT_FOUND', error: 'Expense not found' };
     }
     const exp = lockedRows[0];
+    const expenseShopId = Number(exp.shopId);
+
+    const access = await assertExpenseRecordAccess(
+      actor,
+      expenseShopId,
+      input.shopId,
+      'expense',
+      id,
+      ipAddress
+    );
+    if (!access.ok) return access;
+
+    const shopCheck = await assertExpenseActiveShop(actor, expenseShopId, tx);
+    if (!shopCheck.ok) return shopCheck;
 
     if (exp.status !== 'draft') {
       return {
@@ -1156,6 +1557,7 @@ export async function postDraftExpense(
       .returning();
 
     await postJournalEntryInTx(tx, {
+      shopId: expenseShopId,
       entryDate: expDate,
       description: `Operating expense ${exp.expenseNumber}: ${exp.description}`,
       sourceType: 'expense',
@@ -1186,10 +1588,13 @@ export async function postDraftExpense(
         .where(eq(chartOfAccounts.code, cashCode))
         .limit(1);
 
-      const payNum = await nextSequenceCode(tx, 'EPAY', 'expense_payments', 'payment_number');
+      const payNum = await nextSequenceCode(tx, 'EPAY', 'expense_payments', 'payment_number', {
+        shopId: expenseShopId,
+      });
       const [epRow] = await tx
         .insert(expensePayments)
         .values({
+          shopId: expenseShopId,
           paymentNumber: payNum,
           expenseId: id,
           amountPaisa: paidAmountPaisa,
@@ -1207,6 +1612,7 @@ export async function postDraftExpense(
       createdPayment = epRow;
 
       await postJournalEntryInTx(tx, {
+        shopId: expenseShopId,
         entryDate: epRow.paidAt,
         description: `Expense payment ${payNum} for ${exp.expenseNumber}`,
         sourceType: 'expense_payment',
@@ -1231,6 +1637,7 @@ export async function postDraftExpense(
 
     await writeAuditLog(
       {
+        shopId: expenseShopId,
         userId: actor.id,
         userRole: actor.role,
         action: 'EXPENSE_POSTED',
@@ -1256,6 +1663,7 @@ export async function recordExpensePayment(
   actor: ExpenseActor,
   id: number,
   input: {
+    shopId?: number | null;
     amountPkr: number; // paisa via Zod
     paymentMethod: string;
     referenceNumber?: string | null;
@@ -1276,6 +1684,17 @@ export async function recordExpensePayment(
       .limit(1);
     if (existing.length > 0) {
       const [exp] = await db.select().from(expenses).where(eq(expenses.id, existing[0].expenseId)).limit(1);
+      if (exp) {
+        const access = await assertExpenseRecordAccess(
+          actor,
+          Number(exp.shopId),
+          input.shopId,
+          'expense_payment',
+          existing[0].id,
+          ipAddress
+        );
+        if (!access.ok) return access;
+      }
       return { ok: true as const, status: 200 as const, payment: existing[0], expense: exp, deduplicated: true };
     }
   }
@@ -1318,6 +1737,7 @@ export async function recordExpensePayment(
     const lockedRows = await tx
       .select({
         id: expenses.id,
+        shopId: expenses.shopId,
         expenseNumber: expenses.expenseNumber,
         status: expenses.status,
         amountPaisa: expenses.amountPaisa,
@@ -1332,6 +1752,20 @@ export async function recordExpensePayment(
     }
 
     const exp = lockedRows[0];
+    const expenseShopId = Number(exp.shopId);
+
+    const access = await assertExpenseRecordAccess(
+      actor,
+      expenseShopId,
+      input.shopId,
+      'expense',
+      id,
+      ipAddress
+    );
+    if (!access.ok) return access;
+
+    const shopCheck = await assertExpenseActiveShop(actor, expenseShopId, tx);
+    if (!shopCheck.ok) return shopCheck;
 
     if (exp.status !== 'posted') {
       return {
@@ -1370,12 +1804,15 @@ export async function recordExpensePayment(
       .where(eq(chartOfAccounts.code, cashCode))
       .limit(1);
 
-    const payNum = await nextSequenceCode(tx, 'EPAY', 'expense_payments', 'payment_number');
+    const payNum = await nextSequenceCode(tx, 'EPAY', 'expense_payments', 'payment_number', {
+      shopId: expenseShopId,
+    });
     const now = new Date();
 
     const [payment] = await tx
       .insert(expensePayments)
       .values({
+        shopId: expenseShopId,
         paymentNumber: payNum,
         expenseId: id,
         amountPaisa: input.amountPkr,
@@ -1406,6 +1843,7 @@ export async function recordExpensePayment(
       .returning();
 
     await postJournalEntryInTx(tx, {
+      shopId: expenseShopId,
       entryDate: paidAt,
       description: `Expense payment ${payNum} for ${exp.expenseNumber}`,
       sourceType: 'expense_payment',
@@ -1429,6 +1867,7 @@ export async function recordExpensePayment(
 
     await writeAuditLog(
       {
+        shopId: expenseShopId,
         userId: actor.id,
         userRole: actor.role,
         action: 'EXPENSE_PAYMENT_RECORDED',
@@ -1463,7 +1902,8 @@ export async function reverseExpense(
   actor: ExpenseActor,
   id: number,
   reason: string,
-  ipAddress?: string | null
+  ipAddress?: string | null,
+  requestedShopId?: number | null
 ) {
   return runInRuntimeTransaction(async (tx) => {
     const { chartOfAccounts, expensePayments, expenses, journalEntries } = getRuntimeTables();
@@ -1472,6 +1912,7 @@ export async function reverseExpense(
     const lockedRows = await tx
       .select({
         id: expenses.id,
+        shopId: expenses.shopId,
         expenseNumber: expenses.expenseNumber,
         category: expenses.category,
         accountId: expenses.accountId,
@@ -1489,6 +1930,20 @@ export async function reverseExpense(
     }
 
     const exp = lockedRows[0];
+    const expenseShopId = Number(exp.shopId);
+
+    const access = await assertExpenseRecordAccess(
+      actor,
+      expenseShopId,
+      requestedShopId,
+      'expense',
+      id,
+      ipAddress
+    );
+    if (!access.ok) return access;
+
+    const shopCheck = await assertExpenseActiveShop(actor, expenseShopId, tx);
+    if (!shopCheck.ok) return shopCheck;
 
     if (exp.status === 'reversed') {
       return {
@@ -1547,10 +2002,13 @@ export async function reverseExpense(
     const reversedPayments = [];
     for (const [accId, info] of netPaidByAcc.entries()) {
       if (info.amountPaisa <= 0) continue;
-      const revPayNum = await nextSequenceCode(tx, 'EPAY', 'expense_payments', 'payment_number');
+      const revPayNum = await nextSequenceCode(tx, 'EPAY', 'expense_payments', 'payment_number', {
+        shopId: expenseShopId,
+      });
       const [revPay] = await tx
         .insert(expensePayments)
         .values({
+          shopId: expenseShopId,
           paymentNumber: revPayNum,
           expenseId: id,
           amountPaisa: info.amountPaisa,
@@ -1567,6 +2025,7 @@ export async function reverseExpense(
       reversedPayments.push(revPay);
 
       await postJournalEntryInTx(tx, {
+        shopId: expenseShopId,
         entryDate: now,
         description: `Expense payment reversal ${revPayNum} for ${exp.expenseNumber}`,
         sourceType: 'expense_payment',
@@ -1591,6 +2050,7 @@ export async function reverseExpense(
 
     // Reverse the operating expense recognition itself
     await postJournalEntryInTx(tx, {
+      shopId: expenseShopId,
       entryDate: now,
       description: `Expense reversed ${exp.expenseNumber}: ${cleanReason}`,
       sourceType: 'expense_reversal',
@@ -1629,6 +2089,7 @@ export async function reverseExpense(
 
     await writeAuditLog(
       {
+        shopId: expenseShopId,
         userId: actor.id,
         userRole: actor.role,
         action: 'EXPENSE_REVERSED',
@@ -1650,5 +2111,78 @@ export async function reverseExpense(
     );
 
     return { ok: true as const, status: 200 as const, expense: updated, reversedPayments };
+  });
+}
+
+export async function deleteDraftExpenseSafe(
+  actor: ExpenseActor,
+  id: number,
+  ipAddress?: string | null,
+  requestedShopId?: number | null
+) {
+  if (actor.role !== 'owner') {
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'FORBIDDEN',
+      error: 'Only the Owner can permanently delete draft expenses.',
+    };
+  }
+
+  return runInRuntimeTransaction(async (tx) => {
+    const { expenses } = getRuntimeTables();
+
+    const rows = await tx
+      .select()
+      .from(expenses)
+      .where(eq(expenses.id, id))
+      .limit(1);
+
+    if (rows.length === 0) {
+      return { ok: false as const, status: 404, code: 'NOT_FOUND', error: 'Expense not found' };
+    }
+
+    const existing = rows[0];
+    const expenseShopId = Number(existing.shopId);
+
+    const access = await assertExpenseRecordAccess(
+      actor,
+      expenseShopId,
+      requestedShopId,
+      'expense',
+      id,
+      ipAddress
+    );
+    if (!access.ok) return access;
+
+    const shopCheck = await assertExpenseActiveShop(actor, expenseShopId, tx);
+    if (!shopCheck.ok) return shopCheck;
+
+    if (existing.status !== 'draft') {
+      return {
+        ok: false as const,
+        status: 409,
+        code: 'ONLY_DRAFT_DELETABLE',
+        error: `Only draft expenses can be deleted. Posted expenses must be reversed to preserve ledger integrity.`,
+      };
+    }
+
+    await tx.delete(expenses).where(eq(expenses.id, id));
+
+    await writeAuditLog(
+      {
+        shopId: expenseShopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'EXPENSE_DRAFT_DELETED',
+        entityType: 'expense',
+        entityId: id,
+        previousValues: existing,
+        ipAddress,
+      },
+      tx
+    );
+
+    return { ok: true as const, status: 200 as const, deletedId: id, expenseNumber: existing.expenseNumber };
   });
 }

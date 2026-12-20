@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Archive, Edit2, Plus, RotateCcw, Search, X } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
+import { useAuth } from '../context/AuthContext.tsx';
+import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
+import { OwnerPasswordConfirmModal } from '../components/OwnerPasswordConfirmModal.tsx';
 import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface CategoryRow {
@@ -15,6 +18,10 @@ interface CategoryRow {
 }
 
 export const CategoriesPage: React.FC = () => {
+  const { user } = useAuth();
+  const isOwner = user?.role === 'owner';
+  const { overrideShopId, setOverrideShopId, shopHeaders, needsSelection } = useTargetWriteShop();
+
   const [categories, setCategories] = useState<CategoryRow[]>([]);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'active' | 'archived' | 'all'>('all');
@@ -27,6 +34,7 @@ export const CategoriesPage: React.FC = () => {
   const [editName, setEditName] = useState('');
   const [editDescription, setEditDescription] = useState('');
   const [editSaving, setEditSaving] = useState(false);
+  const [editConfirmAuth, setEditConfirmAuth] = useState(false);
 
   const [confirmArchive, setConfirmArchive] = useState<CategoryRow | null>(null);
   const [loading, setLoading] = useState(true);
@@ -57,6 +65,10 @@ export const CategoriesPage: React.FC = () => {
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
+    if (needsSelection) {
+      setError('Select a target branch shop first.');
+      return;
+    }
     setError(null);
     setNotice(null);
     if (!name.trim()) {
@@ -67,6 +79,7 @@ export const CategoriesPage: React.FC = () => {
     try {
       await apiFetch('/api/categories', {
         method: 'POST',
+        headers: shopHeaders,
         body: JSON.stringify({ name: name.trim(), description: description.trim() || null }),
       });
       setNotice(`Category "${name.trim()}" created.`);
@@ -90,12 +103,21 @@ export const CategoriesPage: React.FC = () => {
   const handleUpdate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editing || editSaving) return;
+    setEditConfirmAuth(true);
+  };
+
+  const executeAuthorizedUpdate = async (confirmationToken: string) => {
+    if (!editing || editSaving) return;
     setEditSaving(true);
     setError(null);
     setNotice(null);
     try {
       await apiFetch(`/api/categories/${editing.id}`, {
         method: 'PATCH',
+        headers: {
+          ...shopHeaders,
+          'X-Owner-Action-Token': confirmationToken,
+        },
         body: JSON.stringify({
           name: editName.trim(),
           description: editDescription.trim() || null,
@@ -103,6 +125,7 @@ export const CategoriesPage: React.FC = () => {
       });
       setNotice(`Category "${editName.trim()}" updated.`);
       setEditing(null);
+      setEditConfirmAuth(false);
       await load();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to update category');
@@ -115,7 +138,10 @@ export const CategoriesPage: React.FC = () => {
     setError(null);
     setNotice(null);
     try {
-      await apiFetch(`/api/categories/${cat.id}/${action}`, { method: 'POST' });
+      await apiFetch(`/api/categories/${cat.id}/${action}`, {
+        method: 'POST',
+        headers: shopHeaders,
+      });
       setConfirmArchive(null);
       setNotice(
         action === 'archive'
@@ -129,7 +155,14 @@ export const CategoriesPage: React.FC = () => {
   };
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
+    <div className="space-y-4">
+      <TargetShopBanner
+        label="Category Branch Scope"
+        overrideShopId={overrideShopId}
+        setOverrideShopId={setOverrideShopId}
+      />
+
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
       <form
         onSubmit={handleCreate}
         className="rounded-xl border border-slate-200 bg-white p-5 space-y-4"
@@ -172,7 +205,7 @@ export const CategoriesPage: React.FC = () => {
         </div>
         <button
           type="submit"
-          disabled={submitting}
+          disabled={submitting || needsSelection}
           className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-blue-700 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-60"
         >
           <Plus className="h-4 w-4" />
@@ -253,32 +286,38 @@ export const CategoriesPage: React.FC = () => {
                         </span>
                       </td>
                       <td className="px-5 py-3 text-right whitespace-nowrap space-x-2">
-                        <button
-                          type="button"
-                          onClick={() => openEdit(c)}
-                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-100"
-                        >
-                          <Edit2 className="h-3 w-3" />
-                          Edit
-                        </button>
-                        {c.status === 'active' ? (
-                          <button
-                            type="button"
-                            onClick={() => setConfirmArchive(c)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs text-slate-600 hover:bg-slate-100"
-                          >
-                            <Archive className="h-3 w-3" />
-                            Archive
-                          </button>
+                        {isOwner ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => openEdit(c)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-100"
+                            >
+                              <Edit2 className="h-3 w-3" />
+                              Edit
+                            </button>
+                            {c.status === 'active' ? (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmArchive(c)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs text-slate-600 hover:bg-slate-100"
+                              >
+                                <Archive className="h-3 w-3" />
+                                Archive
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => handleArchiveOrRestore(c, 'restore')}
+                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs text-blue-700 hover:bg-blue-50"
+                              >
+                                <RotateCcw className="h-3 w-3" />
+                                Restore
+                              </button>
+                            )}
+                          </>
                         ) : (
-                          <button
-                            type="button"
-                            onClick={() => handleArchiveOrRestore(c, 'restore')}
-                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs text-blue-700 hover:bg-blue-50"
-                          >
-                            <RotateCcw className="h-3 w-3" />
-                            Restore
-                          </button>
+                          <span className="text-[11px] text-slate-400">View only</span>
                         )}
                       </td>
                     </tr>
@@ -389,6 +428,19 @@ export const CategoriesPage: React.FC = () => {
           </div>
         </div>
       )}
+
+      <OwnerPasswordConfirmModal
+        open={editConfirmAuth && Boolean(editing)}
+        title={`Confirm Category Edit (${editing?.name || ''})`}
+        description="Modifying an existing catalog category updates classification metadata across historical and active items in this branch."
+        actionLabel="Save Category Changes"
+        actionType="security_action"
+        entityType="category"
+        entityId={editing?.id ?? null}
+        onConfirm={executeAuthorizedUpdate}
+        onClose={() => setEditConfirmAuth(false)}
+      />
+      </div>
     </div>
   );
 };

@@ -12,7 +12,7 @@ export const UnauthorizedPage: React.FC<{
       </div>
       <h2 className="font-display text-lg font-semibold text-slate-900">Access Denied (403)</h2>
       <p className="mt-1.5 text-sm text-slate-600">
-        Your Seller account does not have permission to view Owner financial, inventory cost, or
+        Your Shopkeeper account does not have permission to view Owner financial, inventory cost, or
         administration pages.
       </p>
       <button

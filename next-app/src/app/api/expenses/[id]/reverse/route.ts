@@ -7,8 +7,10 @@ import {
   getClientIp,
   handleApiError,
   jsonOk,
-  parseJsonWithSchema,
   parsePositiveIntId,
+  parseRawJson,
+  requireOwnerActionReauth,
+  resolveRouteShopScope,
 } from '../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -33,18 +35,40 @@ export async function POST(
       });
     }
 
-    const parsed = await parseJsonWithSchema(req, reverseExpenseSchema, {
-      style: 'legacy',
-      omitCodeInLegacy: true,
-      fallbackMessage: 'Reversal reason required',
+    const rawRes = await parseRawJson(req);
+    if (!rawRes.ok) return rawRes.response;
+
+    const parsed = reverseExpenseSchema.safeParse(rawRes.data);
+    if (!parsed.success) {
+      return apiError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Reversal reason required',
+        'legacy',
+        { omitCodeInLegacy: true }
+      );
+    }
+
+    const reauth = await requireOwnerActionReauth(req, auth.auth, {
+      actionType: 'void',
+      entityType: 'expense',
+      entityId: id,
+      body: (rawRes.data && typeof rawRes.data === 'object' ? rawRes.data : null) as Record<
+        string,
+        unknown
+      > | null,
     });
-    if (!parsed.ok) return parsed.response;
+    if (!reauth.ok) return reauth.response;
+
+    const scope = await resolveRouteShopScope(req, auth.auth);
+    const shopId = scope.mode === 'single' ? scope.shopId : null;
 
     const result = await reverseExpense(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
+      { id: auth.auth.user.id, role: auth.auth.user.role, shopId },
       id,
       parsed.data.reason,
-      getClientIp(req)
+      getClientIp(req),
+      shopId
     );
     if (!result.ok) {
       return apiError(result.status, result.code, result.error, 'legacy');

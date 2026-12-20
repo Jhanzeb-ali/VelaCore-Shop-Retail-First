@@ -5,6 +5,7 @@ import { formatDateTimeKarachi, formatPKR, makeIdempotencyKey } from '../lib/for
 import { useAuth } from '../context/AuthContext.tsx';
 import { SalesInvoicePrint, type PrintableOrderItem } from '../components/PrintViews.tsx';
 import { DetailPageSkeleton } from '../components/Loaders.tsx';
+import { OwnerPasswordConfirmModal } from '../components/OwnerPasswordConfirmModal.tsx';
 
 interface OrderDetailResponse {
   order: {
@@ -121,10 +122,10 @@ export const OrderDetailPage: React.FC<{
   const [payIdemKey, setPayIdemKey] = useState(() => makeIdempotencyKey('ordpay'));
   const [paying, setPaying] = useState(false);
 
-  // Owner cancel order modal
+  // Owner cancel order modal + password confirmation
   const [showCancelModal, setShowCancelModal] = useState(false);
   const [cancelReason, setCancelReason] = useState('');
-  const [cancelling, setCancelling] = useState(false);
+  const [confirmCancelAuthOpen, setConfirmCancelAuthOpen] = useState(false);
   const [issuingReceiptId, setIssuingReceiptId] = useState<number | null>(null);
 
   const loadOrder = async () => {
@@ -173,23 +174,25 @@ export const OrderDetailPage: React.FC<{
     }
   };
 
-  const handleCancelOrder = async (e: React.FormEvent) => {
+  const handleCancelOrder = (e: React.FormEvent) => {
     e.preventDefault();
-    setCancelling(true);
-    setError(null);
-    try {
-      await apiFetch(`/api/orders/${orderId}/cancel`, {
-        method: 'POST',
-        body: JSON.stringify({ reason: cancelReason }),
-      });
-      setShowCancelModal(false);
-      setCancelReason('');
-      await loadOrder();
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to cancel order');
-    } finally {
-      setCancelling(false);
+    if (cancelReason.trim().length < 3) {
+      setError('Enter a cancellation reason (at least 3 characters).');
+      return;
     }
+    setShowCancelModal(false);
+    setConfirmCancelAuthOpen(true);
+  };
+
+  const executeAuthorizedCancelOrder = async (confirmationToken: string) => {
+    setError(null);
+    await apiFetch(`/api/orders/${orderId}/cancel`, {
+      method: 'POST',
+      headers: { 'X-Owner-Action-Token': confirmationToken },
+      body: JSON.stringify({ reason: cancelReason.trim() }),
+    });
+    setCancelReason('');
+    await loadOrder();
   };
 
   if (loading) {
@@ -389,7 +392,7 @@ export const OrderDetailPage: React.FC<{
             </h2>
             <div className="text-xs text-slate-500 mt-0.5">
               Customer: {order.customerName}
-              {order.customerPhone ? ` (${order.customerPhone})` : ''} · Seller:{' '}
+              {order.customerPhone ? ` (${order.customerPhone})` : ''} · Shopkeeper:{' '}
               {order.sellerName} · {formatDateTimeKarachi(order.createdAt)}
             </div>
             {order.discountPaisa > 0 && order.discountReason && (
@@ -757,15 +760,27 @@ export const OrderDetailPage: React.FC<{
               </button>
               <button
                 type="submit"
-                disabled={cancelling}
-                className="rounded-lg bg-rose-700 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-800 disabled:opacity-60"
+                className="rounded-lg bg-rose-700 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-800"
               >
-                {cancelling ? 'Cancelling...' : 'Confirm Cancellation'}
+                Continue to Password Verification
               </button>
             </div>
           </form>
         </div>
       )}
+
+      <OwnerPasswordConfirmModal
+        open={confirmCancelAuthOpen}
+        title={`Authorize Cancel Order ${order.orderNumber}`}
+        description="Cancelling a completed sale voids the invoice, reverses recorded ledger payments, and restores inventory quantities."
+        actionLabel="Cancel Order & Restore Stock"
+        danger
+        actionType="void"
+        entityType="order"
+        entityId={orderId}
+        onConfirm={executeAuthorizedCancelOrder}
+        onClose={() => setConfirmCancelAuthOpen(false)}
+      />
     </div>
   );
 };

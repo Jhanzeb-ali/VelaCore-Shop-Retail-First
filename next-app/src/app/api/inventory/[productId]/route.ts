@@ -1,4 +1,5 @@
 import type { NextRequest } from 'next/server';
+import { sanitizeBatchForRole } from '@velacore/server/services/batch.service.ts';
 import { getProductInventoryDetail } from '@velacore/server/services/inventory.service.ts';
 import {
   apiError,
@@ -6,6 +7,8 @@ import {
   handleApiError,
   jsonOk,
   parsePositiveIntId,
+  resolveRouteShopScope,
+  toShopScopedActor,
 } from '../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -28,9 +31,33 @@ export async function GET(
       return apiError(400, 'VALIDATION_ERROR', 'Invalid product ID');
     }
 
-    const detail = await getProductInventoryDetail(productId, auth.auth.user.role);
+    const scope = await resolveRouteShopScope(req, auth.auth);
+    const detail = await getProductInventoryDetail(
+      productId,
+      auth.auth.user.role,
+      scope.mode === 'single' ? scope.shopId : null,
+      toShopScopedActor(auth.auth)
+    );
     if (!detail) {
       return apiError(404, 'NOT_FOUND', 'Product inventory not found');
+    }
+
+    if (auth.auth.user.role !== 'owner') {
+      const {
+        purchasePricePaisa: _hiddenCost,
+        weightedAverageCostPaisa: _hiddenWac,
+        inventoryValuePaisa: _hiddenVal,
+        ...safeInventory
+      } = detail.inventory;
+
+      return jsonOk({
+        success: true,
+        inventory: safeInventory,
+        movements: detail.movements.map(
+          ({ unitCostSnapshotPaisa: _u, totalCostPaisa: _t, ...rest }) => rest
+        ),
+        batches: detail.batches.map((b) => sanitizeBatchForRole(b, auth.auth.user.role)),
+      });
     }
 
     return jsonOk({ success: true, ...detail });

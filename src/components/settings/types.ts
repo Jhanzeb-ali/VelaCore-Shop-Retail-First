@@ -22,69 +22,69 @@ export const SETTINGS_SECTIONS: Array<{
 }> = [
   {
     id: 'general',
-    label: 'General',
+    label: 'General (Global)',
     group: 'Store & Appearance',
-    description: 'Application title, default owner dashboard preset, and core runtime invariants.',
+    description: 'Platform-wide application title, login screen subtitle, default owner dashboard preset, and core runtime invariants.',
   },
   {
     id: 'shop-info',
-    label: 'Shop Information',
+    label: 'Shop Information (Branch)',
     group: 'Store & Appearance',
-    description: 'Storefront name, contact number, email, address, and login welcome subtitle.',
+    description: 'Selected branch display name, contact number, email, and storefront address.',
   },
   {
     id: 'branding',
     label: 'Branding & Appearance',
     group: 'Store & Appearance',
-    description: 'Shop logo upload and application theme preference (Light, Dark, or System).',
+    description: 'Branch-specific shop logo upload and platform-wide application theme preference.',
   },
   {
     id: 'regional',
     label: 'Currency & Regional',
     group: 'Store & Appearance',
-    description: 'Locked PKR accounting ledger, Asia/Karachi timezone, and display formatting.',
+    description: 'Locked PKR accounting ledger, Asia/Karachi timezone, and platform-wide display formatting.',
   },
   {
     id: 'invoice',
     label: 'Invoice & Printing',
     group: 'Operations & Policies',
-    description: 'Thermal/A4 layout defaults, custom footer, and return policy for future invoices.',
+    description: 'Selected branch thermal/A4 layout defaults, custom footer, and return policy for future invoices.',
   },
   {
     id: 'inventory',
     label: 'Inventory & Batches',
     group: 'Operations & Policies',
-    description: 'Low stock defaults, batch/expiry defaults, and stock count variance rules.',
+    description: 'Selected branch low stock defaults, batch/expiry defaults, and stock count variance rules.',
   },
   {
     id: 'pos',
     label: 'Sales & POS Rules',
     group: 'Operations & Policies',
-    description: 'Seller discount caps, price override permission, payment methods, and customer policy.',
+    description: 'Selected branch shopkeeper discount caps, price override permission, payment methods, and customer policy.',
   },
   {
     id: 'returns',
     label: 'Returns & Refunds',
     group: 'Operations & Policies',
-    description: 'Supported customer refund methods and overdue refund reminder SLA.',
+    description: 'Selected branch refund methods and overdue refund reminder SLA.',
   },
   {
     id: 'notifications',
     label: 'Alerts & Automation',
     group: 'Operations & Policies',
-    description: 'Shop-wide alert thresholds, daily/weekly summaries, and scheduled automation jobs.',
+    description: 'Selected branch alert thresholds, daily/weekly summaries, and scheduled automation jobs.',
   },
   {
     id: 'security',
     label: 'User & Security',
     group: 'Protection & Recovery',
-    description: 'Session timeout, failed login lockout policy, active sessions, and security logs.',
+    description: 'Platform-wide session timeout, failed login lockout policy, active sessions, and security logs.',
   },
   {
     id: 'backups',
     label: 'Backup & Restore',
     group: 'Protection & Recovery',
-    description: 'Verified compressed/encrypted backups, integrity verification, and safe restore testing.',
+    description: 'Verified full multi-shop compressed/encrypted backups, integrity verification, and safe restore testing.',
   },
   {
     id: 'system-health',
@@ -95,6 +95,9 @@ export const SETTINGS_SECTIONS: Array<{
 ];
 
 export interface OwnerSettingsHubResponse {
+  shopId?: number | null;
+  platformSettings?: Partial<ShopSettings> | null;
+  shopSettings?: Partial<ShopSettings> | null;
   settings: ShopSettings;
   lockedPolicies: {
     currency: string;

@@ -23,6 +23,7 @@ import {
   postPurchaseReceivedJournalInTx,
 } from './accounting.service.ts';
 import { triggerProductStockEvaluationsSafe } from './notification-triggers.service.ts';
+import { assertShopActiveForWrite, ShopAccessError } from './shop-scope.service.ts';
 
 type TxExecutor = RuntimeDb;
 
@@ -56,6 +57,7 @@ interface PreparedPurchaseItem {
 
 async function preparePurchaseItems(
   tx: TxExecutor,
+  targetShopId: number,
   itemsInput: Array<{
     productId: number;
     quantity: number;
@@ -69,6 +71,7 @@ async function preparePurchaseItems(
   const prodRows = await tx
     .select({
       id: products.id,
+      shopId: products.shopId,
       name: products.name,
       sku: products.sku,
       unit: products.unit,
@@ -91,6 +94,14 @@ async function preparePurchaseItems(
         status: 404,
         code: 'PRODUCT_NOT_FOUND',
         error: `Product #${item.productId} not found`,
+      };
+    }
+    if (Number(p.shopId) !== targetShopId) {
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'CROSS_SHOP_PRODUCT_DENIED',
+        error: `Product "${p.name}" belongs to another shop and cannot be purchased for this shop.`,
       };
     }
     if (p.status !== 'active') {
@@ -181,6 +192,7 @@ async function preparePurchaseItems(
 
 async function resolveSupplierSnapshot(
   tx: TxExecutor,
+  targetShopId: number,
   input: {
     supplierId?: number | null;
     supplierName?: string | null;
@@ -200,6 +212,14 @@ async function resolveSupplierSnapshot(
         status: 404,
         code: 'SUPPLIER_NOT_FOUND',
         error: 'Selected supplier was not found',
+      };
+    }
+    if (Number(supRows[0].shopId) !== targetShopId) {
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'CROSS_SHOP_SUPPLIER_DENIED',
+        error: 'Selected supplier belongs to another shop.',
       };
     }
     if (supRows[0].status !== 'active') {
@@ -228,7 +248,7 @@ async function resolveSupplierSnapshot(
 
 async function applyReceivePurchaseInTx(params: {
   tx: TxExecutor;
-  actor: { id: number; role: string };
+  actor: { id: number; role: string; shopId?: number | null };
   purchaseId: number;
   paidAmountPaisa?: number;
   paymentMethod: string;
@@ -261,6 +281,31 @@ async function applyReceivePurchaseInTx(params: {
   }
 
   const pRow = lockedPurchaseRows[0];
+  const recordShopId = Number(pRow.shopId);
+
+  if (actor.shopId && recordShopId !== actor.shopId) {
+    if (actor.role === 'seller') {
+      await writeAuditLog({
+        shopId: actor.shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'stock_purchase',
+        entityId: purchaseId,
+        newValues: { recordShopId, actorShopId: actor.shopId },
+        ipAddress: params.ipAddress ?? null,
+      }).catch(() => {});
+    }
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'CROSS_SHOP_ACCESS_DENIED',
+      error: 'Access denied: Purchase belongs to another shop.',
+    };
+  }
+
+  await assertShopActiveForWrite(tx, recordShopId, actor);
 
   if (
     params.receiveIdempotencyKey &&
@@ -524,6 +569,7 @@ async function applyReceivePurchaseInTx(params: {
       const [createdBatch] = await tx
         .insert(inventoryBatches)
         .values({
+          shopId: recordShopId,
           batchNumber: alloc.batchNumber,
           productId: item.productId,
           purchaseId,
@@ -555,6 +601,7 @@ async function applyReceivePurchaseInTx(params: {
 
       const sliceNextQty = runningQty + alloc.quantity;
       await tx.insert(inventoryMovements).values({
+        shopId: recordShopId,
         productId: item.productId,
         batchId: createdBatch.id,
         batchNumberSnapshot: createdBatch.batchNumber,
@@ -576,6 +623,7 @@ async function applyReceivePurchaseInTx(params: {
 
     if (item.purchasePricePaisa !== state.product.purchasePricePaisa) {
       await tx.insert(productPriceHistory).values({
+        shopId: recordShopId,
         productId: item.productId,
         priceType: 'purchase',
         previousPricePaisa: state.product.purchasePricePaisa,
@@ -601,10 +649,13 @@ async function applyReceivePurchaseInTx(params: {
   let totalPaidPaisa = Number(pRow.paidAmountPaisa);
   let initialPurchasePay = null;
   if (initialPaymentPaisa > 0) {
-    const payNum = await nextSequenceCode(tx, 'PPAY', 'purchase_payments', 'payment_number');
+    const payNum = await nextSequenceCode(tx, 'PPAY', 'purchase_payments', 'payment_number', {
+      shopId: recordShopId,
+    });
     const [ppRow] = await tx
       .insert(purchasePayments)
       .values({
+        shopId: recordShopId,
         paymentNumber: payNum,
         purchaseId,
         amountPaisa: initialPaymentPaisa,
@@ -638,6 +689,7 @@ async function applyReceivePurchaseInTx(params: {
     .returning();
 
   await postPurchaseReceivedJournalInTx(tx, {
+    shopId: recordShopId,
     purchaseId,
     purchaseNumber: pRow.purchaseNumber,
     supplierName: pRow.supplierName,
@@ -648,6 +700,7 @@ async function applyReceivePurchaseInTx(params: {
 
   if (initialPurchasePay) {
     await postPurchasePaymentJournalInTx(tx, {
+      shopId: recordShopId,
       purchasePaymentId: initialPurchasePay.id,
       paymentNumber: initialPurchasePay.paymentNumber,
       purchaseNumber: pRow.purchaseNumber,
@@ -661,6 +714,7 @@ async function applyReceivePurchaseInTx(params: {
 
   await writeAuditLog(
     {
+      shopId: recordShopId,
       userId: actor.id,
       userRole: actor.role,
       action: 'PURCHASE_RECEIVED',
@@ -668,6 +722,7 @@ async function applyReceivePurchaseInTx(params: {
       entityId: purchaseId,
       previousValues: { purchaseStatus: 'draft', paymentStatus: pRow.paymentStatus },
       newValues: {
+        shopId: recordShopId,
         purchaseNumber: pRow.purchaseNumber,
         purchaseStatus: 'received',
         paidAmountPaisa: totalPaidPaisa,
@@ -697,12 +752,19 @@ export async function listPurchases(params: {
   end?: string;
   page: number;
   pageSize: number;
+  shopId?: number | null;
+  shopIds?: number[] | null;
 }) {
   const db = getRuntimeDb();
-  const { products, stockPurchaseItems, stockPurchases, users } = getRuntimeTables();
+  const { products, shops, stockPurchaseItems, stockPurchases, users } = getRuntimeTables();
 
   const conditions: SQL[] = [];
 
+  if (params.shopId && params.shopId > 0) {
+    conditions.push(eq(stockPurchases.shopId, params.shopId));
+  } else if (params.shopIds && params.shopIds.length > 0) {
+    conditions.push(inArray(stockPurchases.shopId, params.shopIds));
+  }
   if (params.purchaseStatus !== 'all') {
     conditions.push(eq(stockPurchases.purchaseStatus, params.purchaseStatus));
   }
@@ -740,6 +802,9 @@ export async function listPurchases(params: {
     db
       .select({
         id: stockPurchases.id,
+        shopId: stockPurchases.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         purchaseNumber: stockPurchases.purchaseNumber,
         supplierId: stockPurchases.supplierId,
         supplierName: stockPurchases.supplierName,
@@ -759,6 +824,7 @@ export async function listPurchases(params: {
         createdAt: stockPurchases.createdAt,
       })
       .from(stockPurchases)
+      .leftJoin(shops, eq(stockPurchases.shopId, shops.id))
       .leftJoin(users, eq(stockPurchases.createdBy, users.id))
       .where(whereClause)
       .orderBy(desc(stockPurchases.purchaseDate), desc(stockPurchases.id))
@@ -819,11 +885,16 @@ export async function listPurchases(params: {
   };
 }
 
-export async function getPurchaseById(id: number) {
+export async function getPurchaseById(
+  id: number,
+  shopId?: number | null,
+  actor?: { id: number; role: string; ipAddress?: string | null }
+) {
   const db = getRuntimeDb();
   const {
     products,
     purchasePayments,
+    shops,
     stockPurchaseBatchAllocations,
     stockPurchaseItems,
     stockPurchases,
@@ -832,13 +903,39 @@ export async function getPurchaseById(id: number) {
   } = getRuntimeTables();
 
   const rows = await db
-    .select()
+    .select({
+      purchase: stockPurchases,
+      shopCode: shops.code,
+      shopName: shops.name,
+    })
     .from(stockPurchases)
+    .leftJoin(shops, eq(stockPurchases.shopId, shops.id))
     .where(eq(stockPurchases.id, id))
     .limit(1);
 
   if (rows.length === 0) return null;
-  const purchase = rows[0];
+  const purchase = rows[0].purchase;
+
+  if (shopId && Number(purchase.shopId) !== shopId) {
+    if (actor?.role === 'seller') {
+      await writeAuditLog({
+        shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'stock_purchase',
+        entityId: id,
+        newValues: { requestedId: id, recordShopId: purchase.shopId, actorShopId: shopId },
+        ipAddress: actor.ipAddress ?? null,
+      }).catch(() => {});
+    }
+    throw new ShopAccessError(
+      403,
+      'CROSS_SHOP_ACCESS_DENIED',
+      'Access denied: Purchase belongs to another shop.'
+    );
+  }
 
   const [items, batchAllocs, paymentRows, userRows, supplierRows] = await Promise.all([
     db
@@ -899,6 +996,8 @@ export async function getPurchaseById(id: number) {
   return {
     purchase: {
       ...purchase,
+      shopCode: rows[0].shopCode,
+      shopName: rows[0].shopName,
       amountDuePaisa: Math.max(0, purchase.totalAmountPaisa - purchase.paidAmountPaisa),
       createdByName: userNameMap.get(purchase.createdBy) || 'Owner',
       receivedByName: purchase.receivedBy ? userNameMap.get(purchase.receivedBy) || 'Owner' : null,
@@ -916,8 +1015,9 @@ export async function getPurchaseById(id: number) {
 }
 
 export async function createPurchase(
-  actor: { id: number; role: string },
+  actor: { id: number; role: string; shopId?: number | null },
   input: {
+    shopId?: number | null;
     supplierId?: number | null;
     supplierName?: string | null;
     supplierPhone?: string | null;
@@ -941,6 +1041,35 @@ export async function createPurchase(
   },
   ipAddress?: string | null
 ) {
+  if (actor.role === 'seller') {
+    if (!actor.shopId || actor.shopId <= 0) {
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'SHOP_NOT_ASSIGNED',
+        error: 'No active shop is assigned to this shopkeeper account.',
+      };
+    }
+    if (input.shopId && input.shopId !== actor.shopId) {
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'CROSS_SHOP_ACCESS_DENIED',
+        error: 'Access denied: Shopkeepers can only create purchases for their assigned shop.',
+      };
+    }
+  }
+  const targetShopId =
+    actor.role === 'seller' ? actor.shopId! : (input.shopId ?? actor.shopId ?? null);
+  if (!targetShopId || targetShopId <= 0) {
+    return {
+      ok: false as const,
+      status: 400,
+      code: 'SHOP_REQUIRED_FOR_WRITE',
+      error: 'A specific active shop must be selected to create a purchase',
+    };
+  }
+
   const db = getRuntimeDb();
   const { stockPurchaseBatchAllocations, stockPurchaseItems, stockPurchases } = getRuntimeTables();
 
@@ -994,10 +1123,12 @@ export async function createPurchase(
         }
       }
 
-      const supRes = await resolveSupplierSnapshot(tx, input);
+      await assertShopActiveForWrite(tx, targetShopId, actor);
+
+      const supRes = await resolveSupplierSnapshot(tx, targetShopId, input);
       if (!supRes.ok) return supRes;
 
-      const prep = await preparePurchaseItems(tx, input.items);
+      const prep = await preparePurchaseItems(tx, targetShopId, input.items);
       if (!prep.ok) return prep;
 
       const discountAmountPaisa = input.discountAmountPkr || 0;
@@ -1025,11 +1156,14 @@ export async function createPurchase(
         };
       }
 
-      const purchaseNumber = await nextSequenceCode(tx, 'PUR', 'stock_purchases', 'purchase_number');
+      const purchaseNumber = await nextSequenceCode(tx, 'PUR', 'stock_purchases', 'purchase_number', {
+        shopId: targetShopId,
+      });
 
       const [createdPurchase] = await tx
         .insert(stockPurchases)
         .values({
+          shopId: targetShopId,
           purchaseNumber,
           supplierId: supRes.supplierId,
           supplierName: supRes.supplierName,
@@ -1081,12 +1215,14 @@ export async function createPurchase(
 
       await writeAuditLog(
         {
+          shopId: targetShopId,
           userId: actor.id,
           userRole: actor.role,
           action: 'PURCHASE_CREATED',
           entityType: 'stock_purchase',
           entityId: createdPurchase.id,
           newValues: {
+            shopId: targetShopId,
             purchaseNumber,
             supplierId: supRes.supplierId,
             supplierName: supRes.supplierName,
@@ -1149,6 +1285,9 @@ export async function createPurchase(
     }
     return txRes;
   } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
     if (err instanceof Error && err.message.startsWith('__PURCHASE_RECEIVE_FAIL__:')) {
       const rest = err.message.slice('__PURCHASE_RECEIVE_FAIL__:'.length);
       const firstColon = rest.indexOf(':');
@@ -1163,7 +1302,7 @@ export async function createPurchase(
 }
 
 export async function updateDraftPurchase(
-  actor: { id: number; role: string },
+  actor: { id: number; role: string; shopId?: number | null },
   id: number,
   input: {
     supplierId?: number | null;
@@ -1184,9 +1323,18 @@ export async function updateDraftPurchase(
   },
   ipAddress?: string | null
 ) {
+  if (actor.role === 'seller' && (!actor.shopId || actor.shopId <= 0)) {
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'SHOP_NOT_ASSIGNED',
+      error: 'No active shop is assigned to this shopkeeper account.',
+    };
+  }
   const { stockPurchaseBatchAllocations, stockPurchaseItems, stockPurchases } = getRuntimeTables();
 
-  return runInRuntimeTransaction(async (tx) => {
+  try {
+    return await runInRuntimeTransaction(async (tx) => {
     const existingRows = await tx
       .select()
       .from(stockPurchases)
@@ -1197,6 +1345,31 @@ export async function updateDraftPurchase(
     }
 
     const existing = existingRows[0];
+    const recordShopId = Number(existing.shopId);
+
+    if (actor.shopId && recordShopId !== actor.shopId) {
+      if (actor.role === 'seller') {
+        await writeAuditLog({
+          shopId: actor.shopId,
+          userId: actor.id,
+          userRole: actor.role,
+          action: 'CROSS_SHOP_ACCESS_DENIED',
+          actionResult: 'denied',
+          entityType: 'stock_purchase',
+          entityId: id,
+          newValues: { recordShopId, actorShopId: actor.shopId },
+          ipAddress,
+        }).catch(() => {});
+      }
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'CROSS_SHOP_ACCESS_DENIED',
+        error: 'Access denied: Purchase belongs to another shop.',
+      };
+    }
+
+    await assertShopActiveForWrite(tx, recordShopId, actor);
 
     if (existing.purchaseStatus !== 'draft') {
       return {
@@ -1215,7 +1388,7 @@ export async function updateDraftPurchase(
       input.supplierName !== undefined ||
       input.supplierPhone !== undefined
     ) {
-      const supRes = await resolveSupplierSnapshot(tx, {
+      const supRes = await resolveSupplierSnapshot(tx, recordShopId, {
         supplierId: input.supplierId !== undefined ? input.supplierId : existing.supplierId,
         supplierName:
           input.supplierName !== undefined ? input.supplierName : existing.supplierName,
@@ -1230,7 +1403,7 @@ export async function updateDraftPurchase(
 
     let nextSubtotalPaisa = existing.subtotalPaisa;
     if (input.items) {
-      const prep = await preparePurchaseItems(tx, input.items);
+      const prep = await preparePurchaseItems(tx, recordShopId, input.items);
       if (!prep.ok) return prep;
       nextSubtotalPaisa = prep.subtotalPaisa;
 
@@ -1323,6 +1496,7 @@ export async function updateDraftPurchase(
 
     await writeAuditLog(
       {
+        shopId: recordShopId,
         userId: actor.id,
         userRole: actor.role,
         action: 'PURCHASE_UPDATED',
@@ -1345,10 +1519,16 @@ export async function updateDraftPurchase(
 
     return { ok: true as const, purchase: updated };
   });
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
+    throw err;
+  }
 }
 
 export async function receivePurchase(
-  actor: { id: number; role: string },
+  actor: { id: number; role: string; shopId?: number | null },
   id: number,
   input: {
     paidAmountPkr?: number;
@@ -1360,52 +1540,77 @@ export async function receivePurchase(
   },
   ipAddress?: string | null
 ) {
-  await ensureLegacyStockBatches();
-  const txRes = await runInRuntimeTransaction((tx) =>
-    applyReceivePurchaseInTx({
-      tx,
-      actor,
-      purchaseId: id,
-      paidAmountPaisa: input.paidAmountPkr,
-      paymentMethod: input.paymentMethod,
-      paymentReference: input.paymentReference,
-      paymentNotes: input.paymentNotes,
-      receiveIdempotencyKey: input.idempotencyKey,
-      itemBatches: input.itemBatches,
-      ipAddress,
-    })
-  );
-
-  if (
-    txRes.ok &&
-    !txRes.deduplicated &&
-    '_receivedProductIds' in txRes &&
-    Array.isArray(txRes._receivedProductIds) &&
-    txRes._receivedProductIds.length > 0
-  ) {
-    await triggerProductStockEvaluationsSafe(txRes._receivedProductIds);
+  if (actor.role === 'seller' && (!actor.shopId || actor.shopId <= 0)) {
     return {
-      ok: true as const,
-      status: txRes.status,
-      purchase: txRes.purchase,
-      deduplicated: false,
+      ok: false as const,
+      status: 403,
+      code: 'SHOP_NOT_ASSIGNED',
+      error: 'No active shop is assigned to this shopkeeper account.',
     };
   }
-  return txRes;
+  await ensureLegacyStockBatches();
+  try {
+    const txRes = await runInRuntimeTransaction((tx) =>
+      applyReceivePurchaseInTx({
+        tx,
+        actor,
+        purchaseId: id,
+        paidAmountPaisa: input.paidAmountPkr,
+        paymentMethod: input.paymentMethod,
+        paymentReference: input.paymentReference,
+        paymentNotes: input.paymentNotes,
+        receiveIdempotencyKey: input.idempotencyKey,
+        itemBatches: input.itemBatches,
+        ipAddress,
+      })
+    );
+
+    if (
+      txRes.ok &&
+      !txRes.deduplicated &&
+      '_receivedProductIds' in txRes &&
+      Array.isArray(txRes._receivedProductIds) &&
+      txRes._receivedProductIds.length > 0
+    ) {
+      await triggerProductStockEvaluationsSafe(txRes._receivedProductIds);
+      return {
+        ok: true as const,
+        status: txRes.status,
+        purchase: txRes.purchase,
+        deduplicated: false,
+      };
+    }
+    return txRes;
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
+    throw err;
+  }
 }
 
 export async function cancelPurchase(
-  actor: { id: number; role: string },
+  actor: { id: number; role: string; shopId?: number | null },
   id: number,
   reason?: string | null,
   ipAddress?: string | null
 ) {
+  if (actor.role === 'seller' && (!actor.shopId || actor.shopId <= 0)) {
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'SHOP_NOT_ASSIGNED',
+      error: 'No active shop is assigned to this shopkeeper account.',
+    };
+  }
   const { stockPurchases } = getRuntimeTables();
 
-  return runInRuntimeTransaction(async (tx) => {
+  try {
+    return await runInRuntimeTransaction(async (tx) => {
     const lockedRows = await tx
       .select({
         id: stockPurchases.id,
+        shopId: stockPurchases.shopId,
         purchaseNumber: stockPurchases.purchaseNumber,
         purchaseStatus: stockPurchases.purchaseStatus,
       })
@@ -1416,6 +1621,31 @@ export async function cancelPurchase(
       return { ok: false as const, status: 404, code: 'NOT_FOUND', error: 'Purchase not found' };
     }
     const row = lockedRows[0];
+    const recordShopId = Number(row.shopId);
+
+    if (actor.shopId && recordShopId !== actor.shopId) {
+      if (actor.role === 'seller') {
+        await writeAuditLog({
+          shopId: actor.shopId,
+          userId: actor.id,
+          userRole: actor.role,
+          action: 'CROSS_SHOP_ACCESS_DENIED',
+          actionResult: 'denied',
+          entityType: 'stock_purchase',
+          entityId: id,
+          newValues: { recordShopId, actorShopId: actor.shopId },
+          ipAddress,
+        }).catch(() => {});
+      }
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'CROSS_SHOP_ACCESS_DENIED',
+        error: 'Access denied: Purchase belongs to another shop.',
+      };
+    }
+
+    await assertShopActiveForWrite(tx, recordShopId, actor);
 
     if (row.purchaseStatus === 'received') {
       return {
@@ -1442,7 +1672,7 @@ export async function cancelPurchase(
         purchaseStatus: 'cancelled',
         cancelledBy: actor.id,
         cancelledAt: now,
-        cancelReason: reason?.trim() || 'Cancelled by owner',
+        cancelReason: reason?.trim() || (actor.role === 'owner' ? 'Cancelled by owner' : 'Cancelled by shopkeeper'),
         updatedAt: now,
       })
       .where(eq(stockPurchases.id, id))
@@ -1450,6 +1680,7 @@ export async function cancelPurchase(
 
     await writeAuditLog(
       {
+        shopId: recordShopId,
         userId: actor.id,
         userRole: actor.role,
         action: 'PURCHASE_CANCELLED',
@@ -1457,6 +1688,7 @@ export async function cancelPurchase(
         entityId: id,
         previousValues: { purchaseStatus: 'draft' },
         newValues: {
+          shopId: recordShopId,
           purchaseNumber: row.purchaseNumber,
           purchaseStatus: 'cancelled',
           cancelReason: updated.cancelReason,
@@ -1468,22 +1700,54 @@ export async function cancelPurchase(
 
     return { ok: true as const, purchase: updated };
   });
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
+    throw err;
+  }
 }
 
-export async function listPurchasePayments(purchaseId: number) {
+export async function listPurchasePayments(
+  purchaseId: number,
+  shopId?: number | null,
+  actor?: { id: number; role: string; ipAddress?: string | null }
+) {
   const db = getRuntimeDb();
   const { purchasePayments, stockPurchases, users } = getRuntimeTables();
 
   const existing = await db
-    .select({ id: stockPurchases.id })
+    .select({ id: stockPurchases.id, shopId: stockPurchases.shopId })
     .from(stockPurchases)
     .where(eq(stockPurchases.id, purchaseId))
     .limit(1);
   if (existing.length === 0) return null;
 
+  if (shopId && Number(existing[0].shopId) !== shopId) {
+    if (actor?.role === 'seller') {
+      await writeAuditLog({
+        shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'stock_purchase',
+        entityId: purchaseId,
+        newValues: { recordShopId: existing[0].shopId, actorShopId: shopId },
+        ipAddress: actor.ipAddress ?? null,
+      }).catch(() => {});
+    }
+    throw new ShopAccessError(
+      403,
+      'CROSS_SHOP_ACCESS_DENIED',
+      'Access denied: Purchase belongs to another shop.'
+    );
+  }
+
   return db
     .select({
       id: purchasePayments.id,
+      shopId: purchasePayments.shopId,
       paymentNumber: purchasePayments.paymentNumber,
       purchaseId: purchasePayments.purchaseId,
       amountPaisa: purchasePayments.amountPaisa,
@@ -1503,7 +1767,7 @@ export async function listPurchasePayments(purchaseId: number) {
 }
 
 export async function recordPurchasePayment(
-  actor: { id: number; role: string },
+  actor: { id: number; role: string; shopId?: number | null },
   purchaseId: number,
   input: {
     amountPkr: number; // already paisa
@@ -1516,6 +1780,14 @@ export async function recordPurchasePayment(
   },
   ipAddress?: string | null
 ) {
+  if (actor.role === 'seller' && (!actor.shopId || actor.shopId <= 0)) {
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'SHOP_NOT_ASSIGNED',
+      error: 'No active shop is assigned to this shopkeeper account.',
+    };
+  }
   const db = getRuntimeDb();
   const { purchasePayments, stockPurchases } = getRuntimeTables();
 
@@ -1564,7 +1836,8 @@ export async function recordPurchasePayment(
     paidAt = d;
   }
 
-  return runInRuntimeTransaction(async (tx) => {
+  try {
+    return await runInRuntimeTransaction(async (tx) => {
     if (input.idempotencyKey) {
       const existingTx = await tx
         .select()
@@ -1590,6 +1863,7 @@ export async function recordPurchasePayment(
     const lockedRows = await tx
       .select({
         id: stockPurchases.id,
+        shopId: stockPurchases.shopId,
         purchaseNumber: stockPurchases.purchaseNumber,
         totalAmountPaisa: stockPurchases.totalAmountPaisa,
         paidAmountPaisa: stockPurchases.paidAmountPaisa,
@@ -1604,6 +1878,31 @@ export async function recordPurchasePayment(
     }
 
     const row = lockedRows[0];
+    const recordShopId = Number(row.shopId);
+
+    if (actor.shopId && recordShopId !== actor.shopId) {
+      if (actor.role === 'seller') {
+        await writeAuditLog({
+          shopId: actor.shopId,
+          userId: actor.id,
+          userRole: actor.role,
+          action: 'CROSS_SHOP_ACCESS_DENIED',
+          actionResult: 'denied',
+          entityType: 'stock_purchase',
+          entityId: purchaseId,
+          newValues: { recordShopId, actorShopId: actor.shopId },
+          ipAddress,
+        }).catch(() => {});
+      }
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'CROSS_SHOP_ACCESS_DENIED',
+        error: 'Access denied: Purchase belongs to another shop.',
+      };
+    }
+
+    await assertShopActiveForWrite(tx, recordShopId, actor);
 
     if (row.purchaseStatus !== 'received') {
       return {
@@ -1643,11 +1942,14 @@ export async function recordPurchasePayment(
     const nextPaymentStatus =
       nextPaid >= totalAmount ? 'paid' : nextPaid > 0 ? 'partial' : 'unpaid';
 
-    const paymentNumber = await nextSequenceCode(tx, 'PPAY', 'purchase_payments', 'payment_number');
+    const paymentNumber = await nextSequenceCode(tx, 'PPAY', 'purchase_payments', 'payment_number', {
+      shopId: recordShopId,
+    });
 
     const [payment] = await tx
       .insert(purchasePayments)
       .values({
+        shopId: recordShopId,
         paymentNumber,
         purchaseId,
         amountPaisa: signedAmount,
@@ -1672,6 +1974,7 @@ export async function recordPurchasePayment(
       .returning();
 
     await postPurchasePaymentJournalInTx(tx, {
+      shopId: recordShopId,
       purchasePaymentId: payment.id,
       paymentNumber,
       purchaseNumber: row.purchaseNumber,
@@ -1684,6 +1987,7 @@ export async function recordPurchasePayment(
 
     await writeAuditLog(
       {
+        shopId: recordShopId,
         userId: actor.id,
         userRole: actor.role,
         action: 'PURCHASE_PAYMENT_RECORDED',
@@ -1695,6 +1999,7 @@ export async function recordPurchasePayment(
           paymentStatus: row.paymentStatus,
         },
         newValues: {
+          shopId: recordShopId,
           purchaseId,
           purchaseNumber: row.purchaseNumber,
           paymentNumber,
@@ -1717,4 +2022,95 @@ export async function recordPurchasePayment(
       deduplicated: false,
     };
   });
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
+    throw err;
+  }
+}
+
+export async function deleteDraftPurchaseSafe(
+  actor: { id: number; role: string },
+  id: number,
+  ipAddress?: string | null
+) {
+  if (actor.role !== 'owner') {
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'FORBIDDEN',
+      error: 'Only the owner can delete purchases.',
+    };
+  }
+
+  const db = getRuntimeDb();
+  const {
+    inventoryBatches,
+    purchasePayments,
+    stockPurchaseBatchAllocations,
+    stockPurchaseItems,
+    stockPurchases,
+  } = getRuntimeTables();
+
+  const [existing] = await db
+    .select()
+    .from(stockPurchases)
+    .where(eq(stockPurchases.id, id))
+    .limit(1);
+  if (!existing) {
+    return { ok: false as const, status: 404, code: 'NOT_FOUND', error: 'Purchase not found' };
+  }
+
+  if (existing.purchaseStatus === 'received') {
+    return {
+      ok: false as const,
+      status: 409,
+      code: 'PURCHASE_RECEIVED_IN_USE',
+      error: 'Cannot delete a received purchase because inventory and accounting entries were already posted.',
+    };
+  }
+
+  const [[linkedPayment], [linkedBatch]] = await Promise.all([
+    db.select({ id: purchasePayments.id }).from(purchasePayments).where(eq(purchasePayments.purchaseId, id)).limit(1),
+    db.select({ id: inventoryBatches.id }).from(inventoryBatches).where(eq(inventoryBatches.purchaseId, id)).limit(1),
+  ]);
+
+  if (linkedPayment || linkedBatch) {
+    return {
+      ok: false as const,
+      status: 409,
+      code: 'PURCHASE_HAS_LINKED_RECORDS',
+      error: 'Cannot delete this purchase because payments or inventory batches are linked to it.',
+    };
+  }
+
+  try {
+    await runInRuntimeTransaction(async (tx) => {
+      await assertShopActiveForWrite(tx, Number(existing.shopId), actor);
+      await tx.delete(stockPurchaseBatchAllocations).where(eq(stockPurchaseBatchAllocations.purchaseId, id));
+      await tx.delete(stockPurchaseItems).where(eq(stockPurchaseItems.purchaseId, id));
+      await tx.delete(stockPurchases).where(eq(stockPurchases.id, id));
+      await writeAuditLog(
+        {
+          shopId: Number(existing.shopId),
+          userId: actor.id,
+          userRole: actor.role,
+          action: 'PURCHASE_DELETED',
+          entityType: 'stock_purchase',
+          entityId: id,
+          previousValues: existing,
+          ipAddress,
+        },
+        tx
+      );
+    });
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
+    throw err;
+  }
+
+  return { ok: true as const, deletedId: id };
 }

@@ -6,6 +6,8 @@ import {
   handleApiError,
   jsonOk,
   parseQueryWithSchema,
+  resolveRouteShopScope,
+  toShopScopedActor,
 } from '../../../lib/api/index.ts';
 import { handleCheckoutPost } from '../../../lib/api/handlers/checkout.ts';
 
@@ -17,15 +19,26 @@ export async function GET(req: NextRequest) {
     const auth = await authenticateRequest(req, { checkCsrf: false });
     if (!auth.ok) return auth.response;
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
+
     const parsed = parseQueryWithSchema(req, listOrdersQuerySchema, {
       style: 'orders',
       fallbackMessage: 'Invalid order filters',
     });
     if (!parsed.ok) return parsed.response;
 
+    const actor = toShopScopedActor(auth.auth);
     const result = await listOrders(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
-      parsed.data
+      {
+        id: actor.id,
+        role: actor.role,
+        shopId: scope.mode === 'single' ? scope.shopId : null,
+      },
+      {
+        ...parsed.data,
+        shopId: scope.mode === 'single' ? scope.shopId : null,
+        shopIds: scope.mode === 'all' ? scope.shopIds : null,
+      }
     );
 
     return jsonOk({

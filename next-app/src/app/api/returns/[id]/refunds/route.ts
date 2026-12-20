@@ -12,6 +12,7 @@ import {
   jsonOk,
   parseJsonWithSchema,
   parsePositiveIntId,
+  resolveRouteShopScope,
 } from '../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -34,9 +35,13 @@ export async function GET(
       return apiError(400, 'VALIDATION_ERROR', 'Invalid return ID', 'orders');
     }
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
+    const shopId = scope.mode === 'single' ? scope.shopId : null;
+
     const result = await listReturnRefunds(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
-      returnId
+      { id: auth.auth.user.id, role: auth.auth.user.role, shopId },
+      returnId,
+      shopId
     );
     if (!result.ok) {
       return apiError(result.status, result.code, result.error, 'orders');
@@ -71,6 +76,9 @@ export async function POST(
       return apiError(400, 'VALIDATION_ERROR', 'Invalid return ID', 'orders');
     }
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
+    const shopId = scope.mode === 'single' ? scope.shopId : null;
+
     const parsed = await parseJsonWithSchema(req, recordRefundSchema, {
       style: 'orders',
       fallbackMessage: 'Invalid refund payload',
@@ -78,7 +86,7 @@ export async function POST(
     if (!parsed.ok) return parsed.response;
 
     const result = await recordReturnRefund(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
+      { id: auth.auth.user.id, role: auth.auth.user.role, shopId },
       returnId,
       parsed.data,
       getClientIp(req)

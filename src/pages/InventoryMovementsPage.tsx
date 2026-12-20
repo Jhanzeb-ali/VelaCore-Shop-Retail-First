@@ -3,6 +3,7 @@ import { ArrowLeft, Download, Search } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import { formatMovementTypeLabel } from '../shared/catalog.ts';
+import { useAuth } from '../context/AuthContext.tsx';
 import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface MovementRow {
@@ -15,8 +16,8 @@ interface MovementRow {
   quantityChange: number;
   previousQty: number;
   newQty: number;
-  unitCostSnapshotPaisa: number;
-  totalCostPaisa: number;
+  unitCostSnapshotPaisa?: number;
+  totalCostPaisa?: number;
   reason: string;
   notes: string | null;
   userName: string | null;
@@ -26,6 +27,10 @@ interface MovementRow {
 export const InventoryMovementsPage: React.FC<{ onNavigate: (path: string) => void }> = ({
   onNavigate,
 }) => {
+  const { user } = useAuth();
+  const isOwner = user?.role === 'owner';
+  const base = isOwner ? '/owner' : '/seller';
+
   const [movements, setMovements] = useState<MovementRow[]>([]);
   const [pagination, setPagination] = useState({ total: 0, page: 1, pageSize: 50, totalPages: 1 });
   const [typeFilter, setTypeFilter] = useState('all');
@@ -70,21 +75,23 @@ export const InventoryMovementsPage: React.FC<{ onNavigate: (path: string) => vo
       <div className="flex flex-wrap items-center justify-between gap-3">
         <button
           type="button"
-          onClick={() => onNavigate('/owner/inventory')}
+          onClick={() => onNavigate(`${base}/inventory`)}
           className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-slate-900"
         >
           <ArrowLeft className="h-4 w-4" />
           Back to Inventory
         </button>
 
-        <button
-          type="button"
-          onClick={() => apiDownload('/api/exports/inventory', 'velacore-inventory-movements.csv')}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
-        >
-          <Download className="h-3.5 w-3.5" />
-          Export CSV
-        </button>
+        {isOwner && (
+          <button
+            type="button"
+            onClick={() => apiDownload('/api/exports/inventory', 'velacore-inventory-movements.csv')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Export CSV
+          </button>
+        )}
       </div>
 
       {/* Filters */}
@@ -157,18 +164,18 @@ export const InventoryMovementsPage: React.FC<{ onNavigate: (path: string) => vo
                 <th className="px-4 py-3">Type</th>
                 <th className="px-4 py-3 text-right">Change</th>
                 <th className="px-4 py-3 text-right">Before → After</th>
-                <th className="px-4 py-3 text-right">Unit Cost</th>
-                <th className="px-4 py-3 text-right">Total Cost</th>
+                {isOwner && <th className="px-4 py-3 text-right">Unit Cost</th>}
+                {isOwner && <th className="px-4 py-3 text-right">Total Cost</th>}
                 <th className="px-4 py-3">Reason</th>
                 <th className="px-5 py-3">User</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
-                <TableRowsSkeleton columns={9} rows={6} />
+                <TableRowsSkeleton columns={isOwner ? 9 : 7} rows={6} />
               ) : movements.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="px-5 py-8 text-center text-slate-500">
+                  <td colSpan={isOwner ? 9 : 7} className="px-5 py-8 text-center text-slate-500">
                     No inventory movements match the current filters.
                   </td>
                 </tr>
@@ -181,7 +188,7 @@ export const InventoryMovementsPage: React.FC<{ onNavigate: (path: string) => vo
                     <td className="px-4 py-3">
                       <button
                         type="button"
-                        onClick={() => onNavigate(`/owner/products/${m.productId}`)}
+                        onClick={() => onNavigate(`${base}/products/${m.productId}`)}
                         className="font-medium text-slate-900 hover:text-blue-700 text-left"
                       >
                         {m.productName}
@@ -207,12 +214,16 @@ export const InventoryMovementsPage: React.FC<{ onNavigate: (path: string) => vo
                     <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-slate-600 whitespace-nowrap">
                       {m.previousQty} → {m.newQty}
                     </td>
-                    <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-slate-600 whitespace-nowrap">
-                      {formatPKR(m.unitCostSnapshotPaisa || 0)}
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-slate-800 whitespace-nowrap">
-                      {formatPKR(m.totalCostPaisa || 0)}
-                    </td>
+                    {isOwner && (
+                      <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-slate-600 whitespace-nowrap">
+                        {formatPKR(m.unitCostSnapshotPaisa || 0)}
+                      </td>
+                    )}
+                    {isOwner && (
+                      <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-slate-800 whitespace-nowrap">
+                        {formatPKR(m.totalCostPaisa || 0)}
+                      </td>
+                    )}
                     <td className="px-4 py-3 text-xs text-slate-600 max-w-xs">
                       <div>{m.reason}</div>
                       {m.notes && <div className="text-slate-400">{m.notes}</div>}

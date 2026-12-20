@@ -180,6 +180,7 @@ import {
   GET as nextCronDailyScanGet,
   POST as nextCronDailyScanPost,
 } from '../next-app/src/app/api/internal/jobs/daily-scan/route.ts';
+import { POST as nextOwnerConfirmActionPost } from '../next-app/src/app/api/owner/security/confirm-action/route.ts';
 
 function extractCookieToken(headers: Headers): string | null {
   const anyHeaders = headers as unknown as { getSetCookie?: () => string[] };
@@ -252,6 +253,33 @@ async function readNextResponse(res: Response) {
     json,
     cookieToken: extractCookieToken(res.headers),
   };
+}
+
+async function issueOwnerActionToken(
+  withDb: <T>(fn: () => Promise<T>) => Promise<T>,
+  cookieToken: string,
+  payload: {
+    password: string;
+    actionType: 'delete' | 'void' | 'edit' | 'archive' | 'shop_manage' | 'user_manage' | 'security_action';
+    entityType: string;
+    entityId?: number | string | null;
+    shopId?: number | null;
+  }
+): Promise<string> {
+  const res = await withDb(async () =>
+    readNextResponse(
+      await nextOwnerConfirmActionPost(
+        makeNextRequest('/api/owner/security/confirm-action', {
+          method: 'POST',
+          cookieToken,
+          body: payload,
+        })
+      )
+    )
+  );
+  assert.equal(res.status, 200);
+  assert.ok(res.json.confirmationToken);
+  return String(res.json.confirmationToken);
 }
 
 describe('Phase 4: Next.js Business API Verification Suite', () => {
@@ -500,18 +528,31 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
     assert.equal(noCsrf.status, 403);
 
     // Seller blocked from Owner-only endpoints
-    const sellerCatPost = await withDb(async () =>
+    const sellerOwnerSettings = await withDb(async () =>
       readNextResponse(
-        await nextCategoriesPost(
-          makeNextRequest('/api/categories', {
+        await nextOwnerSettingsGet(
+          makeNextRequest('/api/owner/settings', { cookieToken: sellerACookie })
+        )
+      )
+    );
+    assert.equal(sellerOwnerSettings.status, 403);
+
+    const sellerCreateSeller = await withDb(async () =>
+      readNextResponse(
+        await nextSellersPost(
+          makeNextRequest('/api/sellers', {
             method: 'POST',
             cookieToken: sellerACookie,
-            body: { name: 'Unauthorized Cat' },
+            body: {
+              fullName: 'Unauthorized Seller',
+              username: 'unauth.seller',
+              password: 'Password@123',
+            },
           })
         )
       )
     );
-    assert.equal(sellerCatPost.status, 403);
+    assert.equal(sellerCreateSeller.status, 403);
 
     const sellerAccounting = await withDb(async () =>
       readNextResponse(
@@ -560,6 +601,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest('/api/categories', {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: { name: 'Serums & Actives', description: 'Facial skincare' },
           })
         )
@@ -575,6 +617,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest(`/api/categories/${categoryId}`, {
             method: 'PATCH',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: { description: 'Active facial serums' },
           }),
           { params: Promise.resolve({ id: String(categoryId) }) }
@@ -589,6 +632,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest(`/api/categories/${categoryId}/archive`, {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
           }),
           { params: Promise.resolve({ id: String(categoryId) }) }
         )
@@ -602,6 +646,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest(`/api/categories/${categoryId}/restore`, {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
           }),
           { params: Promise.resolve({ id: String(categoryId) }) }
         )
@@ -617,6 +662,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest('/api/products/upload-image', {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: {
               fileName: 'serum-bottle.png',
               mimeType: 'image/png',
@@ -636,6 +682,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest('/api/uploads/logo', {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: {
               fileName: 'shop-logo.png',
               mimeType: 'image/png',
@@ -654,6 +701,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest('/api/uploads/document', {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: {
               fileName: 'supplier-contract.pdf',
               mimeType: 'application/pdf',
@@ -708,6 +756,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest('/api/products', {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: {
               sku: 'VC-SRM-001',
               barcode: '896110011001',
@@ -747,6 +796,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest('/api/products', {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: {
               sku: 'VC-CLN-002',
               name: 'Gentle Hydrating Cleanser',
@@ -772,6 +822,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest(`/api/products/${productId}`, {
             method: 'PATCH',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: { sellingPricePkr: 2600, priceChangeReason: 'Launch markup' },
           }),
           { params: Promise.resolve({ id: String(productId) }) }
@@ -804,18 +855,26 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
     assert.equal(nextSellerProd.json.product.purchasePricePaisa, undefined);
     assert.equal(nextSellerProd.json.product.sellingPricePaisa, 260000);
 
-    // Delete empty category rejection vs product delete image check
+    // Delete in-use category requires Owner reauth & rejects cleanly when products are assigned
+    const delCatToken = await issueOwnerActionToken(withDb, ownerCookie, {
+      password: 'OwnerP4@Password!',
+      actionType: 'delete',
+      entityType: 'category',
+      entityId: categoryId,
+    });
     const delCat = await withDb(async () =>
       readNextResponse(
         await nextCategoryDelete(
           makeNextRequest(`/api/categories/${categoryId}`, {
             method: 'DELETE',
             cookieToken: ownerCookie,
-          })
+            headers: { 'x-owner-action-token': delCatToken },
+          }),
+          { params: Promise.resolve({ id: String(categoryId) }) }
         )
       )
     );
-    assert.ok(delCat.status >= 400); // Active products assigned
+    assert.equal(delCat.status, 409); // Active products assigned
   });
 
   it('4. executes Suppliers, Purchases, Opening Stock, Batches, Adjustments & Stock Counts with Parity', async () => {
@@ -825,6 +884,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest('/api/suppliers', {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: {
               name: 'Karachi Derma Distributors',
               contactPerson: 'Bilal Tariq',
@@ -844,6 +904,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest(`/api/suppliers/${supplierId}/notes`, {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: { note: 'Net-15 trade terms approved' },
           }),
           { params: Promise.resolve({ id: String(supplierId) }) }
@@ -859,6 +920,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest('/api/inventory/opening-stock', {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: {
               productId,
               quantity: 2,
@@ -879,6 +941,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest('/api/purchases', {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: {
               supplierId,
               supplierInvoiceNumber: 'KDD-2026-01',
@@ -910,6 +973,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest(`/api/purchases/${purchaseId}/receive`, {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: { paymentMethod: 'cash', paidAmountPkr: 5000 },
           }),
           { params: Promise.resolve({ id: String(purchaseId) }) }
@@ -925,6 +989,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest(`/api/purchases/${purchaseId}/payments`, {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: { amountPkr: 5400, paymentMethod: 'bank_transfer', referenceNumber: 'IBFT-99' },
           }),
           { params: Promise.resolve({ id: String(purchaseId) }) }
@@ -953,6 +1018,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest(`/api/inventory/batches/${batchId}/quarantine`, {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: { reason: 'Label inspection' },
           }),
           { params: Promise.resolve({ id: String(batchId) }) }
@@ -967,6 +1033,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest(`/api/inventory/batches/${batchId}/release`, {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: { reason: 'Labels verified OK' },
           }),
           { params: Promise.resolve({ id: String(batchId) }) }
@@ -982,6 +1049,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest('/api/inventory/adjustments', {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: {
               productId,
               adjustmentType: 'manual_increase',
@@ -1000,6 +1068,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest('/api/inventory/adjust', {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: {
               productId,
               adjustmentType: 'manual_decrease',
@@ -1018,6 +1087,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest('/api/inventory/damaged', {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: { productId, quantity: 1, reason: 'Broken dropper' },
           })
         )
@@ -1032,6 +1102,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest('/api/inventory/stock-counts', {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: { scopeType: 'category', categoryId, notes: 'Cycle count' },
           })
         )
@@ -1059,6 +1130,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest(`/api/inventory/stock-counts/${scId}`, {
             method: 'PATCH',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: { items: scItems },
           }),
           { params: Promise.resolve({ id: String(scId) }) }
@@ -1073,6 +1145,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest(`/api/inventory/stock-counts/${scId}/complete`, {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: {},
           }),
           { params: Promise.resolve({ id: String(scId) }) }
@@ -1234,8 +1307,8 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
     orderId = coRes.json.order.id;
     invoiceId = coRes.json.invoice.id;
 
-    // Cross-seller IDOR block: Seller B cannot view or pay Seller A's order
-    const idorGet = await withDb(async () =>
+    // Same-branch Shopkeeper B can view Shop 1 order detail (cross-shop isolation is enforced across shops)
+    const sameShopGet = await withDb(async () =>
       readNextResponse(
         await nextOrderDetailGet(
           makeNextRequest(`/api/orders/${orderId}`, { cookieToken: sellerBCookie }),
@@ -1243,7 +1316,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
         )
       )
     );
-    assert.equal(idorGet.status, 403);
+    assert.equal(sameShopGet.status, 200);
 
     // Record partial payment on order 1 (remaining 3800 PKR)
     const payOrder = await withDb(async () =>
@@ -1428,12 +1501,23 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
     );
     assert.equal(ord3.status, 201);
 
+    const cancelToken = await issueOwnerActionToken(withDb, ownerCookie, {
+      password: 'OwnerP4@Password!',
+      actionType: 'void',
+      entityType: 'order',
+      entityId: ord3.json.order.id,
+    });
+
     const cancelRes = await withDb(async () =>
       readNextResponse(
         await nextOrderCancelPost(
           makeNextRequest(`/api/orders/${ord3.json.order.id}/cancel`, {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: {
+              'x-shop-id': '1',
+              'x-owner-action-token': cancelToken,
+            },
             body: { reason: 'Customer cancelled before pickup' },
           }),
           { params: Promise.resolve({ id: String(ord3.json.order.id) }) }
@@ -1464,6 +1548,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest('/api/expense-categories', {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: { name: 'Utilities & Internet', accountId: expenseAcc.id },
           })
         )
@@ -1478,6 +1563,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest('/api/expenses/attachments', {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: {
               fileName: 'electric-bill.pdf',
               mimeType: 'application/pdf',
@@ -1495,6 +1581,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest('/api/expenses', {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: {
               categoryId: expenseCategoryId,
               description: 'Shop Electricity Bill',
@@ -1518,6 +1605,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest(`/api/expenses/${expenseId}/post`, {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: { paidAmountPkr: 400, paymentMethod: 'cash' },
           }),
           { params: Promise.resolve({ id: String(expenseId) }) }
@@ -1532,6 +1620,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest(`/api/expenses/${expenseId}/payments`, {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: { amountPkr: 400, paymentMethod: 'cash' },
           }),
           { params: Promise.resolve({ id: String(expenseId) }) }
@@ -1540,18 +1629,26 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
     );
     assert.equal(expPay.status, 201);
 
+    const delExpToken = await issueOwnerActionToken(withDb, ownerCookie, {
+      password: 'OwnerP4@Password!',
+      actionType: 'delete',
+      entityType: 'expense',
+      entityId: expenseId,
+    });
     const expDel = await withDb(async () =>
       readNextResponse(
         await nextExpenseDelete(
           makeNextRequest(`/api/expenses/${expenseId}`, {
             method: 'DELETE',
             cookieToken: ownerCookie,
-          })
+            headers: { 'x-owner-action-token': delExpToken },
+          }),
+          { params: Promise.resolve({ id: String(expenseId) }) }
         )
       )
     );
-    assert.equal(expDel.status, 405);
-    assert.equal(expDel.json.code, 'IMMUTABLE_FINANCIAL_RECORD');
+    assert.equal(expDel.status, 409);
+    assert.equal(expDel.json.code, 'ONLY_DRAFT_DELETABLE');
 
     // Accounting health + P&L + PDF + CSV + Cash movement + Maintenance backfill
     const cashMov = await withDb(async () =>
@@ -1560,6 +1657,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest('/api/accounting/cash-bank/movements', {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: {
               movementType: 'owner_capital',
               accountCode: '1000',
@@ -1792,12 +1890,20 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
     assert.equal(dlBak.status, 200);
     assert.ok(dlBak.headers.get('x-backup-sha256'));
 
+    const isoRestoreToken = await issueOwnerActionToken(withDb, ownerCookie, {
+      password: 'OwnerP4@Password!',
+      actionType: 'security_action',
+      entityType: 'database_backup',
+      entityId: backupId,
+    });
+
     const isoRestore = await withDb(async () =>
       readNextResponse(
         await nextOwnerBackupRestorePost(
           makeNextRequest(`/api/owner/backups/${backupId}/restore`, {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-owner-action-token': isoRestoreToken },
             body: {
               mode: 'isolated_schema_verify',
               confirmationPhrase: `VERIFY RESTORE ${backupNumber}`,
@@ -1809,12 +1915,20 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
     );
     assert.equal(isoRestore.status, 200);
 
+    const liveRestoreToken = await issueOwnerActionToken(withDb, ownerCookie, {
+      password: 'OwnerP4@Password!',
+      actionType: 'security_action',
+      entityType: 'database_backup',
+      entityId: backupId,
+    });
+
     const liveRestore = await withDb(async () =>
       readNextResponse(
         await nextOwnerBackupRestorePost(
           makeNextRequest(`/api/owner/backups/${backupId}/restore`, {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-owner-action-token': liveRestoreToken },
             body: {
               mode: 'controlled_apply',
               confirmationPhrase: `RESTORE LIVE ${backupNumber}`,
@@ -2021,6 +2135,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest('/api/uploads/presign', {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: {
               purpose: 'document',
               fileName: 'large-supplier-dossier.pdf',
@@ -2051,6 +2166,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest('/api/uploads/complete', {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: {
               purpose: 'document',
               storageKey: presignRes.json.storageKey,
@@ -2074,6 +2190,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest('/api/uploads/presign', {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: {
               purpose: 'document',
               fileName: 'evil.pdf',
@@ -2098,6 +2215,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest('/api/uploads/complete', {
             method: 'POST',
             cookieToken: ownerCookie,
+            headers: { 'x-shop-id': '1' },
             body: {
               purpose: 'document',
               storageKey: spoofPresign.json.storageKey,

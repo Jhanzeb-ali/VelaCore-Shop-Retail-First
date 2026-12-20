@@ -263,7 +263,7 @@ export const OrdersPage: React.FC<{
               onChange={(e) => setSellerId(e.target.value)}
               className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
             >
-              <option value="">All Sellers</option>
+              <option value="">All Shopkeepers</option>
               {sellers.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.fullName}
@@ -294,7 +294,7 @@ export const OrdersPage: React.FC<{
               <tr>
                 <th className="px-5 py-3">Order / Invoice</th>
                 <th className="px-4 py-3">Customer</th>
-                <th className="px-4 py-3">Seller</th>
+                <th className="px-4 py-3">Shopkeeper</th>
                 <th className="px-4 py-3">Date (PKT)</th>
                 <th className="px-4 py-3 text-right">Total</th>
                 <th className="px-4 py-3 text-right">Paid</th>

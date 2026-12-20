@@ -1,7 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Download, PackageSearch, PlusSquare, RotateCcw, Search } from 'lucide-react';
+import {
+  BarChart3,
+  Boxes,
+  CreditCard,
+  Download,
+  PackageSearch,
+  PlusSquare,
+  RotateCcw,
+  Search,
+  ShoppingBag,
+  Store,
+} from 'lucide-react';
 import { apiFetch, apiPostDownload } from '../lib/api.ts';
 import { formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
+import { useAuth } from '../context/AuthContext.tsx';
 import {
   HorizontalMetricChart,
   OrderVolumeChart,
@@ -115,6 +127,7 @@ interface CatalogProductItem {
 export const SellerDashboardPage: React.FC<{ onNavigate: (path: string) => void }> = ({
   onNavigate,
 }) => {
+  const { user, settings } = useAuth();
   const [preset, setPreset] = useState<AnalyticsPreset>('last30days');
   const [customStart, setCustomStart] = useState('');
   const [customEnd, setCustomEnd] = useState('');
@@ -161,7 +174,7 @@ export const SellerDashboardPage: React.FC<{ onNavigate: (path: string) => void 
       setActivity(actRes);
       setCatalogProducts(catRes.products || []);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to load seller workspace');
+      setError(err instanceof Error ? err.message : 'Failed to load branch workspace');
     } finally {
       setLoading(false);
     }
@@ -242,6 +255,56 @@ export const SellerDashboardPage: React.FC<{ onNavigate: (path: string) => void 
 
   return (
     <div className="space-y-6">
+      {/* Assigned Branch Banner */}
+      <div className="rounded-xl border border-slate-200 bg-white px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-blue-50 text-blue-700 border border-blue-100 shrink-0">
+            <Store className="h-4 w-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-xs text-slate-500">Assigned Shop Branch</div>
+            <div className="font-display text-sm font-semibold text-slate-900 truncate">
+              {user?.assignedShopCode ? `${user.assignedShopCode} · ` : ''}
+              {user?.assignedShopName || settings?.shopName || 'Branch Counter'}
+            </div>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <button
+            type="button"
+            onClick={() => onNavigate('/seller/inventory')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-100"
+          >
+            <Boxes className="h-3.5 w-3.5 text-slate-500" />
+            Branch Stock
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('/seller/purchases')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-100"
+          >
+            <ShoppingBag className="h-3.5 w-3.5 text-slate-500" />
+            Purchases
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('/seller/expenses')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-100"
+          >
+            <CreditCard className="h-3.5 w-3.5 text-slate-500" />
+            Expenses
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('/seller/reports')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-100"
+          >
+            <BarChart3 className="h-3.5 w-3.5 text-slate-500" />
+            Branch Reports
+          </button>
+        </div>
+      </div>
+
       {/* Quick Counter Shortcuts */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <button
@@ -287,7 +350,7 @@ export const SellerDashboardPage: React.FC<{ onNavigate: (path: string) => void 
             loading={loading}
           />
           <div className="text-[11px] text-slate-500 mt-1.5 font-mono">
-            My Personal Counter Workspace · {summary.range.label} ({summary.range.startYmd} to{' '}
+            Shopkeeper Counter Workspace · {summary.range.label} ({summary.range.startYmd} to{' '}
             {summary.range.endYmd}, PKT)
           </div>
         </div>
@@ -480,9 +543,13 @@ export const SellerDashboardPage: React.FC<{ onNavigate: (path: string) => void 
                       <td className="px-5 py-2.5 font-medium text-slate-900 text-xs">{p.name}</td>
                       <td className="px-4 py-2.5 font-mono text-xs text-slate-500">{p.sku}</td>
                       <td className="px-4 py-2.5 text-right font-mono text-xs tabular-nums">
-                        <span className={p.currentQty === 0 ? 'text-rose-700 font-semibold' : ''}>
-                          {p.currentQty} {p.unit}
-                        </span>
+                        {p.currentQty <= 0 ? (
+                          <span className="text-rose-700 font-bold">SOLD OUT</span>
+                        ) : (
+                          <span>
+                            {p.currentQty} {p.unit}
+                          </span>
+                        )}
                       </td>
                       <td className="px-5 py-2.5 text-right font-mono text-xs font-medium tabular-nums">
                         {formatPKR(p.sellingPricePaisa)}

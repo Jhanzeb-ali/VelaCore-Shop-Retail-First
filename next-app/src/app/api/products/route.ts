@@ -6,6 +6,7 @@ import {
 import {
   createProduct,
   listProducts,
+  sanitizeProductForRole,
 } from '@velacore/server/services/product.service.ts';
 import {
   apiError,
@@ -13,8 +14,9 @@ import {
   getClientIp,
   handleApiError,
   jsonOk,
-  parseJsonWithSchema,
   parseQueryWithSchema,
+  parseRawJson,
+  resolveRouteShopScope,
 } from '../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -27,6 +29,8 @@ export async function GET(req: NextRequest) {
       permission: 'products:read',
     });
     if (!auth.ok) return auth.response;
+
+    const scope = await resolveRouteShopScope(req, auth.auth);
 
     const parsed = parseQueryWithSchema(req, listProductsQuerySchema, {
       fallbackMessage: 'Invalid product query',
@@ -41,14 +45,18 @@ export async function GET(req: NextRequest) {
       page: parsed.data.page,
       pageSize: parsed.data.pageSize,
       role: auth.auth.user.role,
+      shopId: scope.mode === 'single' ? scope.shopId : null,
+      shopIds: scope.mode === 'all' ? scope.shopIds : null,
     });
-    if (!result.ok) {
-      return apiError(result.status, result.code, result.error);
-    }
+
+    const products =
+      auth.auth.user.role === 'owner'
+        ? result.products
+        : result.products.map((p) => sanitizeProductForRole(p, auth.auth.user.role));
 
     return jsonOk({
       success: true,
-      products: result.products,
+      products,
       pagination: result.pagination,
     });
   } catch (error) {
@@ -61,26 +69,48 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   try {
     const auth = await authenticateRequest(req, {
-      ownerOnly: true,
       permission: 'products:manage',
     });
     if (!auth.ok) return auth.response;
 
-    const parsed = await parseJsonWithSchema(req, createProductSchema, {
-      fallbackMessage: 'Invalid product data',
+    const rawRes = await parseRawJson(req);
+    if (!rawRes.ok) return rawRes.response;
+
+    const parsed = createProductSchema.safeParse(rawRes.data);
+    if (!parsed.success) {
+      return apiError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid product data'
+      );
+    }
+
+    const scope = await resolveRouteShopScope(req, auth.auth, {
+      body: (rawRes.data && typeof rawRes.data === 'object' ? rawRes.data : null) as Record<
+        string,
+        unknown
+      > | null,
+      requireSingleShopForWrite: true,
     });
-    if (!parsed.ok) return parsed.response;
+    if (scope.mode !== 'single') {
+      return apiError(400, 'SHOP_REQUIRED_FOR_WRITE', 'Please select an active shop first.');
+    }
 
     const result = await createProduct(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
-      parsed.data,
+      { id: auth.auth.user.id, role: auth.auth.user.role, shopId: scope.shopId },
+      { ...parsed.data, shopId: scope.shopId },
       getClientIp(req)
     );
     if (!result.ok) {
       return apiError(result.status, result.code, result.error);
     }
 
-    return jsonOk({ success: true, product: result.product }, 201);
+    const product =
+      auth.auth.user.role === 'owner'
+        ? result.product
+        : sanitizeProductForRole(result.product, auth.auth.user.role);
+
+    return jsonOk({ success: true, product }, 201);
   } catch (error) {
     return handleApiError('Next.js POST /api/products error:', error, {
       fallbackMessage: 'Failed to create product',

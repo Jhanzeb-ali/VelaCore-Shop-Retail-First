@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { createClient } from '@libsql/client';
-import { and, desc, eq, lte, ne } from 'drizzle-orm';
+import { and, desc, eq, getTableColumns, lte, ne } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/libsql';
 import { sqlCountAllInt, toBool, toDateValue } from '../../db/dialect.ts';
 import {
   assertNoActiveRuntimeTransaction,
@@ -10,8 +11,14 @@ import {
   getRuntimeTables,
   getRuntimeTursoClient,
 } from '../../db/runtime.ts';
-import { initializeTursoCompleteSchema } from '../../db/sqlite-init.ts';
-import { ensureShopDefaults, getKarachiDateParts } from '../format.ts';
+import {
+  EXPECTED_SCHEMA_VERSION,
+  EXPECTED_SCHEMA_VERSION_KEY,
+  initializeTursoCompleteSchema,
+} from '../../db/sqlite-init.ts';
+import { sqliteBusinessSchema } from '../../db/sqlite-schema.ts';
+import { sequenceCounters, tursoFoundationSchema } from '../../db/turso-schema.ts';
+import { ensurePlatformDefaults, getKarachiDateParts } from '../format.ts';
 import { withLockLease } from '../lib/turso/primitives.ts';
 import { writeAuditLog } from '../security.ts';
 import {
@@ -27,6 +34,8 @@ import {
 interface BackupPayload {
   metadata: {
     formatVersion: number;
+    schemaVersion?: number;
+    schemaVersionKey?: string;
     app: string;
     databaseEngine: string;
     backupNumber: string;
@@ -39,6 +48,10 @@ interface BackupPayload {
 }
 
 const REQUIRED_BACKUP_TABLES = [
+  'sequenceCounters',
+  'shops',
+  'platformSettings',
+  'users',
   'categories',
   'products',
   'inventoryBalances',
@@ -64,6 +77,92 @@ const REQUIRED_BACKUP_TABLES = [
   'journalEntries',
   'journalEntryLines',
   'shopSettings',
+  'shopNotificationSettings',
+  'userNotificationPreferences',
+  'productAlertStates',
+] as const;
+
+const RESTORE_TABLE_ORDER = [
+  { key: 'sequenceCounters', sqlName: 'sequence_counters', table: sequenceCounters },
+  { key: 'shops', sqlName: 'shops', table: sqliteBusinessSchema.shops },
+  { key: 'platformSettings', sqlName: 'platform_settings', table: sqliteBusinessSchema.platformSettings },
+  { key: 'users', sqlName: 'users', table: sqliteBusinessSchema.users },
+  { key: 'categories', sqlName: 'categories', table: sqliteBusinessSchema.categories },
+  { key: 'suppliers', sqlName: 'suppliers', table: sqliteBusinessSchema.suppliers },
+  { key: 'customers', sqlName: 'customers', table: sqliteBusinessSchema.customers },
+  { key: 'chartOfAccounts', sqlName: 'chart_of_accounts', table: sqliteBusinessSchema.chartOfAccounts },
+  { key: 'shopSettings', sqlName: 'shop_settings', table: sqliteBusinessSchema.shopSettings },
+  { key: 'uploadedAssets', sqlName: 'uploaded_assets', table: sqliteBusinessSchema.uploadedAssets },
+  { key: 'products', sqlName: 'products', table: sqliteBusinessSchema.products },
+  { key: 'supplierNotes', sqlName: 'supplier_notes', table: sqliteBusinessSchema.supplierNotes },
+  { key: 'expenseCategories', sqlName: 'expense_categories', table: sqliteBusinessSchema.expenseCategories },
+  { key: 'auditLogs', sqlName: 'audit_logs', table: sqliteBusinessSchema.auditLogs },
+  { key: 'notifications', sqlName: 'notifications', table: sqliteBusinessSchema.notifications },
+  {
+    key: 'shopNotificationSettings',
+    sqlName: 'shop_notification_settings',
+    table: sqliteBusinessSchema.shopNotificationSettings,
+  },
+  {
+    key: 'userNotificationPreferences',
+    sqlName: 'user_notification_preferences',
+    table: sqliteBusinessSchema.userNotificationPreferences,
+  },
+  { key: 'scheduledJobRuns', sqlName: 'scheduled_job_runs', table: sqliteBusinessSchema.scheduledJobRuns },
+  { key: 'databaseBackups', sqlName: 'database_backups', table: sqliteBusinessSchema.databaseBackups },
+  { key: 'customerNotes', sqlName: 'customer_notes', table: sqliteBusinessSchema.customerNotes },
+  { key: 'inventoryBalances', sqlName: 'inventory_balances', table: sqliteBusinessSchema.inventoryBalances },
+  { key: 'productPriceHistory', sqlName: 'product_price_history', table: sqliteBusinessSchema.productPriceHistory },
+  { key: 'productAlertStates', sqlName: 'product_alert_states', table: sqliteBusinessSchema.productAlertStates },
+  {
+    key: 'notificationDeliveryLogs',
+    sqlName: 'notification_delivery_logs',
+    table: sqliteBusinessSchema.notificationDeliveryLogs,
+  },
+  {
+    key: 'databaseRestoreLogs',
+    sqlName: 'database_restore_logs',
+    table: sqliteBusinessSchema.databaseRestoreLogs,
+  },
+  { key: 'stockPurchases', sqlName: 'stock_purchases', table: sqliteBusinessSchema.stockPurchases },
+  { key: 'stockPurchaseItems', sqlName: 'stock_purchase_items', table: sqliteBusinessSchema.stockPurchaseItems },
+  { key: 'purchasePayments', sqlName: 'purchase_payments', table: sqliteBusinessSchema.purchasePayments },
+  { key: 'inventoryBatches', sqlName: 'inventory_batches', table: sqliteBusinessSchema.inventoryBatches },
+  {
+    key: 'stockPurchaseBatchAllocations',
+    sqlName: 'stock_purchase_batch_allocations',
+    table: sqliteBusinessSchema.stockPurchaseBatchAllocations,
+  },
+  { key: 'inventoryMovements', sqlName: 'inventory_movements', table: sqliteBusinessSchema.inventoryMovements },
+  { key: 'stockCounts', sqlName: 'stock_counts', table: sqliteBusinessSchema.stockCounts },
+  { key: 'stockCountItems', sqlName: 'stock_count_items', table: sqliteBusinessSchema.stockCountItems },
+  { key: 'orders', sqlName: 'orders', table: sqliteBusinessSchema.orders },
+  { key: 'orderItems', sqlName: 'order_items', table: sqliteBusinessSchema.orderItems },
+  {
+    key: 'saleBatchAllocations',
+    sqlName: 'sale_batch_allocations',
+    table: sqliteBusinessSchema.saleBatchAllocations,
+  },
+  { key: 'returns', sqlName: 'returns', table: sqliteBusinessSchema.returns },
+  { key: 'returnItems', sqlName: 'return_items', table: sqliteBusinessSchema.returnItems },
+  {
+    key: 'returnBatchAllocations',
+    sqlName: 'return_batch_allocations',
+    table: sqliteBusinessSchema.returnBatchAllocations,
+  },
+  { key: 'refunds', sqlName: 'refunds', table: sqliteBusinessSchema.refunds },
+  { key: 'payments', sqlName: 'payments', table: sqliteBusinessSchema.payments },
+  { key: 'invoices', sqlName: 'invoices', table: sqliteBusinessSchema.invoices },
+  { key: 'paymentReceipts', sqlName: 'payment_receipts', table: sqliteBusinessSchema.paymentReceipts },
+  { key: 'expenses', sqlName: 'expenses', table: sqliteBusinessSchema.expenses },
+  { key: 'expensePayments', sqlName: 'expense_payments', table: sqliteBusinessSchema.expensePayments },
+  { key: 'journalEntries', sqlName: 'journal_entries', table: sqliteBusinessSchema.journalEntries },
+  { key: 'journalEntryLines', sqlName: 'journal_entry_lines', table: sqliteBusinessSchema.journalEntryLines },
+  {
+    key: 'cashAccountMovements',
+    sqlName: 'cash_account_movements',
+    table: sqliteBusinessSchema.cashAccountMovements,
+  },
 ] as const;
 
 function getBackupEncryptionKey(): Buffer | null {
@@ -87,6 +186,8 @@ export async function generateFullSnapshotPayload(params: {
 }): Promise<BackupPayload> {
   const db = getRuntimeDb();
   const {
+    shops,
+    platformSettings,
     users,
     categories,
     products,
@@ -126,146 +227,194 @@ export async function generateFullSnapshotPayload(params: {
     userNotificationPreferences,
     productAlertStates,
     scheduledJobRuns,
+    uploadedAssets,
+    notifications,
+    notificationDeliveryLogs,
+    databaseBackups,
+    databaseRestoreLogs,
     auditLogs,
   } = getRuntimeTables();
+
   const [
+    seqRows,
+    shopRows,
+    platformSettingRows,
     userRows,
     catRows,
-    prodRows,
-    balRows,
-    batchRows,
     supRows,
-    supNoteRows,
     custRows,
+    coaRows,
+    setRows,
+    assetRows,
+    prodRows,
+    supNoteRows,
+    expCatRows,
+    audRows,
+    notifRows,
+    notifSetRows,
+    userPrefRows,
+    jobRunRows,
+    dbBackupRows,
     custNoteRows,
+    balRows,
+    phRows,
+    alertStateRows,
+    notifDeliveryRows,
+    dbRestoreRows,
+    purRows,
+    piRows,
+    purPayRows,
+    batchRows,
+    purAllocRows,
+    movRows,
+    scRows,
+    sciRows,
     ordRows,
     oiRows,
     saleAllocRows,
-    invRows,
     retRows,
     riRows,
     retAllocRows,
     rfdRows,
     payRows,
+    invRows,
     rcpRows,
-    movRows,
-    purRows,
-    piRows,
-    purAllocRows,
-    purPayRows,
-    phRows,
-    scRows,
-    sciRows,
     expRows,
-    expCatRows,
     expPayRows,
-    coaRows,
     jeRows,
     jelRows,
     cashMovRows,
-    setRows,
-    notifSetRows,
-    userPrefRows,
-    alertStateRows,
-    jobRunRows,
-    audRows,
   ] = await Promise.all([
-    // Never include passwordHash inside snapshot metadata unless full DB dump — keep safe user identities cleanly
+    db.select().from(sequenceCounters),
+    db.select().from(shops),
+    db.select().from(platformSettings),
+    // Strictly exclude passwordHash & auth credentials from snapshot
     db
       .select({
         id: users.id,
+        uid: users.uid,
         username: users.username,
         email: users.email,
         fullName: users.fullName,
         phone: users.phone,
         role: users.role,
+        assignedShopId: users.assignedShopId,
+        mustChangePassword: users.mustChangePassword,
         isActive: users.isActive,
         lastLoginAt: users.lastLoginAt,
+        archivedAt: users.archivedAt,
         createdAt: users.createdAt,
+        updatedAt: users.updatedAt,
       })
       .from(users),
     db.select().from(categories),
-    db.select().from(products),
-    db.select().from(inventoryBalances),
-    db.select().from(inventoryBatches),
     db.select().from(suppliers),
-    db.select().from(supplierNotes),
     db.select().from(customers),
+    db.select().from(chartOfAccounts),
+    db.select().from(shopSettings),
+    db
+      .select({
+        id: uploadedAssets.id,
+        shopId: uploadedAssets.shopId,
+        storageKey: uploadedAssets.storageKey,
+        fileName: uploadedAssets.fileName,
+        mimeType: uploadedAssets.mimeType,
+        sizeBytes: uploadedAssets.sizeBytes,
+        checksumSha256: uploadedAssets.checksumSha256,
+        r2Url: uploadedAssets.r2Url,
+        uploadedBy: uploadedAssets.uploadedBy,
+        createdAt: uploadedAssets.createdAt,
+      })
+      .from(uploadedAssets),
+    db.select().from(products),
+    db.select().from(supplierNotes),
+    db.select().from(expenseCategories),
+    db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(5000),
+    db.select().from(notifications),
+    db.select().from(shopNotificationSettings),
+    db.select().from(userNotificationPreferences),
+    db.select().from(scheduledJobRuns).orderBy(desc(scheduledJobRuns.startedAt)).limit(500),
+    db.select().from(databaseBackups),
     db.select().from(customerNotes),
+    db.select().from(inventoryBalances),
+    db.select().from(productPriceHistory),
+    db.select().from(productAlertStates),
+    db.select().from(notificationDeliveryLogs),
+    db.select().from(databaseRestoreLogs),
+    db.select().from(stockPurchases),
+    db.select().from(stockPurchaseItems),
+    db.select().from(purchasePayments),
+    db.select().from(inventoryBatches),
+    db.select().from(stockPurchaseBatchAllocations),
+    db.select().from(inventoryMovements),
+    db.select().from(stockCounts),
+    db.select().from(stockCountItems),
     db.select().from(orders),
     db.select().from(orderItems),
     db.select().from(saleBatchAllocations),
-    db.select().from(invoices),
     db.select().from(returns),
     db.select().from(returnItems),
     db.select().from(returnBatchAllocations),
     db.select().from(refunds),
     db.select().from(payments),
+    db.select().from(invoices),
     db.select().from(paymentReceipts),
-    db.select().from(inventoryMovements),
-    db.select().from(stockPurchases),
-    db.select().from(stockPurchaseItems),
-    db.select().from(stockPurchaseBatchAllocations),
-    db.select().from(purchasePayments),
-    db.select().from(productPriceHistory),
-    db.select().from(stockCounts),
-    db.select().from(stockCountItems),
     db.select().from(expenses),
-    db.select().from(expenseCategories),
     db.select().from(expensePayments),
-    db.select().from(chartOfAccounts),
     db.select().from(journalEntries),
     db.select().from(journalEntryLines),
     db.select().from(cashAccountMovements),
-    db.select().from(shopSettings),
-    db.select().from(shopNotificationSettings),
-    db.select().from(userNotificationPreferences),
-    db.select().from(productAlertStates),
-    db.select().from(scheduledJobRuns).orderBy(desc(scheduledJobRuns.startedAt)).limit(500),
-    db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(5000),
   ]);
 
   const data: Record<string, unknown[]> = {
+    sequenceCounters: seqRows,
+    shops: shopRows,
+    platformSettings: platformSettingRows,
     users: userRows,
     categories: catRows,
-    products: prodRows,
-    inventoryBalances: balRows,
-    inventoryBatches: batchRows,
     suppliers: supRows,
-    supplierNotes: supNoteRows,
     customers: custRows,
+    chartOfAccounts: coaRows,
+    shopSettings: setRows,
+    uploadedAssets: assetRows,
+    products: prodRows,
+    supplierNotes: supNoteRows,
+    expenseCategories: expCatRows,
+    auditLogs: audRows,
+    notifications: notifRows,
+    shopNotificationSettings: notifSetRows,
+    userNotificationPreferences: userPrefRows,
+    scheduledJobRuns: jobRunRows,
+    databaseBackups: dbBackupRows,
     customerNotes: custNoteRows,
+    inventoryBalances: balRows,
+    productPriceHistory: phRows,
+    productAlertStates: alertStateRows,
+    notificationDeliveryLogs: notifDeliveryRows,
+    databaseRestoreLogs: dbRestoreRows,
+    stockPurchases: purRows,
+    stockPurchaseItems: piRows,
+    purchasePayments: purPayRows,
+    inventoryBatches: batchRows,
+    stockPurchaseBatchAllocations: purAllocRows,
+    inventoryMovements: movRows,
+    stockCounts: scRows,
+    stockCountItems: sciRows,
     orders: ordRows,
     orderItems: oiRows,
     saleBatchAllocations: saleAllocRows,
-    invoices: invRows,
     returns: retRows,
     returnItems: riRows,
     returnBatchAllocations: retAllocRows,
     refunds: rfdRows,
     payments: payRows,
+    invoices: invRows,
     paymentReceipts: rcpRows,
-    inventoryMovements: movRows,
-    stockPurchases: purRows,
-    stockPurchaseItems: piRows,
-    stockPurchaseBatchAllocations: purAllocRows,
-    purchasePayments: purPayRows,
-    productPriceHistory: phRows,
-    stockCounts: scRows,
-    stockCountItems: sciRows,
     expenses: expRows,
-    expenseCategories: expCatRows,
     expensePayments: expPayRows,
-    chartOfAccounts: coaRows,
     journalEntries: jeRows,
     journalEntryLines: jelRows,
     cashAccountMovements: cashMovRows,
-    shopSettings: setRows,
-    shopNotificationSettings: notifSetRows,
-    userNotificationPreferences: userPrefRows,
-    productAlertStates: alertStateRows,
-    scheduledJobRuns: jobRunRows,
-    auditLogs: audRows,
   };
 
   const counts: Record<string, number> = {};
@@ -276,6 +425,8 @@ export async function generateFullSnapshotPayload(params: {
   return {
     metadata: {
       formatVersion: 2,
+      schemaVersion: EXPECTED_SCHEMA_VERSION,
+      schemaVersionKey: EXPECTED_SCHEMA_VERSION_KEY,
       app: 'VelaCore',
       databaseEngine: 'Turso (libSQL)',
       backupNumber: params.backupNumber,
@@ -450,6 +601,28 @@ export function decodeAndVerifyBackupBuffer(params: {
     };
   }
 
+  if (
+    parsed.metadata.schemaVersion !== undefined &&
+    Number(parsed.metadata.schemaVersion) !== EXPECTED_SCHEMA_VERSION
+  ) {
+    return {
+      ok: false,
+      code: 'INCOMPATIBLE_SCHEMA_VERSION',
+      error: `Backup schema version (${String(parsed.metadata.schemaVersion)}) does not match expected schema version (${EXPECTED_SCHEMA_VERSION})`,
+    };
+  }
+
+  if (
+    parsed.metadata.schemaVersionKey !== undefined &&
+    parsed.metadata.schemaVersionKey !== EXPECTED_SCHEMA_VERSION_KEY
+  ) {
+    return {
+      ok: false,
+      code: 'INCOMPATIBLE_SCHEMA_VERSION',
+      error: `Backup schema version key ("${String(parsed.metadata.schemaVersionKey)}") does not match expected "${EXPECTED_SCHEMA_VERSION_KEY}"`,
+    };
+  }
+
   for (const reqTable of REQUIRED_BACKUP_TABLES) {
     if (!Array.isArray(parsed.data[reqTable])) {
       return {
@@ -594,14 +767,17 @@ export async function createPersistentBackup(params: {
   }
 
   assertNoActiveRuntimeTransaction('Create persistent R2 backup');
-  await ensureShopDefaults();
+  await ensurePlatformDefaults();
 
   const db = getRuntimeDb();
-  const { shopSettings, databaseBackups } = getRuntimeTables();
+  const { platformSettings, databaseBackups } = getRuntimeTables();
 
   const executeLockedBackup = async () => {
-    const [settingsRow] = await db.select().from(shopSettings).limit(1);
-    const retentionDays = Math.min(365, Math.max(7, settingsRow?.backupRetentionDays ?? 30));
+    const [platformRow] = await db.select().from(platformSettings).limit(1);
+    const retentionDays = Math.min(
+      365,
+      Math.max(7, platformRow?.backupRetentionDays ?? 30)
+    );
     const backupNumber = await generateUniqueBackupNumber();
     const expiresAt = new Date(Date.now() + retentionDays * 86_400_000);
 
@@ -1226,67 +1402,157 @@ export async function executeBackupRestoreWorkflow(params: {
     };
   }
 
-  // isolated_schema_verify: Load & verify backup payload rows inside an isolated SQLite in-memory DB without mutating live tables
+  // isolated_schema_verify: Load & verify backup payload rows into real topological Turso/SQLite tables
+  // with PRAGMA foreign_keys = ON, row parity, and double-entry accounting checks (zero production DB writes)
   const scratchClient = createClient({ url: ':memory:' });
   const scratchName = `velacore_restore_sqlite_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
   try {
     const schemaInspection = await initializeTursoCompleteSchema(scratchClient);
-    await scratchClient.execute(`
-      CREATE TEMP TABLE verify_records (
-        table_name TEXT NOT NULL,
-        record_json TEXT NOT NULL
-      )
-    `);
+    // PRAGMA foreign_keys must be enabled outside a transaction on the connection
+    await scratchClient.execute('PRAGMA foreign_keys = ON');
+    const fkPragmaRes = await scratchClient.execute('PRAGMA foreign_keys');
+    const fkEnabled = Number((fkPragmaRes.rows[0] as Record<string, unknown>)?.foreign_keys ?? 0) === 1;
+    if (!fkEnabled) {
+      throw new Error('Could not enable SQLite PRAGMA foreign_keys for isolated verification');
+    }
+
+    const scratchSchema = { ...tursoFoundationSchema, ...sqliteBusinessSchema };
+    const scratchDb = drizzle(scratchClient, { schema: scratchSchema });
+
+    const coerceRowForTable = (
+      table: (typeof RESTORE_TABLE_ORDER)[number]['table'],
+      rawRow: Record<string, unknown>
+    ) => {
+      const cols = getTableColumns(table);
+      const out: Record<string, unknown> = {};
+      for (const [colKey, colDef] of Object.entries(cols)) {
+        if (!(colKey in rawRow)) continue;
+        const val = rawRow[colKey];
+        if (val === undefined) continue;
+        if (val === null) {
+          out[colKey] = null;
+          continue;
+        }
+        const dt = (colDef as { dataType?: string }).dataType;
+        if (dt === 'date') {
+          out[colKey] = val instanceof Date ? val : new Date(val as string | number);
+        } else if (dt === 'boolean') {
+          out[colKey] = typeof val === 'boolean' ? val : Number(val) === 1 || val === 'true';
+        } else if (dt === 'json' && typeof val === 'string') {
+          try {
+            out[colKey] = JSON.parse(val);
+          } catch {
+            out[colKey] = val;
+          }
+        } else {
+          out[colKey] = val;
+        }
+      }
+      return out;
+    };
 
     const loadedCounts: Record<string, number> = {};
-    const tx = await scratchClient.transaction('write');
-    try {
-      for (const [tableName, rows] of Object.entries(verified.payload.data)) {
-        if (!Array.isArray(rows)) continue;
-        for (const row of rows) {
-          await tx.execute({
-            sql: 'INSERT INTO verify_records (table_name, record_json) VALUES (?, ?)',
-            args: [tableName, JSON.stringify(row)],
-          });
+    const RESTORE_CHUNK_SIZE = 50;
+
+    await scratchDb.transaction(async (tx) => {
+      for (const spec of RESTORE_TABLE_ORDER) {
+        const rawRows = verified.payload.data[spec.key];
+        if (!Array.isArray(rawRows)) continue;
+        if (rawRows.length === 0) {
+          loadedCounts[spec.key] = 0;
+          continue;
         }
-        loadedCounts[tableName] = rows.length;
+        const preparedRows = rawRows.map((r) =>
+          coerceRowForTable(spec.table, (r ?? {}) as Record<string, unknown>)
+        );
+        for (let i = 0; i < preparedRows.length; i += RESTORE_CHUNK_SIZE) {
+          const chunk = preparedRows.slice(i, i + RESTORE_CHUNK_SIZE);
+          await tx.insert(spec.table as never).values(chunk as never);
+        }
+        loadedCounts[spec.key] = preparedRows.length;
       }
-      await tx.commit();
-    } catch (txErr) {
-      await tx.rollback().catch(() => {});
-      throw txErr;
-    } finally {
-      try {
-        tx.close();
-      } catch {
-        // ignore close errors
-      }
+    });
+
+    // 1. Verify zero foreign-key violations across all restored tables
+    const fkCheckRes = await scratchClient.execute('PRAGMA foreign_key_check');
+    if (fkCheckRes.rows.length > 0) {
+      throw new Error(
+        `Isolated foreign_key_check failed with ${fkCheckRes.rows.length} violation(s)`
+      );
     }
 
-    const verifyCountRes = await scratchClient.execute(
-      'SELECT table_name, CAST(COUNT(*) AS INTEGER) AS row_count FROM verify_records GROUP BY table_name'
-    );
+    // 2. Verify row count parity per relational table
     const verifiedScratchCounts: Record<string, number> = {};
-    for (const r of verifyCountRes.rows) {
-      const rec = r as Record<string, unknown>;
-      verifiedScratchCounts[String(rec.table_name)] = Number(rec.row_count ?? 0);
-    }
-
-    let parityMatched = true;
-    for (const [tbl, expectedCount] of Object.entries(loadedCounts)) {
-      if ((verifiedScratchCounts[tbl] || 0) !== expectedCount) {
-        parityMatched = false;
+    for (const spec of RESTORE_TABLE_ORDER) {
+      if (!(spec.key in loadedCounts)) continue;
+      const countRes = await scratchClient.execute(
+        `SELECT CAST(COUNT(*) AS INTEGER) AS row_count FROM "${spec.sqlName}"`
+      );
+      verifiedScratchCounts[spec.key] = Number(
+        (countRes.rows[0] as Record<string, unknown>)?.row_count ?? 0
+      );
+      if (verifiedScratchCounts[spec.key] !== loadedCounts[spec.key]) {
+        throw new Error(
+          `Isolated SQLite row parity mismatch for ${spec.key}: expected ${loadedCounts[spec.key]}, found ${verifiedScratchCounts[spec.key]}`
+        );
       }
     }
 
-    if (!parityMatched) {
-      throw new Error('Isolated SQLite schema row parity check failed');
+    // 3. Verify double-entry accounting balance in restored journal entries & lines
+    const unbalancedHeaderRes = await scratchClient.execute(
+      `SELECT CAST(COUNT(*) AS INTEGER) AS c FROM journal_entries WHERE status = 'posted' AND total_debit_paisa != total_credit_paisa`
+    );
+    const unbalancedJournalHeaders = Number(
+      (unbalancedHeaderRes.rows[0] as Record<string, unknown>)?.c ?? 0
+    );
+    if (unbalancedJournalHeaders > 0) {
+      throw new Error(
+        `Restored journal_entries integrity failed: ${unbalancedJournalHeaders} unbalanced posted entry(ies)`
+      );
+    }
+
+    const unbalancedLinesRes = await scratchClient.execute(`
+      SELECT CAST(COUNT(*) AS INTEGER) AS c
+      FROM (
+        SELECT journal_entry_id, SUM(debit_paisa) AS d, SUM(credit_paisa) AS cr
+        FROM journal_entry_lines
+        GROUP BY journal_entry_id
+        HAVING d != cr
+      )
+    `);
+    const unbalancedJournalLineGroups = Number(
+      (unbalancedLinesRes.rows[0] as Record<string, unknown>)?.c ?? 0
+    );
+    if (unbalancedJournalLineGroups > 0) {
+      throw new Error(
+        `Restored journal_entry_lines integrity failed: ${unbalancedJournalLineGroups} unbalanced journal entry line group(s)`
+      );
+    }
+
+    // 4. Verify multi-shop tenant assignment integrity (every non-owner has a valid assigned_shop_id)
+    const unassignedSellersRes = await scratchClient.execute(
+      `SELECT CAST(COUNT(*) AS INTEGER) AS c FROM users WHERE role != 'owner' AND assigned_shop_id IS NULL`
+    );
+    const unassignedNonOwners = Number(
+      (unassignedSellersRes.rows[0] as Record<string, unknown>)?.c ?? 0
+    );
+    if (unassignedNonOwners > 0) {
+      throw new Error(
+        `Restored users integrity failed: ${unassignedNonOwners} shopkeeper(s) missing assigned_shop_id`
+      );
     }
 
     const summary = {
       scratchSchema: scratchName,
-      isolationMethod: 'sqlite_in_memory_isolated' as const,
+      isolationMethod: 'sqlite_in_memory_relational_fk' as const,
+      schemaVersion: verified.payload.metadata.schemaVersion ?? EXPECTED_SCHEMA_VERSION,
       schemaTablesVerified: schemaInspection.existingBusinessTables.length,
+      foreignKeysEnforced: true,
+      foreignKeyViolations: 0,
+      unbalancedJournalHeaders: 0,
+      unbalancedJournalLineGroups: 0,
+      unassignedNonOwners: 0,
+      accountingBalanced: true,
       scratchCleanedUp: true,
       productionOverwritten: false,
       parityMatched: true,
@@ -1317,8 +1583,11 @@ export async function executeBackupRestoreWorkflow(params: {
       entityId: record.id,
       newValues: {
         backupNumber: record.backupNumber,
+        isolationMethod: summary.isolationMethod,
         tablesVerified: summary.tablesVerified,
         totalRowsLoadedAndVerified: summary.totalRowsLoadedAndVerified,
+        foreignKeyViolations: 0,
+        accountingBalanced: true,
       },
       ipAddress: params.ipAddress || null,
     });

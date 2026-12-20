@@ -905,9 +905,9 @@ describe('Phase 3: Next.js App Router Auth & Security Verification Suite', () =>
       strangerMock.mock.restore();
     }
 
-    // 14 + 25. Verified existing Owner links UID, respects sessionTimeoutMinutes = 90, writes audit log
+    // 14 + 25. Verified existing Owner links UID, respects platform sessionTimeoutMinutes = 90, writes audit log
     await withDb1(async () => {
-      await db1.update(tables1.shopSettings).set({ sessionTimeoutMinutes: 90 });
+      await db1.update(tables1.platformSettings).set({ sessionTimeoutMinutes: 90 });
     });
 
     const verifiedOwnerMock = mock.method(adminAuth, 'verifyIdToken', async () => ({
@@ -952,7 +952,7 @@ describe('Phase 3: Next.js App Router Auth & Security Verification Suite', () =>
     } finally {
       verifiedOwnerMock.mock.restore();
       await withDb1(async () => {
-        await db1.update(tables1.shopSettings).set({ sessionTimeoutMinutes: 720 });
+        await db1.update(tables1.platformSettings).set({ sessionTimeoutMinutes: 720 });
       });
     }
   });

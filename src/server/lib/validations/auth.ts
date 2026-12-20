@@ -33,12 +33,15 @@ export const createSellerSchema = z.object({
   email: z.string().trim().email('Valid email is required').toLowerCase().optional().nullable(),
   phone: z.string().trim().max(40).optional().nullable(),
   password: z.string().min(8, 'Temporary password must be at least 8 characters').max(128),
+  assignedShopId: z.number().int().positive().optional().nullable(),
 });
 
 export const updateSellerSchema = z.object({
   fullName: z.string().trim().min(2).max(100).optional(),
   phone: z.string().trim().max(40).optional().nullable(),
   isActive: z.boolean().optional(),
+  isArchived: z.boolean().optional(),
+  assignedShopId: z.number().int().positive().optional().nullable(),
   newPassword: z.string().min(8).max(128).optional(),
 });
 

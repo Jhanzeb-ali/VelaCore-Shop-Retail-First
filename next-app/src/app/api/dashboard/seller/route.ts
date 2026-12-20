@@ -1,30 +1,42 @@
 import type { NextRequest } from 'next/server';
-import { and, desc, eq, ne } from 'drizzle-orm';
+import { and, desc, eq, inArray, ne, type AnyColumn, type SQL } from 'drizzle-orm';
 import { getRuntimeDb, getRuntimeTables } from '@velacore/db/runtime.ts';
 import { getDateRangeBounds } from '@velacore/server/format.ts';
 import {
   authenticateRequest,
   handleApiError,
   jsonOk,
+  resolveRouteShopScope,
 } from '../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+
+function scopeCond(col: AnyColumn, shopId: number | null, shopIds: number[] | null): SQL | undefined {
+  if (shopId) return eq(col, shopId);
+  if (shopIds && shopIds.length > 0) return inArray(col, shopIds);
+  return undefined;
+}
 
 export async function GET(req: NextRequest) {
   try {
     const auth = await authenticateRequest(req, { checkCsrf: false });
     if (!auth.ok) return auth.response;
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
     const db = getRuntimeDb();
     const { customers, orders, returns } = getRuntimeTables();
     const sellerId = auth.auth.user.id;
     const todayBounds = getDateRangeBounds('today');
 
+    const ordShop = scopeCond(orders.shopId, scope.shopId, scope.shopIds);
+    const retShop = scopeCond(returns.shopId, scope.shopId, scope.shopIds);
+
     const [myOrders, myReturns] = await Promise.all([
       db
         .select({
           id: orders.id,
+          shopId: orders.shopId,
           orderNumber: orders.orderNumber,
           invoiceNumber: orders.invoiceNumber,
           customerName: customers.name,
@@ -37,12 +49,19 @@ export async function GET(req: NextRequest) {
         })
         .from(orders)
         .innerJoin(customers, eq(orders.customerId, customers.id))
-        .where(and(eq(orders.sellerId, sellerId), ne(orders.orderStatus, 'cancelled')))
+        .where(
+          and(
+            eq(orders.sellerId, sellerId),
+            ne(orders.orderStatus, 'cancelled'),
+            ...(ordShop ? [ordShop] : [])
+          )
+        )
         .orderBy(desc(orders.createdAt))
         .limit(100),
       db
         .select({
           id: returns.id,
+          shopId: returns.shopId,
           returnNumber: returns.returnNumber,
           invoiceNumber: returns.invoiceNumber,
           totalRefundPaisa: returns.totalRefundPaisa,
@@ -52,7 +71,7 @@ export async function GET(req: NextRequest) {
           createdAt: returns.createdAt,
         })
         .from(returns)
-        .where(eq(returns.sellerId, sellerId))
+        .where(retShop ? and(eq(returns.sellerId, sellerId), retShop) : eq(returns.sellerId, sellerId))
         .orderBy(desc(returns.createdAt))
         .limit(50),
     ]);

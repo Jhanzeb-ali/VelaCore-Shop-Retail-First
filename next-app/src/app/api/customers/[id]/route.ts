@@ -1,6 +1,7 @@
 import type { NextRequest } from 'next/server';
 import { updateCustomerSchema } from '@velacore/server/lib/validations/sales.ts';
 import {
+  deleteCustomerSafe,
   getCustomerProfile,
   updateCustomerRecord,
 } from '@velacore/server/services/customer.service.ts';
@@ -12,6 +13,9 @@ import {
   jsonOk,
   parseJsonWithSchema,
   parsePositiveIntId,
+  parseRawJson,
+  requireOwnerActionReauth,
+  resolveRouteShopScope,
 } from '../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -36,8 +40,15 @@ export async function GET(
       });
     }
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
+
     const profile = await getCustomerProfile(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
+      {
+        id: auth.auth.user.id,
+        role: auth.auth.user.role,
+        shopId: scope.mode === 'single' ? scope.shopId : null,
+        ipAddress: auth.auth.ipAddress ?? null,
+      },
       id
     );
     if (!profile) {
@@ -74,6 +85,8 @@ export async function PATCH(
       });
     }
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
+
     const parsed = await parseJsonWithSchema(req, updateCustomerSchema, {
       fallbackMessage: 'Invalid customer update',
       style: 'legacy',
@@ -82,7 +95,12 @@ export async function PATCH(
     if (!parsed.ok) return parsed.response;
 
     const result = await updateCustomerRecord(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
+      {
+        id: auth.auth.user.id,
+        role: auth.auth.user.role,
+        shopId: scope.mode === 'single' ? scope.shopId : null,
+        ipAddress: auth.auth.ipAddress ?? null,
+      },
       id,
       parsed.data,
       getClientIp(req)
@@ -101,20 +119,53 @@ export async function PATCH(
   }
 }
 
-export async function DELETE(req: NextRequest) {
+export async function DELETE(
+  req: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
   try {
     const auth = await authenticateRequest(req, {
-      permission: 'customers:manage',
+      ownerOnly: true,
+      permission: 'records:delete',
     });
     if (!auth.ok) return auth.response;
 
-    return apiError(
-      405,
-      'DEACTIVATE_ONLY',
-      'Customers cannot be permanently deleted to protect order, invoice, and ledger history. Deactivate the customer instead.',
-      'legacy',
-      { extra: { success: false } }
+    const { id: rawId } = await params;
+    const id = parsePositiveIntId(rawId);
+    if (!id) {
+      return apiError(400, 'VALIDATION_ERROR', 'Invalid customer ID', 'legacy', {
+        omitCodeInLegacy: true,
+      });
+    }
+
+    const rawRes = await parseRawJson(req, {
+      allowEmpty: true,
+      style: 'legacy',
+      omitCodeInLegacy: true,
+    });
+    if (!rawRes.ok) return rawRes.response;
+
+    const reauth = await requireOwnerActionReauth(req, auth.auth, {
+      actionType: 'delete',
+      entityType: 'customer',
+      entityId: id,
+      body: (rawRes.data && typeof rawRes.data === 'object' ? rawRes.data : null) as Record<
+        string,
+        unknown
+      > | null,
+    });
+    if (!reauth.ok) return reauth.response;
+
+    const res = await deleteCustomerSafe(
+      { id: auth.auth.user.id, role: auth.auth.user.role },
+      id,
+      getClientIp(req)
     );
+    if (!res.ok) {
+      return apiError(res.status, res.code, res.error, 'legacy');
+    }
+
+    return jsonOk({ success: true, message: 'Customer deleted successfully' });
   } catch (error) {
     return handleApiError('Next.js DELETE /api/customers/[id] error:', error, {
       fallbackMessage: 'Failed to delete customer',

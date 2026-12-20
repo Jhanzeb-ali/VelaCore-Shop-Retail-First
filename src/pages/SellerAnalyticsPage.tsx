@@ -130,7 +130,7 @@ export const SellerAnalyticsPage: React.FC<{
         setDetailData(null);
       }
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to load seller analytics');
+      setError(err instanceof Error ? err.message : 'Failed to load shopkeeper analytics');
     } finally {
       setLoading(false);
     }
@@ -223,14 +223,15 @@ export const SellerAnalyticsPage: React.FC<{
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
-              All Sellers
+              All Shopkeepers
             </button>
             <div>
               <h2 className="font-display text-base font-semibold text-slate-900">
                 {detailData.seller.fullName}
               </h2>
               <div className="text-xs text-slate-500 font-mono">
-                @{detailData.seller.username} · <span className="capitalize">{detailData.seller.role}</span> ·{' '}
+                @{detailData.seller.username} ·{' '}
+                <span>{detailData.seller.role === 'owner' ? 'Owner' : 'Shopkeeper'}</span> ·{' '}
                 {detailData.seller.isActive ? 'Active Account' : 'Deactivated'}
               </div>
             </div>
@@ -243,7 +244,7 @@ export const SellerAnalyticsPage: React.FC<{
         {m && (
           <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
             <div className="rounded-xl border border-slate-200 bg-white p-4">
-              <div className="text-xs text-slate-500">Gross Sales (Original Seller)</div>
+              <div className="text-xs text-slate-500">Gross Sales (Original Shopkeeper)</div>
               <div className="mt-1.5 font-mono text-lg font-semibold text-slate-900 tabular-nums">
                 {formatPKR(m.grossSalesPaisa)}
               </div>
@@ -356,7 +357,7 @@ export const SellerAnalyticsPage: React.FC<{
                     <div>
                       <div className="font-mono text-xs font-semibold text-rose-700">{r.returnNumber}</div>
                       <div className="text-xs text-slate-500">
-                        Inv: {r.invoiceNumber} · Orig Seller: {r.originalSellerName}
+                        Inv: {r.invoiceNumber} · Orig Shopkeeper: {r.originalSellerName}
                       </div>
                       <div className="text-[11px] text-slate-400 font-mono">
                         {formatDateTimeKarachi(r.createdAt)}
@@ -384,7 +385,7 @@ export const SellerAnalyticsPage: React.FC<{
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <div className="text-sm text-slate-600">
-            Staff & Seller Performance · Range: <strong className="text-slate-900">{listData?.range.label}</strong>
+            Staff &amp; Shopkeeper Performance · Range: <strong className="text-slate-900">{listData?.range.label}</strong>
           </div>
           <div className="text-xs text-slate-500 mt-0.5">{listData?.attributionNote}</div>
         </div>
@@ -429,7 +430,7 @@ export const SellerAnalyticsPage: React.FC<{
                 <th className="px-3 py-3 text-right">Units</th>
                 <th className="px-3 py-3 text-right">Gross Sales</th>
                 <th className="px-3 py-3 text-right">Discounts</th>
-                <th className="px-3 py-3 text-right">Orig. Seller Returns</th>
+                <th className="px-3 py-3 text-right">Orig. Shopkeeper Returns</th>
                 <th className="px-3 py-3 text-right">Net Sales</th>
                 <th className="px-3 py-3 text-right">AOV</th>
                 <th className="px-3 py-3 text-right">Counter Processed</th>
@@ -449,7 +450,7 @@ export const SellerAnalyticsPage: React.FC<{
                       <ArrowUpRight className="h-3.5 w-3.5" />
                     </div>
                     <div className="text-[11px] font-mono text-slate-500">
-                      @{s.username} · {s.role} {!s.isActive ? '· Deactivated' : ''}
+                      @{s.username} · {s.role === 'owner' ? 'Owner' : 'Shopkeeper'} {!s.isActive ? '· Deactivated' : ''}
                     </div>
                   </td>
                   <td className="px-3 py-3 text-right font-mono tabular-nums">{s.orderCount}</td>

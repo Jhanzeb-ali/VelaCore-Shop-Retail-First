@@ -6,6 +6,8 @@ import {
   handleApiError,
   jsonOk,
   parsePositiveIntId,
+  resolveRouteShopScope,
+  toShopScopedActor,
 } from '../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -18,7 +20,6 @@ export async function GET(
   try {
     const auth = await authenticateRequest(req, {
       checkCsrf: false,
-      ownerOnly: true,
       permission: 'inventory:manage',
     });
     if (!auth.ok) return auth.response;
@@ -29,7 +30,13 @@ export async function GET(
       return apiError(400, 'VALIDATION_ERROR', 'Invalid batch ID');
     }
 
-    const detail = await getBatchDetail(batchId, 'owner');
+    const scope = await resolveRouteShopScope(req, auth.auth);
+    const detail = await getBatchDetail(
+      batchId,
+      auth.auth.user.role,
+      scope.mode === 'single' ? scope.shopId : null,
+      toShopScopedActor(auth.auth)
+    );
     if (!detail) {
       return apiError(404, 'NOT_FOUND', 'Batch not found');
     }

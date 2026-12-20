@@ -83,11 +83,16 @@ test.describe('VelaCore Next.js App Router Production E2E Suite', () => {
 
     await expect(page).toHaveURL(/\/owner\/dashboard/);
     await expect(page.getByRole('heading', { name: 'Overview Dashboard' })).toBeVisible();
-    await assertNoHorizontalOverflow(page, 'owner dashboard desktop');
+    await page.setViewportSize({ width: 1366, height: 768 });
+    await assertNoHorizontalOverflow(page, 'owner dashboard desktop 1366x768');
+
+    // Verify tablet layout
+    await page.setViewportSize({ width: 768, height: 1024 });
+    await assertNoHorizontalOverflow(page, 'owner dashboard tablet 768x1024');
 
     // Verify mobile layout & drawer interaction
     await page.setViewportSize({ width: 390, height: 844 });
-    await assertNoHorizontalOverflow(page, 'owner dashboard mobile');
+    await assertNoHorizontalOverflow(page, 'owner dashboard mobile 390x844');
     await page.getByLabel('Open menu').click();
     await expect(
       page.getByRole('dialog', { name: 'Navigation menu' }).getByRole('button', {
@@ -96,7 +101,7 @@ test.describe('VelaCore Next.js App Router Production E2E Suite', () => {
       })
     ).toBeVisible();
     await page.getByRole('dialog', { name: 'Navigation menu' }).getByLabel('Close navigation').click();
-    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.setViewportSize({ width: 1366, height: 768 });
 
     // Verify SSR reload keeps Owner signed in and dashboard data loads cleanly
     await page.reload();
@@ -139,6 +144,36 @@ test.describe('VelaCore Next.js App Router Production E2E Suite', () => {
     await expect(page).toHaveURL(/\/owner\/products(\/\d+)?$/);
     await page.locator('aside').getByRole('button', { name: 'Products', exact: true }).click();
     await expect(page.getByText('VelaGlow Peptide Serum 30ml').first()).toBeVisible();
+    await expect(page.getByText('SOLD OUT').first()).toBeVisible();
+
+    // -------------------------------------------------------------------------
+    // 2B. Multi-Shop Branch Creation, View Shop Details Modal & Portfolio Overview
+    // -------------------------------------------------------------------------
+    await page.locator('aside').getByRole('button', { name: 'Shops', exact: true }).click();
+    await expect(page).toHaveURL(/\/owner\/shops/);
+    await page.getByRole('button', { name: 'New Shop Branch', exact: true }).click();
+    await page.getByPlaceholder('e.g. Hyderabad Latifabad Branch').fill('Karachi Defence Branch');
+    await page.getByPlaceholder('e.g. Hyderabad', { exact: true }).fill('Karachi');
+    await page.getByPlaceholder('Shop #12, Auto Bhan Road, Hyderabad').fill('DHA Phase 6, Karachi');
+    await page.getByRole('button', { name: 'Create Branch', exact: true }).click();
+    await expect(page.locator('table').getByText('Karachi Defence Branch').first()).toBeVisible();
+
+    // Open Shop Details modal & verify settings/counts render
+    await page.getByRole('button', { name: 'Details Karachi Defence Branch' }).click();
+    await expect(page.getByRole('dialog', { name: /Branch Details — Karachi Defence Branch/ })).toBeVisible();
+    await expect(page.getByText('Invoice Prefix & Layout')).toBeVisible();
+    await page.getByRole('button', { name: 'Close branch details' }).click();
+
+    // Navigate back to Overview Dashboard and check All-Shops Portfolio Strip
+    await page.locator('aside').getByRole('button', { name: 'Overview', exact: true }).click();
+    await expect(page).toHaveURL(/\/owner\/dashboard/);
+    await expect(page.getByText('Total Registered Shops')).toBeVisible();
+    await expect(page.getByText('Combined Purchases (Period)')).toBeVisible();
+    await expect(page.getByText('Branch Performance Comparison')).toBeVisible();
+
+    // Switch top-bar Shop Switcher to Primary Shop (1) for branch-scoped writes
+    await page.locator('#owner-branch-switcher').selectOption('1');
+    await expect(page.getByText(/Viewing branch analytics for/)).toBeVisible();
 
     // -------------------------------------------------------------------------
     // 3. Suppliers, Purchases, Inventory Sub-routes
@@ -228,7 +263,7 @@ test.describe('VelaCore Next.js App Router Production E2E Suite', () => {
     await page.locator('table input[type="number"]').first().fill('1');
     await page.getByRole('button', { name: 'Issue Refund Now', exact: true }).click();
     await page.getByRole('button', { name: /Confirm Return & Refund/ }).click();
-    await expect(page.getByText(/RET-\d{8}-\d+/).first()).toBeVisible();
+    await expect(page.getByText(/RET-(?:[A-Z0-9]+-)?\d{8}-\d+/).first()).toBeVisible();
 
     // -------------------------------------------------------------------------
     // 6. Expenses, Customers, Accounting & Analytics Routes
@@ -320,13 +355,13 @@ test.describe('VelaCore Next.js App Router Production E2E Suite', () => {
     // -------------------------------------------------------------------------
     // 9. Seller Lifecycle, Forced Password Change, Seller Routes & 403 RBAC
     // -------------------------------------------------------------------------
-    await page.locator('aside').getByRole('button', { name: 'Sellers', exact: true }).click();
+    await page.locator('aside').getByRole('button', { name: 'Shopkeepers', exact: true }).click();
     await expect(page).toHaveURL(/\/owner\/sellers/);
     await page.getByPlaceholder('e.g. Bilal Ahmed').fill('Bilal Counter');
     await page.getByPlaceholder('bilal_pos').fill(SELLER_USERNAME);
     await page.getByPlaceholder('Min 8 chars, upper, lower & digit/symbol').fill(SELLER_TEMP_PASSWORD);
-    await page.getByRole('button', { name: 'Create Seller Account' }).click();
-    await expect(page.getByText(/Seller account created\./)).toBeVisible();
+    await page.getByRole('button', { name: 'Create Shopkeeper Account' }).click();
+    await expect(page.getByText(/Shopkeeper account created\./)).toBeVisible();
 
     await page.getByRole('button', { name: 'Sign Out' }).click();
     await expect(page).toHaveURL(/\/login/);
@@ -344,7 +379,7 @@ test.describe('VelaCore Next.js App Router Production E2E Suite', () => {
     await page.getByRole('button', { name: 'Save New Password' }).click();
 
     await expect(page).toHaveURL(/\/seller\/dashboard/);
-    await expect(page.locator('aside')).toContainText('My Dashboard');
+    await expect(page.locator('aside')).toContainText('Branch Dashboard');
     await expect(page.locator('aside')).not.toContainText('System Settings');
     await expect(page.locator('aside')).not.toContainText('Accounting Overview');
 

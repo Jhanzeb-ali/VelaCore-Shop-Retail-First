@@ -25,6 +25,7 @@ export const POS_SEARCH_MODES = ['instant', 'barcode_priority'] as const;
 export const BACKUP_FREQUENCIES = ['daily', 'weekly'] as const;
 
 export const updateOwnerSettingsSchema = z.object({
+  shopId: z.coerce.number().int().positive().optional(),
   category: z.enum(SETTINGS_CATEGORIES).optional(),
 
   // General & Regional (currency/timezone verified server-side as locked PKR + Asia/Karachi)

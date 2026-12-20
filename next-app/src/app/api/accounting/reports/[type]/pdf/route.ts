@@ -1,6 +1,6 @@
+import { asc, desc, eq, ne } from 'drizzle-orm';
 import type { NextRequest } from 'next/server';
 import { getRuntimeDb, getRuntimeTables } from '@velacore/db/runtime.ts';
-import { ensureShopDefaults } from '@velacore/server/format.ts';
 import {
   getCashFlowReport,
   getFinancialProfitAndLoss,
@@ -12,6 +12,7 @@ import {
   authenticateRequest,
   binaryResponse,
   handleApiError,
+  resolveRouteShopScope,
 } from '../../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -39,6 +40,7 @@ export async function GET(
     });
     if (!auth.ok) return auth.response;
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
     const { type } = await params;
     if (!['profit_loss', 'cash_flow', 'expenses'].includes(type)) {
       return apiError(400, 'BAD_REQUEST', 'Unsupported financial PDF report type', 'legacy', {
@@ -46,13 +48,35 @@ export async function GET(
       });
     }
 
-    await ensureShopDefaults();
     const db = getRuntimeDb();
-    const { shopSettings } = getRuntimeTables();
-    const [settings] = await db.select().from(shopSettings).limit(1);
-    const shopName = settings?.shopName || 'VelaCore Retail Store';
+    const { shopSettings, shops } = getRuntimeTables();
+    let targetSettingsShopId: number | null =
+      scope.mode === 'single' && scope.shopId ? scope.shopId : null;
+    if (!targetSettingsShopId) {
+      const [firstShop] = await db
+        .select({ id: shops.id })
+        .from(shops)
+        .where(ne(shops.status, 'archived'))
+        .orderBy(desc(shops.isPrimary), asc(shops.id))
+        .limit(1);
+      targetSettingsShopId = firstShop?.id ?? null;
+    }
+    const settings = targetSettingsShopId
+      ? (
+          await db
+            .select()
+            .from(shopSettings)
+            .where(eq(shopSettings.shopId, targetSettingsShopId))
+            .limit(1)
+        )[0]
+      : undefined;
+    const shopName = settings?.shopName || scope.shop?.name || 'VelaCore Retail Store';
     const shopAddress = settings?.shopAddress || 'Karachi, Pakistan';
     const shopPhone = settings?.contactNumber || '+92 300 0000000';
+    const branchLabel =
+      scope.mode === 'single' && scope.shop
+        ? `${scope.shop.code} - ${scope.shop.name}`
+        : 'All Shops Combined';
 
     const sp = req.nextUrl.searchParams;
     const preset = String(sp.get('preset') || 'this_month');
@@ -67,7 +91,13 @@ export async function GET(
     const footnotes: string[] = [];
 
     if (type === 'profit_loss') {
-      const pnl = await getFinancialProfitAndLoss({ preset, start, end });
+      const pnl = await getFinancialProfitAndLoss({
+        preset,
+        start,
+        end,
+        shopId: scope.shopId,
+        shopIds: scope.shopIds,
+      });
       const s = pnl.statement;
       rangeLabel = pnl.range.label;
       sections.push({
@@ -135,7 +165,13 @@ export async function GET(
       footnotes.push(pnl.accountingBasis.inventoryPurchasesNote);
       footnotes.push(pnl.accountingBasis.netProfitCaveat);
     } else if (type === 'cash_flow') {
-      const cf = await getCashFlowReport({ preset, start, end });
+      const cf = await getCashFlowReport({
+        preset,
+        start,
+        end,
+        shopId: scope.shopId,
+        shopIds: scope.shopIds,
+      });
       const s = cf.summary;
       rangeLabel = cf.range.label;
       sections.push({
@@ -179,6 +215,8 @@ export async function GET(
         paidStatus: 'all',
         page: 1,
         pageSize: 200,
+        shopId: scope.shopId,
+        shopIds: scope.shopIds,
       });
       rangeLabel = preset === 'all' ? 'All Time' : preset.replace(/_/g, ' ');
       sections.push({
@@ -205,6 +243,7 @@ export async function GET(
       shopName,
       shopAddress,
       shopPhone,
+      branchLabel,
       rangeLabel,
       generatedBy: auth.auth.user.fullName || auth.auth.user.username,
       sections,

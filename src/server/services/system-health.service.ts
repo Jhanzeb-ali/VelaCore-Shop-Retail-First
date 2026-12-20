@@ -3,7 +3,7 @@ import path from 'node:path';
 import { and, desc, eq, gt, isNull, sql } from 'drizzle-orm';
 import { sqlCountAllInt, toBool } from '../../db/dialect.ts';
 import { executeRawRows, getRuntimeDb, getRuntimeTables } from '../../db/runtime.ts';
-import { ensureShopDefaults } from '../format.ts';
+import { ensurePlatformDefaults } from '../format.ts';
 import { isBackupEncryptionConfigured } from './backup.service.ts';
 import { checkR2Connectivity, getStorageStatusSummary } from './image.service.ts';
 import { checkTursoHealth } from './turso-health.service.ts';
@@ -33,8 +33,14 @@ function getAppVersion(): string {
 
 export async function getSystemHealthOverview() {
   const db = getRuntimeDb();
-  const { databaseBackups, notifications, scheduledJobRuns, sessions, shopSettings } = getRuntimeTables();
-  await ensureShopDefaults();
+  const {
+    databaseBackups,
+    notifications,
+    platformSettings,
+    scheduledJobRuns,
+    sessions,
+  } = getRuntimeTables();
+  await ensurePlatformDefaults();
   const dbStart = Date.now();
   let dbConnected = false;
   let dbLatencyMs = 0;
@@ -49,6 +55,7 @@ export async function getSystemHealthOverview() {
         db,
         sql`
           SELECT
+            (SELECT CAST(COUNT(*) AS INTEGER) FROM shops) AS shops_count,
             (SELECT CAST(COUNT(*) AS INTEGER) FROM products) AS products_count,
             (SELECT CAST(COUNT(*) AS INTEGER) FROM orders) AS orders_count,
             (SELECT CAST(COUNT(*) AS INTEGER) FROM invoices) AS invoices_count,
@@ -64,6 +71,7 @@ export async function getSystemHealthOverview() {
     dbSizeBytes = Number(pageCountRows[0]?.page_count || 0) * Number(pageSizeRows[0]?.page_size || 0);
     const row = countRows[0];
     recordCounts = {
+      shops: Number(row?.shops_count || 0),
       products: Number(row?.products_count || 0),
       orders: Number(row?.orders_count || 0),
       invoices: Number(row?.invoices_count || 0),
@@ -83,7 +91,7 @@ export async function getSystemHealthOverview() {
   ]);
 
   const [
-    [settingsRow],
+    [platformRow],
     storageSummary,
     [lastCompletedBackup],
     [lastVerifiedBackup],
@@ -91,7 +99,7 @@ export async function getSystemHealthOverview() {
     recentSystemAlerts,
     [activeSessionsCountRow],
   ] = await Promise.all([
-    db.select().from(shopSettings).limit(1),
+    db.select().from(platformSettings).limit(1),
     getStorageStatusSummary({ r2StatusOverride: r2Health }),
     db
       .select({
@@ -154,12 +162,12 @@ export async function getSystemHealthOverview() {
 
   return {
     application: {
-      name: settingsRow?.appName || 'VelaCore',
+      name: platformRow?.appName || 'VelaCore',
       version: getAppVersion(),
       nodeVersion: process.version,
       environment: process.env.NODE_ENV || 'development',
-      timezone: 'Asia/Karachi',
-      currency: 'PKR',
+      timezone: platformRow?.timezone || 'Asia/Karachi',
+      currency: platformRow?.currency || 'PKR',
     },
     database: {
       engine: 'Turso (libSQL / SQLite)',
@@ -175,14 +183,14 @@ export async function getSystemHealthOverview() {
     backups: {
       lastCompletedBackup: lastCompletedBackup || null,
       lastVerifiedBackup: lastVerifiedBackup || null,
-      autoBackupEnabled: toBool(settingsRow?.autoBackupEnabled),
-      autoBackupFrequency: settingsRow?.autoBackupFrequency || 'daily',
-      backupRetentionDays: settingsRow?.backupRetentionDays ?? 30,
+      autoBackupEnabled: toBool(platformRow?.autoBackupEnabled),
+      autoBackupFrequency: platformRow?.autoBackupFrequency || 'daily',
+      backupRetentionDays: platformRow?.backupRetentionDays ?? 30,
     },
     security: {
       activeSessionsCount: activeSessionsCountRow?.count ?? 0,
-      sessionTimeoutMinutes: settingsRow?.sessionTimeoutMinutes ?? 720,
-      maxLoginAttempts: settingsRow?.maxLoginAttempts ?? 5,
+      sessionTimeoutMinutes: platformRow?.sessionTimeoutMinutes ?? 720,
+      maxLoginAttempts: platformRow?.maxLoginAttempts ?? 5,
     },
     configurationReadiness: {
       r2Configured: r2Health.configured,

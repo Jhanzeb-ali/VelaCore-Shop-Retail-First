@@ -7,6 +7,7 @@ import {
   handleApiError,
   jsonOk,
   parsePositiveIntId,
+  resolveRouteShopScope,
 } from '../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -18,10 +19,11 @@ export async function DELETE(
 ) {
   try {
     const auth = await authenticateRequest(req, {
-      ownerOnly: true,
       permission: 'products:manage',
     });
     if (!auth.ok) return auth.response;
+
+    const scope = await resolveRouteShopScope(req, auth.auth);
 
     const { id: rawId } = await params;
     const id = parsePositiveIntId(rawId);
@@ -30,7 +32,11 @@ export async function DELETE(
     }
 
     const result = await removeProductImage(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
+      {
+        id: auth.auth.user.id,
+        role: auth.auth.user.role,
+        shopId: scope.mode === 'single' ? scope.shopId : null,
+      },
       id,
       getClientIp(req)
     );

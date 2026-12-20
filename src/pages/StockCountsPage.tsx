@@ -8,6 +8,8 @@ import {
 } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi, makeIdempotencyKey } from '../lib/format.ts';
+import { useAuth } from '../context/AuthContext.tsx';
+import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
 import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface StockCountRow {
@@ -42,6 +44,11 @@ interface ProductOption {
 }
 
 export const StockCountsPage: React.FC<{ onNavigate: (path: string) => void }> = ({ onNavigate }) => {
+  const { user } = useAuth();
+  const isOwner = user?.role === 'owner';
+  const base = isOwner ? '/owner' : '/seller';
+  const { overrideShopId, setOverrideShopId, shopHeaders, needsSelection } = useTargetWriteShop();
+
   const [counts, setCounts] = useState<StockCountRow[]>([]);
   const [statusFilter, setStatusFilter] = useState('all');
   const [loading, setLoading] = useState(true);
@@ -82,8 +89,12 @@ export const StockCountsPage: React.FC<{ onNavigate: (path: string) => void }> =
     setError(null);
     try {
       const [cats, prods] = await Promise.all([
-        apiFetch<{ categories: CategoryOption[] }>('/api/categories?status=active'),
-        apiFetch<{ products: ProductOption[] }>('/api/products?status=active&pageSize=200'),
+        apiFetch<{ categories: CategoryOption[] }>('/api/categories?status=active', {
+          headers: shopHeaders,
+        }),
+        apiFetch<{ products: ProductOption[] }>('/api/products?status=active&pageSize=200', {
+          headers: shopHeaders,
+        }),
       ]);
       setCategories(cats.categories);
       setProducts(prods.products);
@@ -95,6 +106,10 @@ export const StockCountsPage: React.FC<{ onNavigate: (path: string) => void }> =
   const handleStartCount = async (e: React.FormEvent) => {
     e.preventDefault();
     if (creating) return;
+    if (needsSelection) {
+      setError('Select a target branch shop first.');
+      return;
+    }
     setError(null);
     const chosenIds = Object.entries(selectedProductIds)
       .filter(([, checked]) => checked)
@@ -113,6 +128,7 @@ export const StockCountsPage: React.FC<{ onNavigate: (path: string) => void }> =
     try {
       const res = await apiFetch<{ stockCount: { id: number } }>('/api/inventory/stock-counts', {
         method: 'POST',
+        headers: shopHeaders,
         body: JSON.stringify({
           scopeType,
           categoryId: scopeType === 'category' ? Number(categoryId) : null,
@@ -122,7 +138,7 @@ export const StockCountsPage: React.FC<{ onNavigate: (path: string) => void }> =
         }),
       });
       setCreateOpen(false);
-      onNavigate(`/owner/inventory/stock-counts/${res.stockCount.id}`);
+      onNavigate(`${base}/inventory/stock-counts/${res.stockCount.id}`);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to start stock count');
     } finally {
@@ -138,6 +154,11 @@ export const StockCountsPage: React.FC<{ onNavigate: (path: string) => void }> =
 
   return (
     <div className="space-y-5">
+      <TargetShopBanner
+        label="Stock Count Branch Scope"
+        overrideShopId={overrideShopId}
+        setOverrideShopId={setOverrideShopId}
+      />
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
           {(
@@ -162,18 +183,21 @@ export const StockCountsPage: React.FC<{ onNavigate: (path: string) => void }> =
         </div>
 
         <div className="flex items-center gap-2">
+          {isOwner && (
+            <button
+              type="button"
+              onClick={() => apiDownload('/api/exports/stock_counts', 'velacore-stock-counts.csv')}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Export CSV
+            </button>
+          )}
           <button
             type="button"
-            onClick={() => apiDownload('/api/exports/stock_counts', 'velacore-stock-counts.csv')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
-          >
-            <Download className="h-3.5 w-3.5" />
-            Export CSV
-          </button>
-          <button
-            type="button"
+            disabled={needsSelection}
             onClick={openCreateModal}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-800"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50"
           >
             <Plus className="h-3.5 w-3.5" />
             Start Physical Stock Count
@@ -215,7 +239,7 @@ export const StockCountsPage: React.FC<{ onNavigate: (path: string) => void }> =
                 counts.map((sc) => (
                   <tr
                     key={sc.id}
-                    onClick={() => onNavigate(`/owner/inventory/stock-counts/${sc.id}`)}
+                    onClick={() => onNavigate(`${base}/inventory/stock-counts/${sc.id}`)}
                     className="hover:bg-slate-50 cursor-pointer"
                   >
                     <td className="px-5 py-3 font-mono text-xs font-semibold text-blue-700">

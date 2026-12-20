@@ -11,12 +11,12 @@ import {
   handleApiError,
   jsonOk,
   parseRawJson,
+  resolveRouteShopScope,
 } from '../index.ts';
 
 export async function handleInventoryAdjustmentPost(req: NextRequest) {
   try {
     const auth = await authenticateRequest(req, {
-      ownerOnly: true,
       permission: 'inventory:manage',
     });
     if (!auth.ok) return auth.response;
@@ -28,6 +28,31 @@ export async function handleInventoryAdjustmentPost(req: NextRequest) {
       rawRes.data && typeof rawRes.data === 'object' && !Array.isArray(rawRes.data)
         ? (rawRes.data as Record<string, unknown>)
         : {};
+
+    const scope = await resolveRouteShopScope(req, auth.auth, {
+      body: bodyObj,
+      requireSingleShopForWrite: true,
+    });
+    if (scope.mode !== 'single') {
+      return apiError(
+        400,
+        'SHOP_REQUIRED_FOR_WRITE',
+        'Please select a specific active shop before recording an inventory adjustment.'
+      );
+    }
+    const scopedActor = {
+      id: auth.auth.user.id,
+      role: auth.auth.user.role,
+      shopId: scope.shopId,
+    };
+
+    const redactMovement = <T extends Record<string, unknown>>(movement: T) => {
+      if (auth.auth.user.role === 'owner') return movement;
+      const { unitCostSnapshotPaisa: _u, totalCostPaisa: _t, ...rest } = movement;
+      void _u;
+      void _t;
+      return rest;
+    };
 
     const rawBody: Record<string, unknown> = {
       ...bodyObj,
@@ -52,7 +77,7 @@ export async function handleInventoryAdjustmentPost(req: NextRequest) {
       }
 
       const resOpen = await recordOpeningStock(
-        { id: auth.auth.user.id, role: auth.auth.user.role },
+        scopedActor,
         openingParsed.data,
         getClientIp(req)
       );
@@ -63,7 +88,7 @@ export async function handleInventoryAdjustmentPost(req: NextRequest) {
       return jsonOk(
         {
           success: true,
-          movement: resOpen.movement,
+          movement: redactMovement(resOpen.movement as unknown as Record<string, unknown>),
           newQty: resOpen.movement.newQty,
           deduplicated: resOpen.deduplicated,
         },
@@ -81,7 +106,7 @@ export async function handleInventoryAdjustmentPost(req: NextRequest) {
     }
 
     const result = await recordInventoryAdjustment(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
+      scopedActor,
       parsed.data,
       getClientIp(req)
     );
@@ -92,7 +117,7 @@ export async function handleInventoryAdjustmentPost(req: NextRequest) {
     return jsonOk(
       {
         success: true,
-        movement: result.movement,
+        movement: redactMovement(result.movement as unknown as Record<string, unknown>),
         newQty: result.newQty,
         deduplicated: result.deduplicated,
       },

@@ -16,6 +16,10 @@ export interface AuthUser {
   fullName: string;
   phone: string | null;
   role: 'owner' | 'seller';
+  assignedShopId?: number | null;
+  assignedShopCode?: string | null;
+  assignedShopName?: string | null;
+  assignedShopStatus?: 'active' | 'inactive' | 'archived' | null;
   status: 'active' | 'inactive';
   isActive: boolean;
   mustChangePassword: boolean;
@@ -23,6 +27,7 @@ export interface AuthUser {
 
 export interface ShopSettings {
   id: number;
+  shopId?: number;
   appName: string;
   shopName: string;
   shopLogoUrl: string | null;

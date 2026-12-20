@@ -314,7 +314,7 @@ export const ProductDetailPage: React.FC<{
       setConfirmArchive(false);
       setSavedMsg(
         target === 'archive'
-          ? 'Product archived. It is hidden from active Seller/POS views.'
+          ? 'Product archived. It is hidden from active Shopkeeper/POS views.'
           : 'Product restored to active catalog.'
       );
       await loadProduct();
@@ -403,7 +403,7 @@ export const ProductDetailPage: React.FC<{
               <div className="font-mono font-semibold text-slate-900 mt-0.5">
                 {(p.saleableQty ?? p.currentQty) > 0
                   ? `${p.saleableQty ?? p.currentQty} ${p.unit} available`
-                  : 'Out of stock'}
+                  : <span className="text-rose-700 font-bold">SOLD OUT</span>}
               </div>
             </div>
           </div>
@@ -507,7 +507,7 @@ export const ProductDetailPage: React.FC<{
           <div className="text-xs text-slate-500">Catalog &amp; Stock Status</div>
           <div className="mt-1 text-sm font-semibold">
             {(p.saleableQty ?? p.currentQty) <= 0 ? (
-              <span className="text-rose-700">Out of Stock</span>
+              <span className="text-rose-700 font-bold">SOLD OUT</span>
             ) : (p.saleableQty ?? p.currentQty) <= p.minStockLevel ? (
               <span className="text-amber-700">Low Stock</span>
             ) : (
@@ -988,7 +988,7 @@ export const ProductDetailPage: React.FC<{
               Archive Product?
             </h3>
             <p className="text-sm text-slate-600">
-              Archiving <strong>{p.name}</strong> hides it from POS and Seller product listings
+              Archiving <strong>{p.name}</strong> hides it from POS and Shopkeeper product listings
               while preserving all historical orders, price logs, and stock history.
             </p>
             <div className="flex justify-end gap-2 pt-2">

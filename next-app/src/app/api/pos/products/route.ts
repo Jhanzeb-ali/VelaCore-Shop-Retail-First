@@ -6,6 +6,7 @@ import {
   handleApiError,
   jsonOk,
   parseQueryWithSchema,
+  resolveRouteShopScope,
 } from '../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -19,6 +20,8 @@ export async function GET(req: NextRequest) {
     });
     if (!auth.ok) return auth.response;
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
+
     const parsed = parseQueryWithSchema(req, posCatalogQuerySchema, {
       style: 'orders',
       fallbackMessage: 'Invalid POS query',
@@ -29,6 +32,8 @@ export async function GET(req: NextRequest) {
       q: parsed.data.q,
       categoryId: parsed.data.categoryId,
       inStockOnly: parsed.data.inStockOnly,
+      shopId: scope.mode === 'single' ? scope.shopId : null,
+      shopIds: scope.mode === 'all' ? scope.shopIds : null,
     });
     return jsonOk({ success: true, products });
   } catch (error) {

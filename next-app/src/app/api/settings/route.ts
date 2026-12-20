@@ -1,23 +1,26 @@
 import type { NextRequest } from 'next/server';
-import { eq } from 'drizzle-orm';
+import { and, eq, ne } from 'drizzle-orm';
 import { z } from 'zod';
 import { getRuntimeDb, getRuntimeTables } from '@velacore/db/runtime.ts';
-import { ensureShopDefaults } from '@velacore/server/format.ts';
+import { ensurePlatformDefaults, ensureShopDefaults } from '@velacore/server/format.ts';
 import { writeAuditLog } from '@velacore/server/security.ts';
 import { sanitizeAuditPayload } from '@velacore/server/services/settings.service.ts';
+import { assertShopActiveForWrite } from '@velacore/server/services/shop-scope.service.ts';
 import {
   apiError,
   authenticateRequest,
   getClientIp,
   handleApiError,
   jsonOk,
-  parseJsonWithSchema,
+  parseRawJson,
+  resolveRouteShopScope,
 } from '../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 const updateSettingsSchema = z.object({
+  shopId: z.coerce.number().int().positive().optional(),
   shopName: z.string().trim().min(2).max(120).optional(),
   shopLogoUrl: z.string().trim().max(500).optional().nullable(),
   contactNumber: z.string().trim().min(3).max(40).optional(),
@@ -42,13 +45,88 @@ const updateSettingsSchema = z.object({
 
 export async function GET(req: NextRequest) {
   try {
-    const auth = await authenticateRequest(req, { checkCsrf: false });
+    const auth = await authenticateRequest(req, {
+      checkCsrf: false,
+      permission: 'settings:shop_receipt',
+    });
     if (!auth.ok) return auth.response;
 
-    await ensureShopDefaults();
+    const scope = await resolveRouteShopScope(req, auth.auth);
     const db = getRuntimeDb();
-    const { shopSettings } = getRuntimeTables();
-    const rows = await db.select().from(shopSettings).limit(1);
+    const { platformSettings, shopSettings } = getRuntimeTables();
+
+    const targetShopId: number | null = scope.mode === 'single' ? scope.shopId : null;
+    await ensurePlatformDefaults();
+    const [platformRows] = await Promise.all([db.select().from(platformSettings).limit(1)]);
+    const p = platformRows[0];
+
+    if (!targetShopId) {
+      return jsonOk({
+        shopId: null,
+        scopeMode: 'all',
+        settings: p
+          ? {
+              id: p.id,
+              shopId: null,
+              appName: p.appName,
+              loginWelcomeSubtitle: p.loginWelcomeSubtitle,
+              shopName: `${p.appName || 'VelaCore'} (All Branches)`,
+              shopLogoUrl: null,
+              contactNumber: '',
+              shopEmail: null,
+              shopAddress: '',
+              currency: p.currency,
+              timezone: p.timezone,
+              currencyDisplayFormat: p.currencyDisplayFormat,
+              dateFormat: p.dateFormat,
+              themePreference: p.themePreference,
+              defaultDashboardPreset: p.defaultDashboardPreset,
+              sessionTimeoutMinutes: p.sessionTimeoutMinutes,
+              maxLoginAttempts: p.maxLoginAttempts,
+              autoBackupEnabled: p.autoBackupEnabled,
+              autoBackupFrequency: p.autoBackupFrequency,
+              backupRetentionDays: p.backupRetentionDays,
+              invoiceFooter: 'Thank you for shopping with VelaCore!',
+              returnPolicy: 'Valid returns accepted within 7 days with original invoice.',
+              thankYouMessage: 'Thank you for shopping with VelaCore!',
+              defaultInvoiceLayout: 'classic',
+              thermalPaperWidth: '80mm',
+              showSkuOnInvoice: true,
+              showSellerOnInvoice: true,
+              showReturnPolicyOnInvoice: true,
+              defaultLowStockLevel: 5,
+              allowNegativeStock: false,
+              batchTrackingDefault: true,
+              expiryTrackingDefault: true,
+              stockCountDiscrepancyNoteRequired: true,
+              sellerMaxDiscountPercent: 0,
+              allowSellerPriceOverride: false,
+              paymentMethods: ['Cash', 'Bank Transfer', 'Digital Payment'],
+              defaultPaymentMethod: 'Cash',
+              customerSelectionOptional: true,
+              defaultWalkInCustomerEnabled: true,
+              autoPrintReceipt: false,
+              posSearchMode: 'instant',
+              supportedRefundMethods: [
+                'cash',
+                'bank_transfer',
+                'digital_payment',
+                'store_credit',
+                'balance_adjustment',
+              ],
+              refundReminderHours: 24,
+              updatedAt: p.updatedAt,
+            }
+          : null,
+      });
+    }
+
+    await ensureShopDefaults(targetShopId);
+    const rows = await db
+      .select()
+      .from(shopSettings)
+      .where(eq(shopSettings.shopId, targetShopId))
+      .limit(1);
     const s = rows[0];
     if (!s) {
       return apiError(404, 'NOT_FOUND', 'Shop settings not found', 'legacy', {
@@ -56,44 +134,66 @@ export async function GET(req: NextRequest) {
       });
     }
 
+    const merged = p
+      ? {
+          ...s,
+          appName: p.appName,
+          loginWelcomeSubtitle: p.loginWelcomeSubtitle,
+          currency: p.currency,
+          timezone: p.timezone,
+          currencyDisplayFormat: p.currencyDisplayFormat,
+          dateFormat: p.dateFormat,
+          themePreference: p.themePreference,
+          defaultDashboardPreset: p.defaultDashboardPreset,
+          sessionTimeoutMinutes: p.sessionTimeoutMinutes,
+          maxLoginAttempts: p.maxLoginAttempts,
+          autoBackupEnabled: p.autoBackupEnabled,
+          autoBackupFrequency: p.autoBackupFrequency,
+          backupRetentionDays: p.backupRetentionDays,
+        }
+      : s;
+
     if (auth.auth.user.role === 'owner') {
-      return jsonOk({ settings: s });
+      return jsonOk({ shopId: targetShopId, scopeMode: 'single', settings: merged });
     }
 
     return jsonOk({
+      shopId: targetShopId,
       settings: {
-        id: s.id,
-        appName: s.appName,
-        shopName: s.shopName,
-        shopLogoUrl: s.shopLogoUrl,
-        contactNumber: s.contactNumber,
-        shopEmail: s.shopEmail,
-        shopAddress: s.shopAddress,
-        currency: s.currency,
-        timezone: s.timezone,
-        invoiceFooter: s.invoiceFooter,
-        returnPolicy: s.returnPolicy,
-        thankYouMessage: s.thankYouMessage,
-        defaultInvoiceLayout: s.defaultInvoiceLayout,
-        thermalPaperWidth: s.thermalPaperWidth,
-        showSkuOnInvoice: s.showSkuOnInvoice,
-        showSellerOnInvoice: s.showSellerOnInvoice,
-        showReturnPolicyOnInvoice: s.showReturnPolicyOnInvoice,
-        defaultLowStockLevel: s.defaultLowStockLevel,
-        sellerMaxDiscountPercent: s.sellerMaxDiscountPercent,
-        allowSellerPriceOverride: s.allowSellerPriceOverride,
-        paymentMethods: s.paymentMethods,
-        defaultPaymentMethod: s.defaultPaymentMethod,
-        customerSelectionOptional: s.customerSelectionOptional,
-        defaultWalkInCustomerEnabled: s.defaultWalkInCustomerEnabled,
-        autoPrintReceipt: s.autoPrintReceipt,
-        posSearchMode: s.posSearchMode,
-        supportedRefundMethods: s.supportedRefundMethods,
-        defaultDashboardPreset: s.defaultDashboardPreset,
-        themePreference: s.themePreference,
-        currencyDisplayFormat: s.currencyDisplayFormat,
-        dateFormat: s.dateFormat,
-        updatedAt: s.updatedAt,
+        id: merged.id,
+        shopId: merged.shopId,
+        appName: merged.appName,
+        loginWelcomeSubtitle: merged.loginWelcomeSubtitle ?? null,
+        shopName: merged.shopName,
+        shopLogoUrl: merged.shopLogoUrl,
+        contactNumber: merged.contactNumber,
+        shopEmail: merged.shopEmail,
+        shopAddress: merged.shopAddress,
+        currency: merged.currency,
+        timezone: merged.timezone,
+        invoiceFooter: merged.invoiceFooter,
+        returnPolicy: merged.returnPolicy,
+        thankYouMessage: merged.thankYouMessage,
+        defaultInvoiceLayout: merged.defaultInvoiceLayout,
+        thermalPaperWidth: merged.thermalPaperWidth,
+        showSkuOnInvoice: merged.showSkuOnInvoice,
+        showSellerOnInvoice: merged.showSellerOnInvoice,
+        showReturnPolicyOnInvoice: merged.showReturnPolicyOnInvoice,
+        defaultLowStockLevel: merged.defaultLowStockLevel,
+        sellerMaxDiscountPercent: merged.sellerMaxDiscountPercent,
+        allowSellerPriceOverride: merged.allowSellerPriceOverride,
+        paymentMethods: merged.paymentMethods,
+        defaultPaymentMethod: merged.defaultPaymentMethod,
+        customerSelectionOptional: merged.customerSelectionOptional,
+        defaultWalkInCustomerEnabled: merged.defaultWalkInCustomerEnabled,
+        autoPrintReceipt: merged.autoPrintReceipt,
+        posSearchMode: merged.posSearchMode,
+        supportedRefundMethods: merged.supportedRefundMethods,
+        defaultDashboardPreset: merged.defaultDashboardPreset,
+        themePreference: merged.themePreference,
+        currencyDisplayFormat: merged.currencyDisplayFormat,
+        dateFormat: merged.dateFormat,
+        updatedAt: merged.updatedAt,
       },
     });
   } catch (error) {
@@ -113,24 +213,105 @@ export async function PATCH(req: NextRequest) {
     });
     if (!auth.ok) return auth.response;
 
-    await ensureShopDefaults();
-    const parsed = await parseJsonWithSchema(req, updateSettingsSchema, {
-      style: 'legacy',
-      omitCodeInLegacy: true,
-      fallbackMessage: 'Invalid settings',
-    });
-    if (!parsed.ok) return parsed.response;
+    const rawRes = await parseRawJson(req, { style: 'legacy', omitCodeInLegacy: true });
+    if (!rawRes.ok) return rawRes.response;
 
+    const rawObj =
+      rawRes.data && typeof rawRes.data === 'object'
+        ? (rawRes.data as Record<string, unknown>)
+        : null;
+    const GLOBAL_ONLY_KEYS = [
+      'appName',
+      'loginWelcomeSubtitle',
+      'currency',
+      'timezone',
+      'currencyDisplayFormat',
+      'dateFormat',
+      'themePreference',
+      'defaultDashboardPreset',
+      'sessionTimeoutMinutes',
+      'maxLoginAttempts',
+      'autoBackupEnabled',
+      'autoBackupFrequency',
+      'backupRetentionDays',
+    ];
+    if (rawObj && GLOBAL_ONLY_KEYS.some((key) => rawObj[key] !== undefined)) {
+      return apiError(
+        400,
+        'MIXED_SETTINGS_SCOPE',
+        'Global platform settings must be saved via /api/owner/settings rather than branch settings.',
+        'legacy',
+        { omitCodeInLegacy: true }
+      );
+    }
+
+    const parsed = updateSettingsSchema.safeParse(rawRes.data);
+    if (!parsed.success) {
+      return apiError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid settings',
+        'legacy',
+        { omitCodeInLegacy: true }
+      );
+    }
+
+    const scope = await resolveRouteShopScope(req, auth.auth, {
+      body: rawObj,
+      requireSingleShopForWrite: true,
+    });
+    if (scope.mode !== 'single') {
+      return apiError(
+        400,
+        'SHOP_REQUIRED_FOR_WRITE',
+        'Please select a specific shop to update settings.',
+        'legacy',
+        { omitCodeInLegacy: true }
+      );
+    }
+
+    const targetShopId = scope.shopId;
     const db = getRuntimeDb();
-    const { shopSettings } = getRuntimeTables();
-    const currentRows = await db.select().from(shopSettings).limit(1);
+    await assertShopActiveForWrite(db, targetShopId, auth.auth.user);
+    await ensureShopDefaults(targetShopId);
+    const { shopSettings, shops } = getRuntimeTables();
+    const currentRows = await db
+      .select()
+      .from(shopSettings)
+      .where(eq(shopSettings.shopId, targetShopId))
+      .limit(1);
     const current = currentRows[0];
+    if (!current) {
+      return apiError(404, 'SHOP_NOT_FOUND', `Shop settings for shop #${targetShopId} not found`, 'legacy', {
+        omitCodeInLegacy: true,
+      });
+    }
     const d = parsed.data;
+    const cleanNextName =
+      d.shopName !== undefined ? d.shopName.trim().replace(/\s+/g, ' ') : undefined;
+
+    if (cleanNextName !== undefined) {
+      const normalized = cleanNextName.toLowerCase();
+      const [dup] = await db
+        .select({ id: shops.id })
+        .from(shops)
+        .where(and(eq(shops.normalizedName, normalized), ne(shops.id, targetShopId)))
+        .limit(1);
+      if (dup) {
+        return apiError(
+          409,
+          'DUPLICATE_SHOP_NAME',
+          `Another shop named "${cleanNextName}" already exists.`,
+          'legacy',
+          { omitCodeInLegacy: true }
+        );
+      }
+    }
 
     const [updated] = await db
       .update(shopSettings)
       .set({
-        shopName: d.shopName ?? current.shopName,
+        shopName: cleanNextName ?? current.shopName,
         shopLogoUrl: d.shopLogoUrl !== undefined ? d.shopLogoUrl : current.shopLogoUrl,
         contactNumber: d.contactNumber ?? current.contactNumber,
         shopEmail: d.shopEmail !== undefined ? d.shopEmail : current.shopEmail,
@@ -151,7 +332,28 @@ export async function PATCH(req: NextRequest) {
       .where(eq(shopSettings.id, current.id))
       .returning();
 
+    if (
+      cleanNextName !== undefined ||
+      d.contactNumber !== undefined ||
+      d.shopEmail !== undefined ||
+      d.shopAddress !== undefined
+    ) {
+      await db
+        .update(shops)
+        .set({
+          ...(cleanNextName
+            ? { name: cleanNextName, normalizedName: cleanNextName.toLowerCase() }
+            : {}),
+          ...(d.contactNumber !== undefined ? { phone: d.contactNumber } : {}),
+          ...(d.shopEmail !== undefined ? { email: d.shopEmail } : {}),
+          ...(d.shopAddress !== undefined ? { address: d.shopAddress } : {}),
+          updatedAt: new Date(),
+        })
+        .where(eq(shops.id, targetShopId));
+    }
+
     await writeAuditLog({
+      shopId: targetShopId,
       userId: auth.auth.user.id,
       userRole: auth.auth.user.role,
       action: 'SETTINGS_UPDATED',
@@ -162,7 +364,7 @@ export async function PATCH(req: NextRequest) {
       ipAddress: getClientIp(req),
     });
 
-    return jsonOk({ settings: updated });
+    return jsonOk({ shopId: targetShopId, settings: updated });
   } catch (error) {
     return handleApiError('Next.js PATCH /api/settings error:', error, {
       fallbackMessage: 'Failed to update settings',

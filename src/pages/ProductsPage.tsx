@@ -159,8 +159,8 @@ export const ProductsPage: React.FC<{
               : 'Browse active shop products, SKU/barcodes, selling prices, and current availability.'}
           </p>
         </div>
-        {isOwner && (
-          <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2">
+          {isOwner && (
             <button
               type="button"
               onClick={() => apiDownload('/api/exports/products', 'velacore-products.csv')}
@@ -169,16 +169,16 @@ export const ProductsPage: React.FC<{
               <Download className="h-3.5 w-3.5" />
               Export CSV
             </button>
-            <button
-              type="button"
-              onClick={() => onNavigate('/owner/products/new')}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Add Product
-            </button>
-          </div>
-        )}
+          )}
+          <button
+            type="button"
+            onClick={() => onNavigate(`${detailBase}/new`)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            Add Product
+          </button>
+        </div>
       </div>
 
       <div className="rounded-xl border border-slate-200 bg-white p-4">
@@ -357,18 +357,21 @@ export const ProductsPage: React.FC<{
                         {formatPKR(p.sellingPricePaisa)}
                       </td>
                       <td className="px-4 py-3 text-right font-mono tabular-nums text-xs">
-                        <span
-                          className={
-                            isOut
-                              ? 'text-rose-700 font-semibold'
-                              : isLow
-                              ? 'text-amber-700 font-semibold'
-                              : 'text-slate-900'
-                          }
-                        >
-                          {p.currentQty}
-                        </span>
-                        <span className="text-slate-400"> / min {p.minStockLevel}</span>
+                        {isOut ? (
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-rose-700">
+                              SOLD OUT
+                            </span>
+                            <span className="text-slate-400">/ min {p.minStockLevel}</span>
+                          </span>
+                        ) : (
+                          <>
+                            <span className={isLow ? 'text-amber-700 font-semibold' : 'text-slate-900'}>
+                              {p.currentQty}
+                            </span>
+                            <span className="text-slate-400"> / min {p.minStockLevel}</span>
+                          </>
+                        )}
                       </td>
                       <td className="px-4 py-3 text-xs">
                         <span
@@ -489,7 +492,13 @@ export const ProductsPage: React.FC<{
                   )}
                 </div>
                 <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
-                  <span className="font-mono text-slate-600">Qty: {p.currentQty}</span>
+                  {p.currentQty <= 0 ? (
+                    <span className="rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-rose-700">
+                      SOLD OUT
+                    </span>
+                  ) : (
+                    <span className="font-mono text-slate-600">Qty: {p.currentQty}</span>
+                  )}
                   {isOwner && (
                     <button
                       type="button"
@@ -550,7 +559,7 @@ export const ProductsPage: React.FC<{
             </h3>
             <p className="text-sm text-slate-600">
               Archiving <strong>{confirmTarget.name}</strong> ({confirmTarget.sku}) hides it from
-              active POS and Seller listings while preserving all historical invoices, price history,
+              active POS and Shopkeeper listings while preserving all historical invoices, price history,
               and inventory records. You can restore it anytime.
             </p>
             <div className="flex justify-end gap-2 pt-2">

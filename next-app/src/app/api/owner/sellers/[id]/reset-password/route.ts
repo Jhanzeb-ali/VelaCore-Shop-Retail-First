@@ -7,8 +7,9 @@ import {
   getClientIp,
   handleApiError,
   jsonOk,
-  parseJsonWithSchema,
   parsePositiveIntId,
+  parseRawJson,
+  requireOwnerActionReauth,
 } from '../../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -28,13 +29,28 @@ export async function POST(
     const { id: rawId } = await params;
     const id = parsePositiveIntId(rawId);
     if (!id) {
-      return apiError(400, 'VALIDATION_ERROR', 'Invalid seller ID');
+      return apiError(400, 'VALIDATION_ERROR', 'Invalid shopkeeper ID');
     }
 
-    const parsed = await parseJsonWithSchema(req, resetSellerPasswordSchema, {
-      fallbackMessage: 'Invalid password payload',
+    const rawRes = await parseRawJson(req);
+    if (!rawRes.ok) return rawRes.response;
+
+    const parsed = resetSellerPasswordSchema.safeParse(rawRes.data);
+    if (!parsed.success) {
+      return apiError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid password payload'
+      );
+    }
+
+    const reauth = await requireOwnerActionReauth(req, auth.auth, {
+      actionType: 'user_manage',
+      entityType: 'user',
+      entityId: id,
+      body: rawRes.data as Record<string, unknown>,
     });
-    if (!parsed.ok) return parsed.response;
+    if (!reauth.ok) return reauth.response;
 
     const result = await updateSellerAccount(
       { id: auth.auth.user.id, role: auth.auth.user.role },
@@ -50,11 +66,11 @@ export async function POST(
       success: true,
       data: { seller: result.seller, sessionsRevoked: true },
       seller: result.seller,
-      message: 'Temporary password updated and seller sessions revoked',
+      message: 'Temporary password updated and shopkeeper sessions revoked',
     });
   } catch (error) {
     return handleApiError('Next.js POST /api/owner/sellers/[id]/reset-password error:', error, {
-      fallbackMessage: 'Failed to reset seller password',
+      fallbackMessage: 'Failed to reset shopkeeper password',
     });
   }
 }

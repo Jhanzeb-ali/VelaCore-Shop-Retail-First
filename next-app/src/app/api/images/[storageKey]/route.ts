@@ -9,6 +9,8 @@ import {
 import {
   apiError,
   binaryResponse,
+  extractRequestedShopId,
+  getClientIp,
   handleApiError,
   jsonOk,
   resolveAuthFromRequest,
@@ -30,8 +32,17 @@ export async function GET(
 
     const authResolution = await resolveAuthFromRequest(req, { checkCsrf: false });
     const authUser = authResolution.authenticated
-      ? { id: authResolution.user.id, role: authResolution.user.role }
+      ? {
+          id: authResolution.user.id,
+          role: authResolution.user.role,
+          assignedShopId: authResolution.user.assignedShopId ?? null,
+        }
       : null;
+
+    const rawShopId = extractRequestedShopId(req);
+    const parsedShopId =
+      rawShopId != null && /^\d+$/.test(String(rawShopId)) ? Number(rawShopId) : null;
+    const ipAddress = getClientIp(req);
 
     const mode = req.nextUrl.searchParams.get('mode');
     const format = req.nextUrl.searchParams.get('format');
@@ -41,6 +52,8 @@ export async function GET(
     const meta = await resolveAuthorizedAssetMetadata({
       storageKey: key,
       authUser,
+      shopId: parsedShopId,
+      ipAddress,
     });
 
     if (!meta.allowed) {
@@ -54,6 +67,8 @@ export async function GET(
       const signed = await createAuthorizedAssetSignedGetUrl({
         storageKey: key,
         authUser,
+        shopId: parsedShopId,
+        ipAddress,
         expiresInSeconds: 60,
         disposition,
       });

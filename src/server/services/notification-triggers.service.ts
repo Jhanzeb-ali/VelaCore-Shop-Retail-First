@@ -1,3 +1,5 @@
+import { eq } from 'drizzle-orm';
+import { getRuntimeDb, getRuntimeTables } from '../../db/runtime.ts';
 import { writeAuditLog } from '../security.ts';
 import {
   createNotification,
@@ -12,6 +14,30 @@ function formatPkrCompact(paisa: number): string {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;
+}
+
+async function resolveShopLabel(
+  shopId?: number | null,
+  providedName?: string | null
+): Promise<{ shopId: number | null; shopName: string | null }> {
+  if (!shopId) {
+    return { shopId: null, shopName: providedName ?? null };
+  }
+  if (providedName) {
+    return { shopId, shopName: providedName };
+  }
+  try {
+    const db = getRuntimeDb();
+    const { shops } = getRuntimeTables();
+    const [row] = await db
+      .select({ name: shops.name })
+      .from(shops)
+      .where(eq(shops.id, shopId))
+      .limit(1);
+    return { shopId, shopName: row?.name ?? `Shop #${shopId}` };
+  } catch {
+    return { shopId, shopName: `Shop #${shopId}` };
+  }
 }
 
 export async function triggerProductStockEvaluationsSafe(
@@ -29,6 +55,8 @@ export async function triggerProductStockEvaluationsSafe(
 }
 
 export async function triggerInventoryAdjustmentNotificationSafe(params: {
+  shopId?: number | null;
+  shopName?: string | null;
   productId: number;
   productName: string;
   sku: string;
@@ -41,7 +69,22 @@ export async function triggerInventoryAdjustmentNotificationSafe(params: {
 }): Promise<void> {
   try {
     await evaluateProductStockNotifications(params.productId);
-    const shopCfg = await ensureShopNotificationDefaults();
+    let resolvedShopId = params.shopId ?? null;
+    if (!resolvedShopId) {
+      const db = getRuntimeDb();
+      const { products } = getRuntimeTables();
+      const [prod] = await db
+        .select({ shopId: products.shopId })
+        .from(products)
+        .where(eq(products.id, params.productId))
+        .limit(1);
+      resolvedShopId = prod?.shopId ?? null;
+    }
+    const shopInfo = await resolveShopLabel(resolvedShopId, params.shopName);
+    const shopCfg =
+      shopInfo.shopId && shopInfo.shopId > 0
+        ? await ensureShopNotificationDefaults(undefined, shopInfo.shopId)
+        : { largeAdjustmentThresholdUnits: 20, largeStockLossThresholdPaisa: 500_000 };
     const absQty = Math.abs(params.quantityChange);
     const isLoss = ['damaged', 'expired', 'lost'].includes(params.movementType);
     const exceedsUnits = absQty >= shopCfg.largeAdjustmentThresholdUnits;
@@ -51,9 +94,11 @@ export async function triggerInventoryAdjustmentNotificationSafe(params: {
       const severity = isLoss || params.quantityChange < 0 ? 'critical' : 'warning';
       const directionLabel = params.quantityChange < 0 ? 'Reduction / Write-Off' : 'Increase';
       const batchPart = params.batchNumber ? ` (Batch ${params.batchNumber})` : '';
+      const branchPrefix = shopInfo.shopName ? `[${shopInfo.shopName}] ` : '';
 
       const res = await notifyOwners(() => ({
-        title: `Large Stock ${directionLabel}: ${params.productName}`,
+        shopId: shopInfo.shopId,
+        title: `${branchPrefix}Large Stock ${directionLabel}: ${params.productName}`,
         message: `${params.movementType.replace(/_/g, ' ')} on ${params.productName} (${params.sku})${batchPart}: ${
           params.quantityChange > 0 ? '+' : ''
         }${params.quantityChange} unit(s), cost impact ${formatPkrCompact(params.totalCostPaisa)}. Reason: ${params.reason}`,
@@ -63,6 +108,8 @@ export async function triggerInventoryAdjustmentNotificationSafe(params: {
         relatedEntityId: params.movementId,
         actionUrl: '/owner/inventory',
         metadataJson: {
+          shopId: shopInfo.shopId,
+          shopName: shopInfo.shopName,
           productId: params.productId,
           sku: params.sku,
           movementId: params.movementId,
@@ -75,12 +122,14 @@ export async function triggerInventoryAdjustmentNotificationSafe(params: {
 
       if (res.createdCount > 0) {
         await writeAuditLog({
+          shopId: shopInfo.shopId,
           userId: null,
           userRole: 'system',
           action: 'OWNER_ALERT_NOTIFICATION_TRIGGERED',
           entityType: 'inventory_movement',
           entityId: params.movementId,
           newValues: {
+            shopId: shopInfo.shopId,
             alertKind: 'large_inventory_adjustment',
             quantityChange: params.quantityChange,
             totalCostPaisa: params.totalCostPaisa,
@@ -94,6 +143,8 @@ export async function triggerInventoryAdjustmentNotificationSafe(params: {
 }
 
 export async function triggerStockCountCompletedNotificationSafe(params: {
+  shopId?: number | null;
+  shopName?: string | null;
   stockCountId: number;
   countNumber: string;
   adjustmentsApplied: number;
@@ -103,7 +154,23 @@ export async function triggerStockCountCompletedNotificationSafe(params: {
 }): Promise<void> {
   try {
     await triggerProductStockEvaluationsSafe(params.productIds);
-    const shopCfg = await ensureShopNotificationDefaults();
+    let resolvedShopId = params.shopId ?? null;
+    if (!resolvedShopId) {
+      const db = getRuntimeDb();
+      const { stockCounts } = getRuntimeTables();
+      const [sc] = await db
+        .select({ shopId: stockCounts.shopId })
+        .from(stockCounts)
+        .where(eq(stockCounts.id, params.stockCountId))
+        .limit(1);
+      resolvedShopId = sc?.shopId ?? null;
+    }
+    const shopInfo = await resolveShopLabel(resolvedShopId, params.shopName);
+    const shopCfg =
+      shopInfo.shopId && shopInfo.shopId > 0
+        ? await ensureShopNotificationDefaults(undefined, shopInfo.shopId)
+        : { largeAdjustmentThresholdUnits: 20, largeStockLossThresholdPaisa: 500_000 };
+    const branchPrefix = shopInfo.shopName ? `[${shopInfo.shopName}] ` : '';
 
     if (
       params.adjustmentsApplied > 0 &&
@@ -112,7 +179,8 @@ export async function triggerStockCountCompletedNotificationSafe(params: {
         params.adjustmentsApplied >= 3)
     ) {
       await notifyOwners(() => ({
-        title: `Stock Count Discrepancy Recorded: ${params.countNumber}`,
+        shopId: shopInfo.shopId,
+        title: `${branchPrefix}Stock Count Discrepancy Recorded: ${params.countNumber}`,
         message: `Stock count ${params.countNumber} applied ${params.adjustmentsApplied} variance adjustment(s) totaling ${params.totalAbsVarianceUnits} unit(s) (cost impact: ${formatPkrCompact(
           params.totalLossCostPaisa
         )}).`,
@@ -122,6 +190,8 @@ export async function triggerStockCountCompletedNotificationSafe(params: {
         relatedEntityId: params.stockCountId,
         actionUrl: '/owner/inventory/stock-counts',
         metadataJson: {
+          shopId: shopInfo.shopId,
+          shopName: shopInfo.shopName,
           stockCountId: params.stockCountId,
           countNumber: params.countNumber,
           adjustmentsApplied: params.adjustmentsApplied,
@@ -137,6 +207,8 @@ export async function triggerStockCountCompletedNotificationSafe(params: {
 }
 
 export async function triggerReturnCreatedNotificationSafe(params: {
+  shopId?: number | null;
+  shopName?: string | null;
   returnId: number;
   returnNumber: string;
   invoiceNumber: string;
@@ -150,10 +222,24 @@ export async function triggerReturnCreatedNotificationSafe(params: {
 }): Promise<void> {
   try {
     await triggerProductStockEvaluationsSafe(params.productIds);
+    let resolvedShopId = params.shopId ?? null;
+    if (!resolvedShopId) {
+      const db = getRuntimeDb();
+      const { returns } = getRuntimeTables();
+      const [ret] = await db
+        .select({ shopId: returns.shopId })
+        .from(returns)
+        .where(eq(returns.id, params.returnId))
+        .limit(1);
+      resolvedShopId = ret?.shopId ?? null;
+    }
+    const shopInfo = await resolveShopLabel(resolvedShopId, params.shopName);
+    const branchPrefix = shopInfo.shopName ? `[${shopInfo.shopName}] ` : '';
 
     if (params.flaggedForReview) {
       await notifyOwners(() => ({
-        title: `Flagged Return Requires Review: ${params.returnNumber}`,
+        shopId: shopInfo.shopId,
+        title: `${branchPrefix}Flagged Return Requires Review: ${params.returnNumber}`,
         message: `Return ${params.returnNumber} for invoice ${params.invoiceNumber} (${formatPkrCompact(
           params.totalRefundPaisa
         )}) was flagged: ${params.flagReason || 'Repeated or high-value return pattern detected.'}`,
@@ -161,8 +247,10 @@ export async function triggerReturnCreatedNotificationSafe(params: {
         severity: 'warning',
         relatedEntityType: 'return',
         relatedEntityId: params.returnId,
-        actionUrl: '/owner/returns',
+        actionUrl: `/owner/returns/${params.returnId}`,
         metadataJson: {
+          shopId: shopInfo.shopId,
+          shopName: shopInfo.shopName,
           returnId: params.returnId,
           returnNumber: params.returnNumber,
           invoiceNumber: params.invoiceNumber,
@@ -176,7 +264,8 @@ export async function triggerReturnCreatedNotificationSafe(params: {
     const remainingPaisa = Math.max(0, params.totalRefundPaisa - params.refundedAmountPaisa);
     if ((params.refundStatus === 'pending' || params.refundStatus === 'partial') && remainingPaisa > 0) {
       await notifyOwners(() => ({
-        title: `Return Created With ${params.refundStatus === 'partial' ? 'Partial' : 'Pending'} Refund: ${params.returnNumber}`,
+        shopId: shopInfo.shopId,
+        title: `${branchPrefix}Return Created With ${params.refundStatus === 'partial' ? 'Partial' : 'Pending'} Refund: ${params.returnNumber}`,
         message: `Return ${params.returnNumber} (${params.invoiceNumber}) has ${formatPkrCompact(
           remainingPaisa
         )} refund awaiting completion.`,
@@ -184,8 +273,10 @@ export async function triggerReturnCreatedNotificationSafe(params: {
         severity: 'info',
         relatedEntityType: 'return',
         relatedEntityId: params.returnId,
-        actionUrl: '/owner/returns',
+        actionUrl: `/owner/returns/${params.returnId}`,
         metadataJson: {
+          shopId: shopInfo.shopId,
+          shopName: shopInfo.shopName,
           returnId: params.returnId,
           returnNumber: params.returnNumber,
           remainingPaisa,
@@ -206,6 +297,8 @@ export async function triggerSecurityEventNotificationSafe(
         userId: number;
         username: string;
         userRole: string;
+        shopId?: number | null;
+        shopName?: string | null;
         attempts: number;
         ipAddress?: string | null;
       }
@@ -214,26 +307,50 @@ export async function triggerSecurityEventNotificationSafe(
         userId: number;
         username: string;
         userRole: 'owner' | 'seller';
+        shopId?: number | null;
       }
     | {
         kind: 'SELLER_CREATED' | 'SELLER_DEACTIVATED' | 'SELLER_REACTIVATED' | 'SELLER_PASSWORD_RESET';
         sellerId: number;
         sellerUsername: string;
         sellerFullName: string;
+        shopId?: number | null;
+        shopName?: string | null;
         actorId: number;
       }
 ): Promise<void> {
   try {
+    let resolvedShopId: number | null = event.shopId ?? null;
+    if (!resolvedShopId) {
+      const targetUserId = 'sellerId' in event ? event.sellerId : event.userId;
+      const db = getRuntimeDb();
+      const { users } = getRuntimeTables();
+      const [u] = await db
+        .select({ assignedShopId: users.assignedShopId })
+        .from(users)
+        .where(eq(users.id, targetUserId))
+        .limit(1);
+      resolvedShopId = u?.assignedShopId ?? null;
+    }
+
+    const shopInfo = await resolveShopLabel(
+      resolvedShopId,
+      'shopName' in event ? event.shopName : null
+    );
+    const branchPrefix = shopInfo.shopName ? `[${shopInfo.shopName}] ` : '';
+
     if (event.kind === 'LOGIN_FAILED_BURST' || event.kind === 'LOGIN_LOCKED') {
       const isLocked = event.kind === 'LOGIN_LOCKED';
+      const roleDisplay = event.userRole === 'seller' ? 'Shopkeeper' : event.userRole;
       const title = isLocked
-        ? `Security Alert: Account Temporarily Locked (${event.username})`
-        : `Security Alert: Repeated Failed Logins (${event.username})`;
+        ? `${branchPrefix}Security Alert: Account Temporarily Locked (${event.username})`
+        : `${branchPrefix}Security Alert: Repeated Failed Logins (${event.username})`;
       const message = isLocked
-        ? `Account "${event.username}" (${event.userRole}) has been temporarily locked after ${event.attempts} consecutive failed login attempts.`
-        : `Account "${event.username}" (${event.userRole}) recorded ${event.attempts} consecutive failed login attempts.`;
+        ? `Account "${event.username}" (${roleDisplay}) has been temporarily locked after ${event.attempts} consecutive failed login attempts.`
+        : `Account "${event.username}" (${roleDisplay}) recorded ${event.attempts} consecutive failed login attempts.`;
 
       await notifyOwners(() => ({
+        shopId: shopInfo.shopId,
         title,
         message,
         notificationType: 'security',
@@ -242,6 +359,8 @@ export async function triggerSecurityEventNotificationSafe(
         relatedEntityId: event.userId,
         actionUrl: '/owner/activity-logs',
         metadataJson: {
+          shopId: shopInfo.shopId,
+          shopName: shopInfo.shopName,
           eventKind: event.kind,
           targetUserId: event.userId,
           username: event.username,
@@ -254,9 +373,10 @@ export async function triggerSecurityEventNotificationSafe(
       if (isLocked) {
         await createNotification({
           recipientUserId: event.userId,
+          shopId: shopInfo.shopId,
           title: 'Account Temporarily Locked',
           message:
-            'Multiple failed sign-in attempts temporarily locked your account for 15 minutes. Contact the shop owner if this was not you.',
+            'Multiple failed sign-in attempts temporarily locked your account for 15 minutes. Contact the owner if this was not you.',
           notificationType: 'security',
           severity: 'critical',
           relatedEntityType: 'user',
@@ -272,6 +392,7 @@ export async function triggerSecurityEventNotificationSafe(
     if (event.kind === 'PASSWORD_CHANGED') {
       await createNotification({
         recipientUserId: event.userId,
+        shopId: shopInfo.shopId,
         title: 'Password Updated',
         message: `Password for account "${event.username}" was changed and other active sessions were signed out.`,
         notificationType: 'security',
@@ -287,13 +408,19 @@ export async function triggerSecurityEventNotificationSafe(
 
     if (event.kind === 'SELLER_CREATED') {
       await notifyOwners(() => ({
-        title: `Seller Account Created: ${event.sellerUsername}`,
-        message: `A new seller account "${event.sellerUsername}" (${event.sellerFullName}) was provisioned.`,
+        shopId: shopInfo.shopId,
+        title: `${branchPrefix}Shopkeeper Account Created: ${event.sellerUsername}`,
+        message: `A new shopkeeper account "${event.sellerUsername}" (${event.sellerFullName}) was provisioned.`,
         notificationType: 'security',
         severity: 'info',
         relatedEntityType: 'user',
         relatedEntityId: event.sellerId,
         actionUrl: '/owner/sellers',
+        metadataJson: {
+          shopId: shopInfo.shopId,
+          shopName: shopInfo.shopName,
+          sellerId: event.sellerId,
+        },
         bypassUserPreference: true,
         deduplicationKey: `sec:seller-created:u${event.sellerId}`,
       }));
@@ -314,13 +441,19 @@ export async function triggerSecurityEventNotificationSafe(
       const severity = event.kind === 'SELLER_DEACTIVATED' ? 'warning' : 'info';
 
       await notifyOwners(() => ({
-        title: `Seller Account ${label}: ${event.sellerUsername}`,
+        shopId: shopInfo.shopId,
+        title: `${branchPrefix}Shopkeeper Account ${label}: ${event.sellerUsername}`,
         message: `Account "${event.sellerUsername}" (${event.sellerFullName}) status updated (${label}).`,
         notificationType: 'security',
         severity,
         relatedEntityType: 'user',
         relatedEntityId: event.sellerId,
         actionUrl: '/owner/sellers',
+        metadataJson: {
+          shopId: shopInfo.shopId,
+          shopName: shopInfo.shopName,
+          sellerId: event.sellerId,
+        },
         bypassUserPreference: true,
         deduplicationKey: `sec:${event.kind}:u${event.sellerId}:${Date.now()}`,
       }));
@@ -328,14 +461,15 @@ export async function triggerSecurityEventNotificationSafe(
       if (event.kind === 'SELLER_REACTIVATED' || event.kind === 'SELLER_PASSWORD_RESET') {
         await createNotification({
           recipientUserId: event.sellerId,
+          shopId: shopInfo.shopId,
           title:
             event.kind === 'SELLER_REACTIVATED'
               ? 'Account Reactivated'
               : 'Password Reset By Owner',
           message:
             event.kind === 'SELLER_REACTIVATED'
-              ? 'Your seller account has been reactivated by the shop owner.'
-              : 'Your temporary password was reset by the shop owner. You will be prompted to set a new password upon sign-in.',
+              ? 'Your shopkeeper account has been reactivated by the owner.'
+              : 'Your temporary password was reset by the owner. You will be prompted to set a new password upon sign-in.',
           notificationType: 'security',
           severity: 'info',
           relatedEntityType: 'user',
@@ -350,4 +484,3 @@ export async function triggerSecurityEventNotificationSafe(
     console.error('Non-fatal security notification error:', err);
   }
 }
-

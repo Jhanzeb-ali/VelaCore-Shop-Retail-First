@@ -113,6 +113,29 @@ export async function resolveAuthFromRequest(
       return { authenticated: false, response: res };
     }
 
+    if (sessionRow.role !== 'owner') {
+      if (!sessionRow.assignedShopId || !sessionRow.assignedShopCode) {
+        await revokeSessionByHash(sessionRow.tokenHash);
+        const res = safeJsonError(
+          403,
+          'SHOP_NOT_ASSIGNED',
+          'No shop is assigned to this shopkeeper account. Contact the owner.'
+        );
+        if (usingCookie) clearSessionCookie(req, res);
+        return { authenticated: false, response: res };
+      }
+      if (sessionRow.assignedShopStatus !== 'active') {
+        await revokeSessionByHash(sessionRow.tokenHash);
+        const res = safeJsonError(
+          403,
+          'ASSIGNED_SHOP_INACTIVE',
+          `Your assigned shop (${sessionRow.assignedShopName}) is currently ${sessionRow.assignedShopStatus}. Contact the owner.`
+        );
+        if (usingCookie) clearSessionCookie(req, res);
+        return { authenticated: false, response: res };
+      }
+    }
+
     const publicUser = sanitizePublicUser({ ...sessionRow, id: sessionRow.userId });
     const authUser: AuthenticatedUser = {
       ...publicUser,

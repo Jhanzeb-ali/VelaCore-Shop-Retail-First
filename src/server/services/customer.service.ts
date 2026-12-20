@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, ne, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, ne, sql, type SQL } from 'drizzle-orm';
 import {
   getRuntimeDb,
   getRuntimeTables,
@@ -18,10 +18,13 @@ import {
 } from '../format.ts';
 import { writeAuditLog } from '../security.ts';
 import { normalizeCustomerPhone } from '../lib/validations/sales.ts';
+import { assertShopActiveForWrite, ShopAccessError } from './shop-scope.service.ts';
 
 export interface CustomerActor {
   id: number;
   role: 'owner' | 'seller' | string;
+  shopId?: number | null;
+  ipAddress?: string | null;
 }
 
 export interface ListCustomersParams {
@@ -31,18 +34,28 @@ export interface ListCustomersParams {
   balanceStatus?: 'all' | 'has_balance' | 'clear';
   page?: number;
   pageSize?: number;
+  shopId?: number | null;
+  shopIds?: number[] | null;
 }
 
-async function getRefundedOutByOrderMap(orderIds?: number[]): Promise<Map<number, number>> {
+async function getRefundedOutByOrderMap(
+  orderIds?: number[],
+  shopScope?: { shopId?: number | null; shopIds?: number[] | null }
+): Promise<Map<number, number>> {
   const map = new Map<number, number>();
   if (orderIds && orderIds.length === 0) return map;
 
   const db = getRuntimeDb();
   const { payments } = getRuntimeTables();
 
-  const baseConditions = [inArray(payments.transactionType, ['refund', 'store_credit'])];
+  const baseConditions: SQL[] = [inArray(payments.transactionType, ['refund', 'store_credit'])];
   if (orderIds && orderIds.length > 0) {
     baseConditions.push(inArray(payments.orderId, orderIds));
+  }
+  if (shopScope?.shopId && shopScope.shopId > 0) {
+    baseConditions.push(eq(payments.shopId, shopScope.shopId));
+  } else if (shopScope?.shopIds && shopScope.shopIds.length > 0) {
+    baseConditions.push(inArray(payments.shopId, shopScope.shopIds));
   }
 
   const rows = await db
@@ -66,8 +79,6 @@ export async function listCustomersWithStats(
   actorOrQuery?: CustomerActor | string,
   maybeParams?: ListCustomersParams
 ) {
-  await ensureShopDefaults();
-
   let actor: CustomerActor = { id: 0, role: 'owner' };
   let params: ListCustomersParams = {};
 
@@ -78,6 +89,19 @@ export async function listCustomersWithStats(
     params = maybeParams || {};
   }
 
+  const effectiveShopId =
+    params.shopId && params.shopId > 0
+      ? params.shopId
+      : actor.role === 'seller' && actor.shopId && actor.shopId > 0
+      ? actor.shopId
+      : null;
+  const effectiveShopIds =
+    effectiveShopId ? null : params.shopIds && params.shopIds.length > 0 ? params.shopIds : null;
+
+  if (effectiveShopId && effectiveShopId > 0) {
+    await ensureShopDefaults(effectiveShopId);
+  }
+
   const q = (params.q || '').trim().toLowerCase();
   const statusFilter = params.status || 'all';
   const cityFilter = (params.city || '').trim().toLowerCase();
@@ -86,17 +110,35 @@ export async function listCustomersWithStats(
   const pageSize = Math.max(1, Math.min(200, params.pageSize || 200));
 
   const db = getRuntimeDb();
-  const { customers, orders } = getRuntimeTables();
-  const isSeller = actor.role === 'seller';
+  const { customers, orders, shops } = getRuntimeTables();
+
+  const custCond: SQL | undefined = effectiveShopId
+    ? eq(customers.shopId, effectiveShopId)
+    : effectiveShopIds
+    ? inArray(customers.shopId, effectiveShopIds)
+    : undefined;
+
+  const orderCond: SQL | undefined = effectiveShopId
+    ? eq(orders.shopId, effectiveShopId)
+    : effectiveShopIds
+    ? inArray(orders.shopId, effectiveShopIds)
+    : undefined;
 
   const [allCustomers, allOrders, refundedOutMap] = await Promise.all([
     db
-      .select()
+      .select({
+        customer: customers,
+        shopCode: shops.code,
+        shopName: shops.name,
+      })
       .from(customers)
+      .leftJoin(shops, eq(customers.shopId, shops.id))
+      .where(custCond)
       .orderBy(desc(customers.isWalkIn), asc(customers.name), asc(customers.id)),
     db
       .select({
         id: orders.id,
+        shopId: orders.shopId,
         customerId: orders.customerId,
         sellerId: orders.sellerId,
         grandTotalPaisa: orders.grandTotalPaisa,
@@ -106,8 +148,9 @@ export async function listCustomersWithStats(
         soldAt: orders.soldAt,
         createdAt: orders.createdAt,
       })
-      .from(orders),
-    getRefundedOutByOrderMap(),
+      .from(orders)
+      .where(orderCond),
+    getRefundedOutByOrderMap(undefined, { shopId: effectiveShopId, shopIds: effectiveShopIds }),
   ]);
 
   const statsMap = new Map<
@@ -125,8 +168,6 @@ export async function listCustomersWithStats(
 
   for (const o of allOrders) {
     if (o.orderStatus === 'cancelled') continue;
-    // Seller isolation: sellers only see stats from orders they themselves processed
-    if (isSeller && o.sellerId !== actor.id) continue;
 
     const s = statsMap.get(o.customerId) || {
       orderCount: 0,
@@ -156,22 +197,20 @@ export async function listCustomersWithStats(
     statsMap.set(o.customerId, s);
   }
 
-  // Potential duplicate phone detection helper
+  // Potential duplicate phone detection helper per shop
   const phoneCounts = new Map<string, number>();
-  for (const c of allCustomers) {
-    if (c.status === 'active' && c.normalizedPhone) {
-      phoneCounts.set(c.normalizedPhone, (phoneCounts.get(c.normalizedPhone) || 0) + 1);
-    }
-  }
-
   const citySet = new Set<string>();
-  for (const c of allCustomers) {
+  for (const { customer: c } of allCustomers) {
+    if (c.status === 'active' && c.normalizedPhone) {
+      const k = `${c.shopId}:${c.normalizedPhone}`;
+      phoneCounts.set(k, (phoneCounts.get(k) || 0) + 1);
+    }
     if (c.city && c.city.trim()) {
       citySet.add(c.city.trim());
     }
   }
 
-  const enrichedAll = allCustomers.map((c) => {
+  const enrichedAll = allCustomers.map(({ customer: c, shopCode, shopName }) => {
     const stats = statsMap.get(c.id) || {
       orderCount: 0,
       totalPurchasesPaisa: 0,
@@ -183,10 +222,12 @@ export async function listCustomersWithStats(
     };
     return {
       ...c,
+      shopCode,
+      shopName,
       ...stats,
-      statsScope: isSeller ? 'seller_own' : 'store_wide',
+      statsScope: effectiveShopId ? 'shop_wide' : 'store_wide',
       hasDuplicatePhone: Boolean(
-        c.normalizedPhone && (phoneCounts.get(c.normalizedPhone) || 0) > 1
+        c.normalizedPhone && (phoneCounts.get(`${c.shopId}:${c.normalizedPhone}`) || 0) > 1
       ),
     };
   });
@@ -244,8 +285,9 @@ export async function listCustomersWithStats(
 }
 
 export async function createCustomerRecord(
-  actor: { id: number; role: string },
+  actor: CustomerActor,
   input: {
+    shopId?: number | null;
     customerCode?: string | null;
     name: string;
     phone?: string | null;
@@ -257,6 +299,35 @@ export async function createCustomerRecord(
   },
   ipAddress?: string | null
 ) {
+  if (actor.role === 'seller') {
+    if (!actor.shopId || actor.shopId <= 0) {
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'SHOP_NOT_ASSIGNED',
+        error: 'No active shop is assigned to this shopkeeper account.',
+      };
+    }
+    if (input.shopId && input.shopId !== actor.shopId) {
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'CROSS_SHOP_ACCESS_DENIED',
+        error: 'Access denied: Shopkeepers can only create customers for their assigned shop.',
+      };
+    }
+  }
+  const targetShopId =
+    actor.role === 'seller' ? actor.shopId! : (input.shopId ?? actor.shopId ?? null);
+  if (!targetShopId || targetShopId <= 0) {
+    return {
+      ok: false as const,
+      status: 400,
+      code: 'SHOP_REQUIRED_FOR_WRITE',
+      error: 'A specific active shop must be selected to create a customer',
+    };
+  }
+
   const cleanPhone = input.phone?.trim() || null;
   const normalizedPhone = normalizeCustomerPhone(cleanPhone);
   const cleanAltPhone = input.alternatePhone?.trim() || null;
@@ -275,18 +346,21 @@ export async function createCustomerRecord(
   const { customers } = getRuntimeTables();
   try {
     return await runInRuntimeTransaction(async (tx) => {
+      await assertShopActiveForWrite(tx, targetShopId, actor);
       if (normalizedPhone) {
         const existing = await tx
           .select({ id: customers.id, name: customers.name, customerCode: customers.customerCode })
           .from(customers)
-          .where(eq(customers.normalizedPhone, normalizedPhone))
+          .where(
+            and(eq(customers.shopId, targetShopId), eq(customers.normalizedPhone, normalizedPhone))
+          )
           .limit(1);
         if (existing.length > 0) {
           return {
             ok: false as const,
             status: 409,
             code: 'DUPLICATE_PHONE',
-            error: `A customer with this phone number already exists (${existing[0].name}${existing[0].customerCode ? ` · ${existing[0].customerCode}` : ''})`,
+            error: `A customer with this phone number already exists in this shop (${existing[0].name}${existing[0].customerCode ? ` · ${existing[0].customerCode}` : ''})`,
           };
         }
       }
@@ -295,25 +369,26 @@ export async function createCustomerRecord(
         const dupCode = await tx
           .select({ id: customers.id, name: customers.name })
           .from(customers)
-          .where(eq(customers.customerCode, requestedCode))
+          .where(and(eq(customers.shopId, targetShopId), eq(customers.customerCode, requestedCode)))
           .limit(1);
         if (dupCode.length > 0) {
           return {
             ok: false as const,
             status: 409,
             code: 'DUPLICATE_CUSTOMER_CODE',
-            error: `Customer code ${requestedCode} is already assigned to ${dupCode[0].name}`,
+            error: `Customer code ${requestedCode} is already assigned to ${dupCode[0].name} in this shop`,
           };
         }
       }
 
       const customerCode =
         requestedCode ||
-        (await nextEntityCode(tx, 'CUS', 'customers', 'customer_code'));
+        (await nextEntityCode(tx, 'CUS', 'customers', 'customer_code', targetShopId));
 
       const [created] = await tx
         .insert(customers)
         .values({
+          shopId: targetShopId,
           customerCode,
           name: input.name.trim(),
           phone: cleanPhone,
@@ -331,6 +406,7 @@ export async function createCustomerRecord(
 
       await writeAuditLog(
         {
+          shopId: targetShopId,
           userId: actor.id,
           userRole: actor.role,
           action: 'CUSTOMER_CREATED',
@@ -345,12 +421,15 @@ export async function createCustomerRecord(
       return { ok: true as const, customer: created };
     });
   } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
     if (isUniqueConstraintError(err)) {
       return {
         ok: false as const,
         status: 409,
         code: 'DUPLICATE_CUSTOMER',
-        error: 'A customer with this phone number or code already exists',
+        error: 'A customer with this phone number or code already exists in this shop',
       };
     }
     throw err;
@@ -358,7 +437,7 @@ export async function createCustomerRecord(
 }
 
 export async function updateCustomerRecord(
-  actor: { id: number; role: string },
+  actor: CustomerActor,
   customerId: number,
   input: {
     customerCode?: string;
@@ -389,7 +468,38 @@ export async function updateCustomerRecord(
     };
   }
 
+  if (actor.role === 'seller' && (!actor.shopId || actor.shopId <= 0)) {
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'SHOP_NOT_ASSIGNED',
+      error: 'No active shop is assigned to this shopkeeper account.',
+    };
+  }
   const current = existingRows[0];
+
+  if (actor.shopId && current.shopId !== actor.shopId) {
+    if (actor.role === 'seller') {
+      await writeAuditLog({
+        shopId: actor.shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'customer',
+        entityId: customerId,
+        newValues: { recordShopId: current.shopId, actorShopId: actor.shopId },
+        ipAddress: ipAddress || null,
+      }).catch(() => {});
+    }
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'CROSS_SHOP_ACCESS_DENIED',
+      error: 'Access denied: Customer belongs to another shop.',
+    };
+  }
+
   if (current.isWalkIn && input.name !== undefined && input.name.trim() !== current.name) {
     return {
       ok: false as const,
@@ -427,14 +537,20 @@ export async function updateCustomerRecord(
     const dupCode = await db
       .select({ id: customers.id, name: customers.name })
       .from(customers)
-      .where(and(eq(customers.customerCode, nextCode), ne(customers.id, customerId)))
+      .where(
+        and(
+          eq(customers.shopId, current.shopId),
+          eq(customers.customerCode, nextCode),
+          ne(customers.id, customerId)
+        )
+      )
       .limit(1);
     if (dupCode.length > 0) {
       return {
         ok: false as const,
         status: 409,
         code: 'DUPLICATE_CUSTOMER_CODE',
-        error: `Customer code ${nextCode} is already in use by ${dupCode[0].name}`,
+        error: `Customer code ${nextCode} is already in use by ${dupCode[0].name} in this shop`,
       };
     }
   }
@@ -457,7 +573,11 @@ export async function updateCustomerRecord(
       .select({ id: customers.id, name: customers.name })
       .from(customers)
       .where(
-        and(eq(customers.normalizedPhone, nextNormalizedPhone), ne(customers.id, customerId))
+        and(
+          eq(customers.shopId, current.shopId),
+          eq(customers.normalizedPhone, nextNormalizedPhone),
+          ne(customers.id, customerId)
+        )
       )
       .limit(1);
 
@@ -466,49 +586,59 @@ export async function updateCustomerRecord(
         ok: false as const,
         status: 409,
         code: 'DUPLICATE_PHONE',
-        error: `Another customer (${duplicate[0].name}) already uses this phone number`,
+        error: `Another customer (${duplicate[0].name}) already uses this phone number in this shop`,
       };
     }
   }
 
   try {
-    const [updated] = await db
-      .update(customers)
-      .set({
-        customerCode: nextCode,
-        name: input.name !== undefined ? input.name.trim() : current.name,
-        phone: nextPhone,
-        normalizedPhone: nextNormalizedPhone,
-        alternatePhone: nextAltPhone,
-        normalizedAlternatePhone: nextNormalizedAltPhone,
-        email: input.email !== undefined ? input.email?.trim() || null : current.email,
-        address: input.address !== undefined ? input.address?.trim() || null : current.address,
-        city: input.city !== undefined ? input.city?.trim() || null : current.city,
-        notes: input.notes !== undefined ? input.notes?.trim() || null : current.notes,
-        updatedAt: new Date(),
-      })
-      .where(eq(customers.id, customerId))
-      .returning();
+    return await runInRuntimeTransaction(async (tx) => {
+      await assertShopActiveForWrite(tx, current.shopId, actor);
+      const [updated] = await tx
+        .update(customers)
+        .set({
+          customerCode: nextCode,
+          name: input.name !== undefined ? input.name.trim() : current.name,
+          phone: nextPhone,
+          normalizedPhone: nextNormalizedPhone,
+          alternatePhone: nextAltPhone,
+          normalizedAlternatePhone: nextNormalizedAltPhone,
+          email: input.email !== undefined ? input.email?.trim() || null : current.email,
+          address: input.address !== undefined ? input.address?.trim() || null : current.address,
+          city: input.city !== undefined ? input.city?.trim() || null : current.city,
+          notes: input.notes !== undefined ? input.notes?.trim() || null : current.notes,
+          updatedAt: new Date(),
+        })
+        .where(eq(customers.id, customerId))
+        .returning();
 
-    await writeAuditLog({
-      userId: actor.id,
-      userRole: actor.role,
-      action: 'CUSTOMER_UPDATED',
-      entityType: 'customer',
-      entityId: customerId,
-      previousValues: current,
-      newValues: updated,
-      ipAddress: ipAddress || null,
+      await writeAuditLog(
+        {
+          shopId: current.shopId,
+          userId: actor.id,
+          userRole: actor.role,
+          action: 'CUSTOMER_UPDATED',
+          entityType: 'customer',
+          entityId: customerId,
+          previousValues: current,
+          newValues: updated,
+          ipAddress: ipAddress || null,
+        },
+        tx
+      );
+
+      return { ok: true as const, customer: updated };
     });
-
-    return { ok: true as const, customer: updated };
   } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
     if (isUniqueConstraintError(err)) {
       return {
         ok: false as const,
         status: 409,
         code: 'DUPLICATE_CUSTOMER',
-        error: 'Phone number or customer code conflicts with another customer record',
+        error: 'Phone number or customer code conflicts with another customer record in this shop',
       };
     }
     throw err;
@@ -516,7 +646,7 @@ export async function updateCustomerRecord(
 }
 
 export async function setCustomerStatus(
-  actor: { id: number; role: string },
+  actor: CustomerActor,
   customerId: number,
   targetStatus: 'active' | 'inactive',
   ipAddress?: string | null
@@ -543,6 +673,15 @@ export async function setCustomerStatus(
   }
 
   const current = rows[0];
+  if (actor.shopId && current.shopId !== actor.shopId) {
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'CROSS_SHOP_ACCESS_DENIED',
+      error: 'Access denied: Customer belongs to another shop.',
+    };
+  }
+
   if (current.isWalkIn && targetStatus === 'inactive') {
     return {
       ok: false as const,
@@ -565,24 +704,38 @@ export async function setCustomerStatus(
     return { ok: true as const, customer: current };
   }
 
-  const [updated] = await db
-    .update(customers)
-    .set({ status: targetStatus, updatedAt: new Date() })
-    .where(eq(customers.id, customerId))
-    .returning();
+  try {
+    return await runInRuntimeTransaction(async (tx) => {
+      await assertShopActiveForWrite(tx, current.shopId, actor);
+      const [updated] = await tx
+        .update(customers)
+        .set({ status: targetStatus, updatedAt: new Date() })
+        .where(eq(customers.id, customerId))
+        .returning();
 
-  await writeAuditLog({
-    userId: actor.id,
-    userRole: actor.role,
-    action: targetStatus === 'inactive' ? 'CUSTOMER_DEACTIVATED' : 'CUSTOMER_ACTIVATED',
-    entityType: 'customer',
-    entityId: customerId,
-    previousValues: { status: current.status },
-    newValues: { status: updated.status },
-    ipAddress: ipAddress || null,
-  });
+      await writeAuditLog(
+        {
+          shopId: current.shopId,
+          userId: actor.id,
+          userRole: actor.role,
+          action: targetStatus === 'inactive' ? 'CUSTOMER_DEACTIVATED' : 'CUSTOMER_ACTIVATED',
+          entityType: 'customer',
+          entityId: customerId,
+          previousValues: { status: current.status },
+          newValues: { status: updated.status },
+          ipAddress: ipAddress || null,
+        },
+        tx
+      );
 
-  return { ok: true as const, customer: updated };
+      return { ok: true as const, customer: updated };
+    });
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
+    throw err;
+  }
 }
 
 export async function getCustomerProfile(actor: CustomerActor, customerId: number) {
@@ -598,12 +751,46 @@ export async function getCustomerProfile(actor: CustomerActor, customerId: numbe
     refunds,
     returnItems,
     returns,
+    shops,
     users,
   } = getRuntimeTables();
-  const rows = await db.select().from(customers).where(eq(customers.id, customerId)).limit(1);
+  const rows = await db
+    .select({
+      customer: customers,
+      shopCode: shops.code,
+      shopName: shops.name,
+    })
+    .from(customers)
+    .leftJoin(shops, eq(customers.shopId, shops.id))
+    .where(eq(customers.id, customerId))
+    .limit(1);
   if (rows.length === 0) return null;
 
-  const customer = rows[0];
+  const customer = rows[0].customer;
+  const shopCode = rows[0].shopCode;
+  const shopName = rows[0].shopName;
+
+  if (actor.shopId && customer.shopId !== actor.shopId) {
+    if (actor.role === 'seller') {
+      await writeAuditLog({
+        shopId: actor.shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'customer',
+        entityId: customerId,
+        newValues: { recordShopId: customer.shopId, actorShopId: actor.shopId },
+        ipAddress: actor.ipAddress ?? null,
+      }).catch(() => {});
+    }
+    throw new ShopAccessError(
+      403,
+      'CROSS_SHOP_ACCESS_DENIED',
+      'Access denied: Customer belongs to another shop.'
+    );
+  }
+
   const isSeller = actor.role === 'seller';
 
   let mergedIntoCustomer: { id: number; customerCode: string | null; name: string } | null = null;
@@ -732,27 +919,17 @@ export async function getCustomerProfile(actor: CustomerActor, customerId: numbe
       .orderBy(desc(customerNotes.createdAt), desc(customerNotes.id)),
   ]);
 
-  const visibleOrders = isSeller
-    ? rawOrders.filter((o) => o.sellerId === actor.id)
-    : rawOrders;
+  const visibleOrders = rawOrders;
   const visibleOrderIds = visibleOrders.map((o) => o.id);
 
-  const visibleReturns = isSeller
-    ? rawReturns.filter((r) => r.sellerId === actor.id)
-    : rawReturns;
+  const visibleReturns = rawReturns;
   const visibleReturnIds = visibleReturns.map((r) => r.id);
 
-  const visiblePayments = isSeller
-    ? rawPayments.filter((p) => p.sellerId === actor.id)
-    : rawPayments;
+  const visiblePayments = rawPayments;
 
-  const visibleRefunds = isSeller
-    ? rawRefunds.filter(
-        (r) => visibleOrderIds.includes(r.orderId) || r.processedByUserId === actor.id
-      )
-    : rawRefunds;
+  const visibleRefunds = rawRefunds;
 
-  // Sellers NEVER see private Owner notes
+  // Shopkeepers NEVER see private Owner notes
   const visibleNotes = isSeller
     ? rawNotes.filter((n) => !n.isPrivate && n.noteType !== 'private_owner')
     : rawNotes;
@@ -914,9 +1091,11 @@ export async function getCustomerProfile(actor: CustomerActor, customerId: numbe
   return {
     customer: {
       ...customer,
+      shopCode,
+      shopName,
       mergedIntoCustomer,
     },
-    statsScope: isSeller ? 'seller_own' : 'store_wide',
+    statsScope: 'shop_wide',
     summary: {
       orderCount,
       grossPurchasesPaisa,
@@ -964,7 +1143,7 @@ export async function addCustomerNote(
   const db = getRuntimeDb();
   const { customerNotes, customers, products } = getRuntimeTables();
   const custRows = await db
-    .select({ id: customers.id, name: customers.name })
+    .select({ id: customers.id, shopId: customers.shopId, name: customers.name })
     .from(customers)
     .where(eq(customers.id, customerId))
     .limit(1);
@@ -973,9 +1152,40 @@ export async function addCustomerNote(
     return { ok: false as const, status: 404, code: 'NOT_FOUND', error: 'Customer not found' };
   }
 
+  if (actor.role === 'seller' && (!actor.shopId || actor.shopId <= 0)) {
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'SHOP_NOT_ASSIGNED',
+      error: 'No active shop is assigned to this shopkeeper account.',
+    };
+  }
+
+  if (actor.shopId && custRows[0].shopId !== actor.shopId) {
+    if (actor.role === 'seller') {
+      await writeAuditLog({
+        shopId: actor.shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'customer',
+        entityId: customerId,
+        newValues: { recordShopId: custRows[0].shopId, actorShopId: actor.shopId },
+        ipAddress: ipAddress || null,
+      }).catch(() => {});
+    }
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'CROSS_SHOP_ACCESS_DENIED',
+      error: 'Access denied: Customer belongs to another shop.',
+    };
+  }
+
   if (input.relatedProductId) {
     const prodRows = await db
-      .select({ id: products.id })
+      .select({ id: products.id, shopId: products.shopId })
       .from(products)
       .where(eq(products.id, input.relatedProductId))
       .limit(1);
@@ -987,36 +1197,58 @@ export async function addCustomerNote(
         error: 'Linked product not found',
       };
     }
+    if (prodRows[0].shopId !== custRows[0].shopId) {
+      return {
+        ok: false as const,
+        status: 400,
+        code: 'CROSS_SHOP_REFERENCE',
+        error: 'Linked product belongs to a different shop',
+      };
+    }
   }
 
-  const [created] = await db
-    .insert(customerNotes)
-    .values({
-      customerId,
-      noteType: input.noteType,
-      note: input.note.trim(),
-      isPrivate: wantsPrivate,
-      relatedProductId: input.relatedProductId ?? null,
-      createdBy: actor.id,
-    })
-    .returning();
+  try {
+    return await runInRuntimeTransaction(async (tx) => {
+      await assertShopActiveForWrite(tx, custRows[0].shopId, actor);
+      const [created] = await tx
+        .insert(customerNotes)
+        .values({
+          customerId,
+          noteType: input.noteType,
+          note: input.note.trim(),
+          isPrivate: wantsPrivate,
+          relatedProductId: input.relatedProductId ?? null,
+          createdBy: actor.id,
+        })
+        .returning();
 
-  await writeAuditLog({
-    userId: actor.id,
-    userRole: actor.role,
-    action: 'CUSTOMER_NOTE_ADDED',
-    entityType: 'customer',
-    entityId: customerId,
-    newValues: {
-      noteId: created.id,
-      noteType: created.noteType,
-      isPrivate: created.isPrivate,
-      relatedProductId: created.relatedProductId,
-    },
-    ipAddress: ipAddress || null,
-  });
+      await writeAuditLog(
+        {
+          shopId: custRows[0].shopId,
+          userId: actor.id,
+          userRole: actor.role,
+          action: 'CUSTOMER_NOTE_ADDED',
+          entityType: 'customer',
+          entityId: customerId,
+          newValues: {
+            noteId: created.id,
+            noteType: created.noteType,
+            isPrivate: created.isPrivate,
+            relatedProductId: created.relatedProductId,
+          },
+          ipAddress: ipAddress || null,
+        },
+        tx
+      );
 
-  return { ok: true as const, note: created };
+      return { ok: true as const, note: created };
+    });
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
+    throw err;
+  }
 }
 
 export async function mergeCustomers(
@@ -1049,7 +1281,8 @@ export async function mergeCustomers(
 
   const { customerNotes, customers, invoices, orders, payments, refunds, returns } =
     getRuntimeTables();
-  return runInRuntimeTransaction(async (tx) => {
+  try {
+    return await runInRuntimeTransaction(async (tx) => {
     const lockedRows = await tx
       .select()
       .from(customers)
@@ -1067,6 +1300,26 @@ export async function mergeCustomers(
         error: 'Source or target customer not found',
       };
     }
+
+    if (source.shopId !== target.shopId) {
+      return {
+        ok: false as const,
+        status: 400,
+        code: 'CROSS_SHOP_MERGE_FORBIDDEN',
+        error: 'Cannot merge customers belonging to different shops',
+      };
+    }
+
+    if (actor.shopId && target.shopId !== actor.shopId) {
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'CROSS_SHOP_ACCESS_DENIED',
+        error: 'Access denied: Customers belong to another shop.',
+      };
+    }
+
+    await assertShopActiveForWrite(tx, target.shopId, actor);
 
     if (source.isWalkIn) {
       return {
@@ -1190,6 +1443,7 @@ export async function mergeCustomers(
 
     await writeAuditLog(
       {
+        shopId: target.shopId,
         userId: actor.id,
         userRole: actor.role,
         action: 'CUSTOMER_MERGED',
@@ -1226,6 +1480,89 @@ export async function mergeCustomers(
       transferredCounts,
     };
   });
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
+    throw err;
+  }
+}
+
+export async function deleteCustomerSafe(
+  actor: CustomerActor,
+  customerId: number,
+  ipAddress?: string | null
+) {
+  if (actor.role !== 'owner') {
+    return { ok: false as const, status: 403, code: 'FORBIDDEN', error: 'Only the owner can delete customers.' };
+  }
+
+  const db = getRuntimeDb();
+  const { customerNotes, customers, orders, payments, refunds, returns } = getRuntimeTables();
+
+  const [existing] = await db.select().from(customers).where(eq(customers.id, customerId)).limit(1);
+  if (!existing) {
+    return { ok: false as const, status: 404, code: 'NOT_FOUND', error: 'Customer not found' };
+  }
+
+  if (existing.isWalkIn) {
+    return {
+      ok: false as const,
+      status: 400,
+      code: 'WALK_IN_PROTECTED',
+      error: 'The default Walk-in Customer cannot be deleted',
+    };
+  }
+
+  const [[linkedOrder], [linkedReturn], [linkedPayment], [linkedRefund], [linkedMerged]] =
+    await Promise.all([
+      db.select({ id: orders.id }).from(orders).where(eq(orders.customerId, customerId)).limit(1),
+      db.select({ id: returns.id }).from(returns).where(eq(returns.customerId, customerId)).limit(1),
+      db.select({ id: payments.id }).from(payments).where(eq(payments.customerId, customerId)).limit(1),
+      db.select({ id: refunds.id }).from(refunds).where(eq(refunds.customerId, customerId)).limit(1),
+      db
+        .select({ id: customers.id })
+        .from(customers)
+        .where(eq(customers.mergedIntoCustomerId, customerId))
+        .limit(1),
+    ]);
+
+  if (linkedOrder || linkedReturn || linkedPayment || linkedRefund || linkedMerged) {
+    return {
+      ok: false as const,
+      status: 409,
+      code: 'CUSTOMER_IN_USE',
+      error: 'Cannot delete customer with linked sales, returns, payments, or merged profiles. Deactivate instead.',
+    };
+  }
+
+  try {
+    await runInRuntimeTransaction(async (tx) => {
+      await assertShopActiveForWrite(tx, existing.shopId, actor);
+      await tx.delete(customerNotes).where(eq(customerNotes.customerId, customerId));
+      await tx.delete(customers).where(eq(customers.id, customerId));
+      await writeAuditLog(
+        {
+          shopId: existing.shopId,
+          userId: actor.id,
+          userRole: actor.role,
+          action: 'CUSTOMER_DELETED',
+          entityType: 'customer',
+          entityId: customerId,
+          previousValues: existing,
+          ipAddress: ipAddress || null,
+        },
+        tx
+      );
+    });
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
+    throw err;
+  }
+
+  return { ok: true as const };
 }
 
 export async function getCustomerReportsAndInsights(params: {
@@ -1237,19 +1574,54 @@ export async function getCustomerReportsAndInsights(params: {
   balanceStatus?: 'all' | 'has_balance' | 'clear';
   status?: 'all' | 'active' | 'inactive';
   inactiveDaysThreshold?: number;
+  shopId?: number | null;
+  shopIds?: number[] | null;
 }) {
-  await ensureShopDefaults();
+  if (params.shopId && params.shopId > 0) {
+    await ensureShopDefaults(params.shopId);
+  }
   const bounds = getDateRangeBounds(params.preset, params.start, params.end);
   const inactiveDays = Math.max(7, Math.min(365, params.inactiveDaysThreshold || 30));
   const db = getRuntimeDb();
-  const { customers, orders, returns } = getRuntimeTables();
+  const { customers, orders, returns, shops } = getRuntimeTables();
   const cityFilter = (params.city || '').trim().toLowerCase();
 
+  const custCond: SQL | undefined =
+    params.shopId && params.shopId > 0
+      ? eq(customers.shopId, params.shopId)
+      : params.shopIds && params.shopIds.length > 0
+      ? inArray(customers.shopId, params.shopIds)
+      : undefined;
+
+  const orderCond: SQL | undefined =
+    params.shopId && params.shopId > 0
+      ? eq(orders.shopId, params.shopId)
+      : params.shopIds && params.shopIds.length > 0
+      ? inArray(orders.shopId, params.shopIds)
+      : undefined;
+
+  const returnCond: SQL | undefined =
+    params.shopId && params.shopId > 0
+      ? eq(returns.shopId, params.shopId)
+      : params.shopIds && params.shopIds.length > 0
+      ? inArray(returns.shopId, params.shopIds)
+      : undefined;
+
   const [allCustomers, allOrders, allReturns, refundedOutMap] = await Promise.all([
-    db.select().from(customers).orderBy(asc(customers.name), asc(customers.id)),
+    db
+      .select({
+        customer: customers,
+        shopCode: shops.code,
+        shopName: shops.name,
+      })
+      .from(customers)
+      .leftJoin(shops, eq(customers.shopId, shops.id))
+      .where(custCond)
+      .orderBy(asc(customers.name), asc(customers.id)),
     db
       .select({
         id: orders.id,
+        shopId: orders.shopId,
         customerId: orders.customerId,
         grandTotalPaisa: orders.grandTotalPaisa,
         discountPaisa: orders.discountPaisa,
@@ -1259,17 +1631,20 @@ export async function getCustomerReportsAndInsights(params: {
         soldAt: orders.soldAt,
         createdAt: orders.createdAt,
       })
-      .from(orders),
+      .from(orders)
+      .where(orderCond),
     db
       .select({
         id: returns.id,
+        shopId: returns.shopId,
         customerId: returns.customerId,
         totalRefundPaisa: returns.totalRefundPaisa,
         refundedAmountPaisa: returns.refundedAmountPaisa,
         createdAt: returns.createdAt,
       })
-      .from(returns),
-    getRefundedOutByOrderMap(),
+      .from(returns)
+      .where(returnCond),
+    getRefundedOutByOrderMap(undefined, { shopId: params.shopId, shopIds: params.shopIds }),
   ]);
 
   // Lifetime stats & current balance per customer (exact CoA 1100 reconciliation parity)
@@ -1392,7 +1767,7 @@ export async function getCustomerReportsAndInsights(params: {
   const nowMs = Date.now();
   const dormantCutoffMs = nowMs - inactiveDays * 86_400_000;
 
-  const filteredCustomers = allCustomers.filter((c) => {
+  const filteredCustomers = allCustomers.filter(({ customer: c }) => {
     if (params.customerId && c.id !== params.customerId) return false;
     if (params.status && params.status !== 'all' && c.status !== params.status) return false;
     if (cityFilter && (c.city || '').trim().toLowerCase() !== cityFilter) return false;
@@ -1402,7 +1777,7 @@ export async function getCustomerReportsAndInsights(params: {
     return true;
   });
 
-  const rows = filteredCustomers.map((c) => {
+  const rows = filteredCustomers.map(({ customer: c, shopCode, shopName }) => {
     const life = lifetimeMap.get(c.id) || {
       orderCount: 0,
       netPurchasesPaisa: 0,
@@ -1434,6 +1809,9 @@ export async function getCustomerReportsAndInsights(params: {
 
     return {
       id: c.id,
+      shopId: c.shopId,
+      shopCode,
+      shopName,
       customerCode: c.customerCode,
       name: c.name,
       phone: c.phone,
@@ -1460,7 +1838,7 @@ export async function getCustomerReportsAndInsights(params: {
   });
 
   // Also recompute trend strictly across filtered customer IDs when customer/city/status filters apply
-  const filteredIdSet = new Set(filteredCustomers.map((c) => c.id));
+  const filteredIdSet = new Set(filteredCustomers.map(({ customer: c }) => c.id));
   const filteredTrendMap = new Map<
     string,
     {

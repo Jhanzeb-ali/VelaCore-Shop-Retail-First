@@ -6,6 +6,7 @@ import {
   handleApiError,
   jsonOk,
   parseQueryWithSchema,
+  resolveRouteShopScope,
 } from '../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -20,6 +21,8 @@ export async function GET(req: NextRequest) {
     });
     if (!auth.ok) return auth.response;
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
+
     const parsed = parseQueryWithSchema(req, customerReportsQuerySchema, {
       fallbackMessage: 'Invalid report filters',
       style: 'legacy',
@@ -27,7 +30,11 @@ export async function GET(req: NextRequest) {
     });
     if (!parsed.ok) return parsed.response;
 
-    const report = await getCustomerReportsAndInsights(parsed.data);
+    const report = await getCustomerReportsAndInsights({
+      ...parsed.data,
+      shopId: scope.mode === 'single' ? scope.shopId : null,
+      shopIds: scope.mode === 'all' ? scope.shopIds : null,
+    });
     return jsonOk({ success: true, ...report });
   } catch (error) {
     return handleApiError('Next.js GET /api/customers/reports error:', error, {

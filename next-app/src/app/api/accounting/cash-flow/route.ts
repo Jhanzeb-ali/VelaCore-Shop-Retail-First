@@ -6,6 +6,7 @@ import {
   handleApiError,
   jsonOk,
   parseQueryWithSchema,
+  resolveRouteShopScope,
 } from '../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -28,7 +29,12 @@ export async function GET(req: NextRequest) {
     });
     if (!parsed.ok) return parsed.response;
 
-    const data = await getCashFlowReport(parsed.data);
+    const scope = await resolveRouteShopScope(req, auth.auth);
+    const data = await getCashFlowReport({
+      ...parsed.data,
+      shopId: scope.shopId,
+      shopIds: scope.shopIds,
+    });
     return jsonOk({ success: true, ...data });
   } catch (error) {
     return handleApiError('Next.js GET /api/accounting/cash-flow error:', error, {

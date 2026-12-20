@@ -7,7 +7,8 @@ import {
   getClientIp,
   handleApiError,
   jsonOk,
-  parseJsonWithSchema,
+  parseRawJson,
+  resolveRouteShopScope,
 } from '../index.ts';
 
 export async function handleCheckoutPost(req: NextRequest) {
@@ -15,15 +16,38 @@ export async function handleCheckoutPost(req: NextRequest) {
     const auth = await authenticateRequest(req, { permission: 'pos:sell' });
     if (!auth.ok) return auth.response;
 
-    const parsed = await parseJsonWithSchema(req, checkoutSchema, {
-      style: 'orders',
-      fallbackMessage: 'Invalid sale request',
+    const rawRes = await parseRawJson(req, { style: 'orders' });
+    if (!rawRes.ok) return rawRes.response;
+
+    const parsed = checkoutSchema.safeParse(rawRes.data);
+    if (!parsed.success) {
+      return apiError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid sale request',
+        'orders'
+      );
+    }
+
+    const scope = await resolveRouteShopScope(req, auth.auth, {
+      body: (rawRes.data && typeof rawRes.data === 'object' ? rawRes.data : null) as Record<
+        string,
+        unknown
+      > | null,
+      requireSingleShopForWrite: true,
     });
-    if (!parsed.ok) return parsed.response;
+    if (scope.mode !== 'single') {
+      return apiError(
+        400,
+        'SHOP_REQUIRED_FOR_WRITE',
+        'Please select a specific active shop before completing a sale.',
+        'orders'
+      );
+    }
 
     const result = await processCheckout(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
-      parsed.data,
+      { id: auth.auth.user.id, role: auth.auth.user.role, shopId: scope.shopId },
+      { ...parsed.data, shopId: scope.shopId },
       getClientIp(req)
     );
     if (!result.ok) {

@@ -3,6 +3,7 @@
 let memoryToken: string | null = null;
 let tokenRefresher: (() => Promise<string | null>) | null = null;
 let unauthorizedHandler: ((message?: string) => void) | null = null;
+let activeShopScope: number | 'all' | null = null;
 
 export function setApiToken(token: string | null) {
   memoryToken = token;
@@ -10,6 +11,23 @@ export function setApiToken(token: string | null) {
 
 export function getApiToken(): string | null {
   return memoryToken;
+}
+
+export function setApiShopScope(scope: number | 'all' | null) {
+  activeShopScope = scope;
+}
+
+export function getApiShopScope(): number | 'all' | null {
+  return activeShopScope;
+}
+
+function applyDefaultShopScopeHeader(headers: Headers) {
+  if (headers.has('X-Shop-Id')) return;
+  if (activeShopScope === 'all') {
+    headers.set('X-Shop-Id', 'all');
+  } else if (typeof activeShopScope === 'number' && Number.isInteger(activeShopScope) && activeShopScope > 0) {
+    headers.set('X-Shop-Id', String(activeShopScope));
+  }
 }
 
 export function setTokenRefresher(fn: (() => Promise<string | null>) | null) {
@@ -63,6 +81,7 @@ export async function apiFetch<T>(
 ): Promise<T> {
   const headers = new Headers(options.headers || {});
   headers.set('X-Requested-With', 'VelaCore');
+  applyDefaultShopScopeHeader(headers);
   if (!headers.has('Content-Type') && options.body && !(options.body instanceof FormData)) {
     headers.set('Content-Type', 'application/json');
   }
@@ -115,9 +134,14 @@ export async function apiFetch<T>(
   return (await res.json()) as T;
 }
 
-export async function apiDownload(path: string, fallbackFilename: string): Promise<string | null> {
-  const headers = new Headers();
+export async function apiDownload(
+  path: string,
+  fallbackFilename: string,
+  extraHeaders?: HeadersInit
+): Promise<string | null> {
+  const headers = new Headers(extraHeaders || {});
   headers.set('X-Requested-With', 'VelaCore');
+  applyDefaultShopScopeHeader(headers);
   if (memoryToken) {
     headers.set('Authorization', `Bearer ${memoryToken}`);
   }
@@ -151,11 +175,13 @@ export async function apiDownload(path: string, fallbackFilename: string): Promi
 export async function apiPostDownload(
   path: string,
   body: unknown,
-  fallbackFilename: string
+  fallbackFilename: string,
+  extraHeaders?: HeadersInit
 ): Promise<{ filename: string; rowCount: number; truncated: boolean }> {
-  const headers = new Headers();
+  const headers = new Headers(extraHeaders || {});
   headers.set('X-Requested-With', 'VelaCore');
   headers.set('Content-Type', 'application/json');
+  applyDefaultShopScopeHeader(headers);
   if (memoryToken) {
     headers.set('Authorization', `Bearer ${memoryToken}`);
   }
@@ -194,4 +220,35 @@ export async function apiPostDownload(
   a.remove();
   URL.revokeObjectURL(url);
   return { filename, rowCount, truncated };
+}
+
+export type OwnerReauthActionType =
+  | 'delete'
+  | 'void'
+  | 'edit'
+  | 'archive'
+  | 'shop_manage'
+  | 'user_manage'
+  | 'security_action';
+
+export async function confirmOwnerActionPassword(payload: {
+  password: string;
+  actionType: OwnerReauthActionType;
+  entityType: string;
+  entityId?: string | number | null;
+  shopId?: number | null;
+}): Promise<{ confirmationToken: string; expiresAt: string }> {
+  return apiFetch<{ confirmationToken: string; expiresAt: string }>(
+    '/api/owner/security/confirm-action',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        password: payload.password,
+        actionType: payload.actionType,
+        entityType: payload.entityType,
+        entityId: payload.entityId ?? null,
+        shopId: payload.shopId ?? null,
+      }),
+    }
+  );
 }

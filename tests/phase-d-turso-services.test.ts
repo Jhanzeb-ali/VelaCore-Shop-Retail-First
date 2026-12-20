@@ -441,7 +441,8 @@ describe('VelaCore Phase D: Complete Business Services Execution on Turso (libSQ
           sellerMaxDiscountPercent: 15,
           refundReminderHours: 48,
         }),
-        '127.0.0.1'
+        '127.0.0.1',
+        1
       );
       assert.equal(settingsUpd.ok, true);
 
@@ -492,7 +493,7 @@ describe('VelaCore Phase D: Complete Business Services Execution on Turso (libSQ
       );
       assert.equal(claimed.ok, true);
       if (!claimed.ok) return;
-      const ownerActor = { id: claimed.user.id, role: 'owner' as const };
+      const ownerActor = { id: claimed.user.id, role: 'owner' as const, shopId: 1 };
       const sellerRes = await createSellerAccount(ownerActor, {
         fullName: 'Seller Catalog',
         username: 'seller_cat',
@@ -500,7 +501,11 @@ describe('VelaCore Phase D: Complete Business Services Execution on Turso (libSQ
       });
       assert.equal(sellerRes.ok, true);
       if (!sellerRes.ok) return;
-      const sellerActor = { id: sellerRes.seller.id, role: 'seller' as const };
+      const sellerActor = {
+        id: sellerRes.seller.id,
+        role: 'seller' as const,
+        shopId: sellerRes.seller.assignedShopId ?? 1,
+      };
 
       await assert.rejects(
         () =>
@@ -831,7 +836,7 @@ describe('VelaCore Phase D: Complete Business Services Execution on Turso (libSQ
       );
       assert.equal(claimed.ok, true);
       if (!claimed.ok) return;
-      const ownerActor = { id: claimed.user.id, role: 'owner' as const };
+      const ownerActor = { id: claimed.user.id, role: 'owner' as const, shopId: 1 };
 
       const logoUpload = await storeValidatedProductImage({
         actorId: ownerActor.id,
@@ -849,7 +854,7 @@ describe('VelaCore Phase D: Complete Business Services Execution on Turso (libSQ
         defaultInvoiceLayout: 'modern',
       });
       assert.equal(updInvSettings.ok, true);
-      assert.equal((await getInvoiceSettings()).shopLogoUrl, logoUpload.url);
+      assert.equal((await getInvoiceSettings(1))?.shopLogoUrl, logoUpload.url);
 
       const loadedLogo = await loadAssetBufferForPdf(logoUpload.url);
       assert.ok(loadedLogo && loadedLogo.buffer.length > 0);
@@ -1046,7 +1051,12 @@ describe('VelaCore Phase D: Complete Business Services Execution on Turso (libSQ
       );
       assert.equal(claimed.ok, true);
       if (!claimed.ok) return;
-      const ownerActor = { id: claimed.user.id, role: 'owner' as const, fullName: 'Owner Finance' };
+      const ownerActor = {
+        id: claimed.user.id,
+        role: 'owner' as const,
+        fullName: 'Owner Finance',
+        shopId: 1,
+      };
 
       const sellerRes = await createSellerAccount(ownerActor, {
         fullName: 'Seller Finance',
@@ -1171,7 +1181,7 @@ describe('VelaCore Phase D: Complete Business Services Execution on Turso (libSQ
       if (!prod.ok) return;
 
       const sale = await processCheckout(
-        { id: sellerRes.seller.id, role: 'seller' },
+        { id: sellerRes.seller.id, role: 'seller', shopId: sellerRes.seller.assignedShopId ?? 1 },
         {
           items: [{ productId: prod.product.id, quantity: 3, lineDiscountPkr: 0 }],
           discountPkr: 0,
@@ -1342,7 +1352,7 @@ describe('VelaCore Phase D: Complete Business Services Execution on Turso (libSQ
       );
       assert.equal(claimed.ok, true);
       if (!claimed.ok) return;
-      const ownerActor = { id: claimed.user.id, role: 'owner' as const };
+      const ownerActor = { id: claimed.user.id, role: 'owner' as const, shopId: 1 };
 
       await ensureAccountingDefaults();
 
@@ -1360,11 +1370,16 @@ describe('VelaCore Phase D: Complete Business Services Execution on Turso (libSQ
         openingExpiryDate: ymd,
       });
 
-      assert.ok(await getShopNotificationSettings());
-      await updateShopNotificationSettings(ownerActor, {
-        lowStockAlertEnabled: true,
-        expiryAlertsEnabled: true,
-      });
+      assert.ok(await getShopNotificationSettings(1));
+      await updateShopNotificationSettings(
+        ownerActor,
+        {
+          lowStockAlertEnabled: true,
+          expiryAlertsEnabled: true,
+        },
+        '127.0.0.1',
+        1
+      );
       assert.ok(await getUserNotificationPreferences(ownerActor.id, 'owner'));
       await updateUserNotificationPreferences(ownerActor, { inventoryEnabled: true });
 

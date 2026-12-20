@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, ne } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, ne, type SQL } from 'drizzle-orm';
 import {
   getRuntimeDb,
   getRuntimeTables,
@@ -13,6 +13,7 @@ import {
 import { writeAuditLog } from '../security.ts';
 import { normalizeSupplierName } from '../lib/validations/inventory.ts';
 import { normalizeCustomerPhone } from '../lib/validations/sales.ts';
+import { assertShopActiveForWrite, ShopAccessError } from './shop-scope.service.ts';
 
 export async function listSuppliers(params: {
   q?: string;
@@ -21,9 +22,11 @@ export async function listSuppliers(params: {
   balanceStatus?: 'all' | 'has_balance' | 'clear';
   page?: number;
   pageSize?: number;
+  shopId?: number | null;
+  shopIds?: number[] | null;
 }) {
   const db = getRuntimeDb();
-  const { stockPurchases, suppliers } = getRuntimeTables();
+  const { shops, stockPurchases, suppliers } = getRuntimeTables();
 
   const q = (params.q || '').trim().toLowerCase();
   const cityFilter = (params.city || '').trim().toLowerCase();
@@ -31,8 +34,31 @@ export async function listSuppliers(params: {
   const page = Math.max(1, params.page || 1);
   const pageSize = Math.max(1, Math.min(200, params.pageSize || 200));
 
+  const supplierCond: SQL | undefined =
+    params.shopId && params.shopId > 0
+      ? eq(suppliers.shopId, params.shopId)
+      : params.shopIds && params.shopIds.length > 0
+      ? inArray(suppliers.shopId, params.shopIds)
+      : undefined;
+
+  const purchaseCond: SQL | undefined =
+    params.shopId && params.shopId > 0
+      ? eq(stockPurchases.shopId, params.shopId)
+      : params.shopIds && params.shopIds.length > 0
+      ? inArray(stockPurchases.shopId, params.shopIds)
+      : undefined;
+
   const [allSuppliers, allPurchases] = await Promise.all([
-    db.select().from(suppliers).orderBy(asc(suppliers.name), asc(suppliers.id)),
+    db
+      .select({
+        supplier: suppliers,
+        shopCode: shops.code,
+        shopName: shops.name,
+      })
+      .from(suppliers)
+      .leftJoin(shops, eq(suppliers.shopId, shops.id))
+      .where(supplierCond)
+      .orderBy(asc(suppliers.name), asc(suppliers.id)),
     db
       .select({
         id: stockPurchases.id,
@@ -42,7 +68,8 @@ export async function listSuppliers(params: {
         totalAmountPaisa: stockPurchases.totalAmountPaisa,
         paidAmountPaisa: stockPurchases.paidAmountPaisa,
       })
-      .from(stockPurchases),
+      .from(stockPurchases)
+      .where(purchaseCond),
   ]);
 
   const statMap = new Map<
@@ -86,16 +113,18 @@ export async function listSuppliers(params: {
 
   const phoneCounts = new Map<string, number>();
   const citySet = new Set<string>();
-  for (const s of allSuppliers) {
+  for (const row of allSuppliers) {
+    const s = row.supplier;
     if (s.status === 'active' && s.normalizedPhone) {
-      phoneCounts.set(s.normalizedPhone, (phoneCounts.get(s.normalizedPhone) || 0) + 1);
+      const k = `${s.shopId}:${s.normalizedPhone}`;
+      phoneCounts.set(k, (phoneCounts.get(k) || 0) + 1);
     }
     if (s.city && s.city.trim()) {
       citySet.add(s.city.trim());
     }
   }
 
-  const enriched = allSuppliers.map((s) => {
+  const enriched = allSuppliers.map(({ supplier: s, shopCode, shopName }) => {
     const st = statMap.get(s.id) || {
       purchaseCount: 0,
       receivedCount: 0,
@@ -107,9 +136,11 @@ export async function listSuppliers(params: {
     };
     return {
       ...s,
+      shopCode,
+      shopName,
       ...st,
       hasDuplicatePhone: Boolean(
-        s.normalizedPhone && (phoneCounts.get(s.normalizedPhone) || 0) > 1
+        s.normalizedPhone && (phoneCounts.get(`${s.shopId}:${s.normalizedPhone}`) || 0) > 1
       ),
     };
   });
@@ -172,10 +203,15 @@ export async function listSuppliers(params: {
   };
 }
 
-export async function getSupplierById(id: number) {
+export async function getSupplierById(
+  id: number,
+  shopId?: number | null,
+  actor?: { id: number; role: string; ipAddress?: string | null }
+) {
   const db = getRuntimeDb();
   const {
     purchasePayments,
+    shops,
     stockPurchaseItems,
     stockPurchases,
     supplierNotes,
@@ -183,8 +219,39 @@ export async function getSupplierById(id: number) {
     users,
   } = getRuntimeTables();
 
-  const rows = await db.select().from(suppliers).where(eq(suppliers.id, id)).limit(1);
+  const rows = await db
+    .select({
+      supplier: suppliers,
+      shopCode: shops.code,
+      shopName: shops.name,
+    })
+    .from(suppliers)
+    .leftJoin(shops, eq(suppliers.shopId, shops.id))
+    .where(eq(suppliers.id, id))
+    .limit(1);
   if (rows.length === 0) return null;
+
+  const supplierRow = rows[0].supplier;
+  if (shopId && supplierRow.shopId !== shopId) {
+    if (actor?.role === 'seller') {
+      await writeAuditLog({
+        shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'supplier',
+        entityId: id,
+        newValues: { recordShopId: supplierRow.shopId, actorShopId: shopId },
+        ipAddress: actor.ipAddress ?? null,
+      }).catch(() => {});
+    }
+    throw new ShopAccessError(
+      403,
+      'CROSS_SHOP_ACCESS_DENIED',
+      'Access denied: Supplier belongs to another shop.'
+    );
+  }
 
   const [purchasesRows, noteRows] = await Promise.all([
     db
@@ -318,7 +385,11 @@ export async function getSupplierById(id: number) {
   const lastPaymentDate = paymentRows.length > 0 ? paymentRows[0].paidAt : null;
 
   return {
-    supplier: rows[0],
+    supplier: {
+      ...supplierRow,
+      shopCode: rows[0].shopCode,
+      shopName: rows[0].shopName,
+    },
     summary: {
       totalPurchaseOrders,
       totalReceivedOrders,
@@ -338,8 +409,9 @@ export async function getSupplierById(id: number) {
 }
 
 export async function createSupplier(
-  actor: { id: number; role: string },
+  actor: { id: number; role: string; shopId?: number | null },
   input: {
+    shopId?: number | null;
     supplierCode?: string | null;
     name: string;
     contactPerson?: string | null;
@@ -353,6 +425,24 @@ export async function createSupplier(
   },
   ipAddress?: string | null
 ) {
+  if (actor.role === 'seller' && (!actor.shopId || actor.shopId <= 0)) {
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'SHOP_NOT_ASSIGNED',
+      error: 'No active shop is assigned to this shopkeeper account.',
+    };
+  }
+  const targetShopId = actor.role === 'seller' ? actor.shopId : (input.shopId ?? actor.shopId ?? null);
+  if (!targetShopId || targetShopId <= 0) {
+    return {
+      ok: false as const,
+      status: 400,
+      code: 'SHOP_REQUIRED_FOR_WRITE',
+      error: 'A specific active shop must be selected to create a supplier',
+    };
+  }
+
   const db = getRuntimeDb();
   const { suppliers } = getRuntimeTables();
 
@@ -365,7 +455,7 @@ export async function createSupplier(
   const dup = await db
     .select({ id: suppliers.id })
     .from(suppliers)
-    .where(eq(suppliers.normalizedName, normalizedName))
+    .where(and(eq(suppliers.shopId, targetShopId), eq(suppliers.normalizedName, normalizedName)))
     .limit(1);
 
   if (dup.length > 0) {
@@ -373,7 +463,7 @@ export async function createSupplier(
       ok: false as const,
       status: 409,
       code: 'DUPLICATE_SUPPLIER',
-      error: 'A supplier with this name already exists',
+      error: 'A supplier with this name already exists in this shop',
     };
   }
 
@@ -381,14 +471,14 @@ export async function createSupplier(
     const dupPhone = await db
       .select({ id: suppliers.id, name: suppliers.name })
       .from(suppliers)
-      .where(eq(suppliers.normalizedPhone, normalizedPhone))
+      .where(and(eq(suppliers.shopId, targetShopId), eq(suppliers.normalizedPhone, normalizedPhone)))
       .limit(1);
     if (dupPhone.length > 0) {
       return {
         ok: false as const,
         status: 409,
         code: 'DUPLICATE_SUPPLIER_PHONE',
-        error: `Supplier "${dupPhone[0].name}" already uses phone number ${cleanPhone}`,
+        error: `Supplier "${dupPhone[0].name}" already uses phone number ${cleanPhone} in this shop`,
       };
     }
   }
@@ -397,27 +487,29 @@ export async function createSupplier(
     const dupCode = await db
       .select({ id: suppliers.id, name: suppliers.name })
       .from(suppliers)
-      .where(eq(suppliers.supplierCode, requestedCode))
+      .where(and(eq(suppliers.shopId, targetShopId), eq(suppliers.supplierCode, requestedCode)))
       .limit(1);
     if (dupCode.length > 0) {
       return {
         ok: false as const,
         status: 409,
         code: 'DUPLICATE_SUPPLIER_CODE',
-        error: `Supplier code ${requestedCode} is already assigned to ${dupCode[0].name}`,
+        error: `Supplier code ${requestedCode} is already assigned to ${dupCode[0].name} in this shop`,
       };
     }
   }
 
   try {
     const created = await runInRuntimeTransaction(async (tx) => {
+      await assertShopActiveForWrite(tx, targetShopId, actor);
       const supplierCode =
         requestedCode ||
-        (await nextEntityCode(tx, 'SUP', 'suppliers', 'supplier_code'));
+        (await nextEntityCode(tx, 'SUP', 'suppliers', 'supplier_code', targetShopId));
 
       const [sup] = await tx
         .insert(suppliers)
         .values({
+          shopId: targetShopId,
           supplierCode,
           name,
           normalizedName,
@@ -436,6 +528,7 @@ export async function createSupplier(
 
       await writeAuditLog(
         {
+          shopId: targetShopId,
           userId: actor.id,
           userRole: actor.role,
           action: 'SUPPLIER_CREATED',
@@ -452,12 +545,15 @@ export async function createSupplier(
 
     return { ok: true as const, supplier: created };
   } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
     if (isUniqueConstraintError(err)) {
       return {
         ok: false as const,
         status: 409,
         code: 'DUPLICATE_SUPPLIER',
-        error: 'A supplier with this name or code already exists',
+        error: 'A supplier with this name or code already exists in this shop',
       };
     }
     throw err;
@@ -465,7 +561,7 @@ export async function createSupplier(
 }
 
 export async function updateSupplier(
-  actor: { id: number; role: string },
+  actor: { id: number; role: string; shopId?: number | null },
   id: number,
   input: {
     supplierCode?: string | null;
@@ -481,6 +577,14 @@ export async function updateSupplier(
   },
   ipAddress?: string | null
 ) {
+  if (actor.role === 'seller' && (!actor.shopId || actor.shopId <= 0)) {
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'SHOP_NOT_ASSIGNED',
+      error: 'No active shop is assigned to this shopkeeper account.',
+    };
+  }
   const db = getRuntimeDb();
   const { suppliers } = getRuntimeTables();
 
@@ -490,6 +594,28 @@ export async function updateSupplier(
   }
   const existing = existingRows[0];
 
+  if (actor.shopId && existing.shopId !== actor.shopId) {
+    if (actor.role === 'seller') {
+      await writeAuditLog({
+        shopId: actor.shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'supplier',
+        entityId: id,
+        newValues: { recordShopId: existing.shopId, actorShopId: actor.shopId },
+        ipAddress,
+      }).catch(() => {});
+    }
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'CROSS_SHOP_ACCESS_DENIED',
+      error: 'Access denied: Supplier belongs to another shop.',
+    };
+  }
+
   const nextName = input.name !== undefined ? input.name.trim().replace(/\s+/g, ' ') : existing.name;
   const nextNormalized = normalizeSupplierName(nextName);
 
@@ -497,14 +623,20 @@ export async function updateSupplier(
     const dup = await db
       .select({ id: suppliers.id })
       .from(suppliers)
-      .where(and(eq(suppliers.normalizedName, nextNormalized), ne(suppliers.id, id)))
+      .where(
+        and(
+          eq(suppliers.shopId, existing.shopId),
+          eq(suppliers.normalizedName, nextNormalized),
+          ne(suppliers.id, id)
+        )
+      )
       .limit(1);
     if (dup.length > 0) {
       return {
         ok: false as const,
         status: 409,
         code: 'DUPLICATE_SUPPLIER',
-        error: 'Another supplier with this name already exists',
+        error: 'Another supplier with this name already exists in this shop',
       };
     }
   }
@@ -517,14 +649,20 @@ export async function updateSupplier(
     const dupCode = await db
       .select({ id: suppliers.id, name: suppliers.name })
       .from(suppliers)
-      .where(and(eq(suppliers.supplierCode, nextCode), ne(suppliers.id, id)))
+      .where(
+        and(
+          eq(suppliers.shopId, existing.shopId),
+          eq(suppliers.supplierCode, nextCode),
+          ne(suppliers.id, id)
+        )
+      )
       .limit(1);
     if (dupCode.length > 0) {
       return {
         ok: false as const,
         status: 409,
         code: 'DUPLICATE_SUPPLIER_CODE',
-        error: `Supplier code ${nextCode} is already assigned to ${dupCode[0].name}`,
+        error: `Supplier code ${nextCode} is already assigned to ${dupCode[0].name} in this shop`,
       };
     }
   }
@@ -536,20 +674,27 @@ export async function updateSupplier(
     const dupPhone = await db
       .select({ id: suppliers.id, name: suppliers.name })
       .from(suppliers)
-      .where(and(eq(suppliers.normalizedPhone, nextNormalizedPhone), ne(suppliers.id, id)))
+      .where(
+        and(
+          eq(suppliers.shopId, existing.shopId),
+          eq(suppliers.normalizedPhone, nextNormalizedPhone),
+          ne(suppliers.id, id)
+        )
+      )
       .limit(1);
     if (dupPhone.length > 0) {
       return {
         ok: false as const,
         status: 409,
         code: 'DUPLICATE_SUPPLIER_PHONE',
-        error: `Another supplier (${dupPhone[0].name}) already uses this phone number`,
+        error: `Another supplier (${dupPhone[0].name}) already uses this phone number in this shop`,
       };
     }
   }
 
   try {
     const updated = await runInRuntimeTransaction(async (tx) => {
+      await assertShopActiveForWrite(tx, existing.shopId, actor);
       const [sup] = await tx
         .update(suppliers)
         .set({
@@ -581,6 +726,7 @@ export async function updateSupplier(
 
       await writeAuditLog(
         {
+          shopId: existing.shopId,
           userId: actor.id,
           userRole: actor.role,
           action: 'SUPPLIER_UPDATED',
@@ -598,12 +744,15 @@ export async function updateSupplier(
 
     return { ok: true as const, supplier: updated };
   } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
     if (isUniqueConstraintError(err)) {
       return {
         ok: false as const,
         status: 409,
         code: 'DUPLICATE_SUPPLIER',
-        error: 'Supplier name or code conflicts with another supplier',
+        error: 'Supplier name or code conflicts with another supplier in this shop',
       };
     }
     throw err;
@@ -611,11 +760,19 @@ export async function updateSupplier(
 }
 
 export async function setSupplierStatus(
-  actor: { id: number; role: string },
+  actor: { id: number; role: string; shopId?: number | null },
   id: number,
   targetStatus: 'active' | 'inactive' | 'archived',
   ipAddress?: string | null
 ) {
+  if (actor.role === 'seller' && (!actor.shopId || actor.shopId <= 0)) {
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'SHOP_NOT_ASSIGNED',
+      error: 'No active shop is assigned to this shopkeeper account.',
+    };
+  }
   const db = getRuntimeDb();
   const { suppliers } = getRuntimeTables();
 
@@ -624,6 +781,28 @@ export async function setSupplierStatus(
     return { ok: false as const, status: 404, code: 'NOT_FOUND', error: 'Supplier not found' };
   }
   const existing = existingRows[0];
+
+  if (actor.shopId && existing.shopId !== actor.shopId) {
+    if (actor.role === 'seller') {
+      await writeAuditLog({
+        shopId: actor.shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'supplier',
+        entityId: id,
+        newValues: { recordShopId: existing.shopId, actorShopId: actor.shopId },
+        ipAddress,
+      }).catch(() => {});
+    }
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'CROSS_SHOP_ACCESS_DENIED',
+      error: 'Access denied: Supplier belongs to another shop.',
+    };
+  }
 
   const actionName =
     targetStatus === 'archived'
@@ -634,47 +813,65 @@ export async function setSupplierStatus(
       ? 'SUPPLIER_RESTORED'
       : 'SUPPLIER_ACTIVATED';
 
-  const updated = await runInRuntimeTransaction(async (tx) => {
-    const [sup] = await tx
-      .update(suppliers)
-      .set({
-        status: targetStatus,
-        updatedAt: new Date(),
-      })
-      .where(eq(suppliers.id, id))
-      .returning();
+  let updated;
+  try {
+    updated = await runInRuntimeTransaction(async (tx) => {
+      await assertShopActiveForWrite(tx, existing.shopId, actor);
+      const [sup] = await tx
+        .update(suppliers)
+        .set({
+          status: targetStatus,
+          updatedAt: new Date(),
+        })
+        .where(eq(suppliers.id, id))
+        .returning();
 
-    await writeAuditLog(
-      {
-        userId: actor.id,
-        userRole: actor.role,
-        action: actionName,
-        entityType: 'supplier',
-        entityId: id,
-        previousValues: { status: existing.status },
-        newValues: { status: sup.status },
-        ipAddress,
-      },
-      tx
-    );
+      await writeAuditLog(
+        {
+          shopId: existing.shopId,
+          userId: actor.id,
+          userRole: actor.role,
+          action: actionName,
+          entityType: 'supplier',
+          entityId: id,
+          previousValues: { status: existing.status },
+          newValues: { status: sup.status },
+          ipAddress,
+        },
+        tx
+      );
 
-    return sup;
-  });
+      return sup;
+    });
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
+    throw err;
+  }
 
   return { ok: true as const, supplier: updated };
 }
 
 export async function addSupplierNote(
-  actor: { id: number; role: string },
+  actor: { id: number; role: string; shopId?: number | null },
   supplierId: number,
   input: { noteType: string; note: string },
   ipAddress?: string | null
 ) {
+  if (actor.role === 'seller' && (!actor.shopId || actor.shopId <= 0)) {
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'SHOP_NOT_ASSIGNED',
+      error: 'No active shop is assigned to this shopkeeper account.',
+    };
+  }
   const db = getRuntimeDb();
   const { supplierNotes, suppliers } = getRuntimeTables();
 
   const existing = await db
-    .select({ id: suppliers.id })
+    .select({ id: suppliers.id, shopId: suppliers.shopId })
     .from(suppliers)
     .where(eq(suppliers.id, supplierId))
     .limit(1);
@@ -683,27 +880,126 @@ export async function addSupplierNote(
     return { ok: false as const, status: 404, code: 'NOT_FOUND', error: 'Supplier not found' };
   }
 
-  const [created] = await db
-    .insert(supplierNotes)
-    .values({
-      supplierId,
-      noteType: input.noteType,
-      note: input.note.trim(),
-      createdBy: actor.id,
-    })
-    .returning();
+  if (actor.shopId && existing[0].shopId !== actor.shopId) {
+    if (actor.role === 'seller') {
+      await writeAuditLog({
+        shopId: actor.shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'supplier',
+        entityId: supplierId,
+        newValues: { recordShopId: existing[0].shopId, actorShopId: actor.shopId },
+        ipAddress,
+      }).catch(() => {});
+    }
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'CROSS_SHOP_ACCESS_DENIED',
+      error: 'Access denied: Supplier belongs to another shop.',
+    };
+  }
 
-  await writeAuditLog({
-    userId: actor.id,
-    userRole: actor.role,
-    action: 'SUPPLIER_NOTE_ADDED',
-    entityType: 'supplier',
-    entityId: supplierId,
-    newValues: { noteId: created.id, noteType: created.noteType },
-    ipAddress: ipAddress || null,
-  });
+  let created;
+  try {
+    created = await runInRuntimeTransaction(async (tx) => {
+      await assertShopActiveForWrite(tx, existing[0].shopId, actor);
+      const [row] = await tx
+        .insert(supplierNotes)
+        .values({
+          supplierId,
+          noteType: input.noteType,
+          note: input.note.trim(),
+          createdBy: actor.id,
+        })
+        .returning();
+
+      await writeAuditLog(
+        {
+          shopId: existing[0].shopId,
+          userId: actor.id,
+          userRole: actor.role,
+          action: 'SUPPLIER_NOTE_ADDED',
+          entityType: 'supplier',
+          entityId: supplierId,
+          newValues: { noteId: row.id, noteType: row.noteType },
+          ipAddress: ipAddress || null,
+        },
+        tx
+      );
+      return row;
+    });
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
+    throw err;
+  }
 
   return { ok: true as const, note: created };
+}
+
+export async function deleteSupplierSafe(
+  actor: { id: number; role: string },
+  id: number,
+  ipAddress?: string | null
+) {
+  if (actor.role !== 'owner') {
+    return { ok: false as const, status: 403, code: 'FORBIDDEN', error: 'Only the owner can delete suppliers.' };
+  }
+
+  const db = getRuntimeDb();
+  const { inventoryBatches, products, stockPurchases, supplierNotes, suppliers } = getRuntimeTables();
+
+  const [existing] = await db.select().from(suppliers).where(eq(suppliers.id, id)).limit(1);
+  if (!existing) {
+    return { ok: false as const, status: 404, code: 'NOT_FOUND', error: 'Supplier not found' };
+  }
+
+  const [[linkedPurchase], [linkedProduct], [linkedBatch]] = await Promise.all([
+    db.select({ id: stockPurchases.id }).from(stockPurchases).where(eq(stockPurchases.supplierId, id)).limit(1),
+    db.select({ id: products.id }).from(products).where(eq(products.preferredSupplierId, id)).limit(1),
+    db.select({ id: inventoryBatches.id }).from(inventoryBatches).where(eq(inventoryBatches.supplierId, id)).limit(1),
+  ]);
+
+  if (linkedPurchase || linkedProduct || linkedBatch) {
+    return {
+      ok: false as const,
+      status: 409,
+      code: 'SUPPLIER_IN_USE',
+      error: 'Cannot delete supplier with linked purchases, batches, or preferred products. Archive it instead.',
+    };
+  }
+
+  try {
+    await runInRuntimeTransaction(async (tx) => {
+      await assertShopActiveForWrite(tx, existing.shopId, actor);
+      await tx.delete(supplierNotes).where(eq(supplierNotes.supplierId, id));
+      await tx.delete(suppliers).where(eq(suppliers.id, id));
+      await writeAuditLog(
+        {
+          shopId: existing.shopId,
+          userId: actor.id,
+          userRole: actor.role,
+          action: 'SUPPLIER_DELETED',
+          entityType: 'supplier',
+          entityId: id,
+          previousValues: existing,
+          ipAddress,
+        },
+        tx
+      );
+    });
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
+    throw err;
+  }
+
+  return { ok: true as const };
 }
 
 export async function getSupplierReports(params: {
@@ -714,10 +1010,13 @@ export async function getSupplierReports(params: {
   purchaseStatus?: 'all' | 'draft' | 'received' | 'cancelled';
   balanceStatus?: 'all' | 'has_balance' | 'clear';
   status?: 'all' | 'active' | 'inactive' | 'archived';
+  shopId?: number | null;
+  shopIds?: number[] | null;
 }) {
   const db = getRuntimeDb();
   const {
     purchasePayments,
+    shops,
     stockPurchaseItems,
     stockPurchases,
     suppliers,
@@ -725,11 +1024,42 @@ export async function getSupplierReports(params: {
 
   const bounds = getDateRangeBounds(params.preset, params.start, params.end);
 
+  const supplierCond: SQL | undefined =
+    params.shopId && params.shopId > 0
+      ? eq(suppliers.shopId, params.shopId)
+      : params.shopIds && params.shopIds.length > 0
+      ? inArray(suppliers.shopId, params.shopIds)
+      : undefined;
+
+  const purchaseCond: SQL | undefined =
+    params.shopId && params.shopId > 0
+      ? eq(stockPurchases.shopId, params.shopId)
+      : params.shopIds && params.shopIds.length > 0
+      ? inArray(stockPurchases.shopId, params.shopIds)
+      : undefined;
+
+  const paymentCond: SQL | undefined =
+    params.shopId && params.shopId > 0
+      ? eq(purchasePayments.shopId, params.shopId)
+      : params.shopIds && params.shopIds.length > 0
+      ? inArray(purchasePayments.shopId, params.shopIds)
+      : undefined;
+
   const [allSuppliers, allPurchases, allPayments, allPurchaseItems] = await Promise.all([
-    db.select().from(suppliers).orderBy(asc(suppliers.name), asc(suppliers.id)),
+    db
+      .select({
+        supplier: suppliers,
+        shopCode: shops.code,
+        shopName: shops.name,
+      })
+      .from(suppliers)
+      .leftJoin(shops, eq(suppliers.shopId, shops.id))
+      .where(supplierCond)
+      .orderBy(asc(suppliers.name), asc(suppliers.id)),
     db
       .select({
         id: stockPurchases.id,
+        shopId: stockPurchases.shopId,
         purchaseNumber: stockPurchases.purchaseNumber,
         supplierId: stockPurchases.supplierId,
         supplierName: stockPurchases.supplierName,
@@ -741,10 +1071,12 @@ export async function getSupplierReports(params: {
         purchaseStatus: stockPurchases.purchaseStatus,
       })
       .from(stockPurchases)
+      .where(purchaseCond)
       .orderBy(desc(stockPurchases.purchaseDate), desc(stockPurchases.id)),
     db
       .select({
         id: purchasePayments.id,
+        shopId: purchasePayments.shopId,
         paymentNumber: purchasePayments.paymentNumber,
         purchaseId: purchasePayments.purchaseId,
         purchaseNumber: stockPurchases.purchaseNumber,
@@ -758,6 +1090,7 @@ export async function getSupplierReports(params: {
       })
       .from(purchasePayments)
       .innerJoin(stockPurchases, eq(purchasePayments.purchaseId, stockPurchases.id))
+      .where(paymentCond)
       .orderBy(desc(purchasePayments.paidAt), desc(purchasePayments.id)),
     db
       .select({
@@ -786,7 +1119,7 @@ export async function getSupplierReports(params: {
     }
   }
 
-  const filteredSuppliers = allSuppliers.filter((s) => {
+  const filteredSuppliers = allSuppliers.filter(({ supplier: s }) => {
     if (params.supplierId && s.id !== params.supplierId) return false;
     if (params.status === 'active' && s.status !== 'active') return false;
     if (params.status === 'inactive' && s.status !== 'inactive' && s.status !== 'archived') {
@@ -799,7 +1132,7 @@ export async function getSupplierReports(params: {
     return true;
   });
 
-  const allowedSupplierIds = new Set(filteredSuppliers.map((s) => s.id));
+  const allowedSupplierIds = new Set(filteredSuppliers.map(({ supplier: s }) => s.id));
 
   const unitsByPurchase = new Map<number, number>();
   const itemsByPurchase = new Map<number, typeof allPurchaseItems>();
@@ -903,7 +1236,7 @@ export async function getSupplierReports(params: {
     trendMap.set(ymd, tr);
   }
 
-  const supplierBreakdown = filteredSuppliers.map((s) => {
+  const supplierBreakdown = filteredSuppliers.map(({ supplier: s, shopCode, shopName }) => {
     const st = supPeriodStats.get(s.id) || {
       purchaseCount: 0,
       receivedCount: 0,
@@ -914,6 +1247,9 @@ export async function getSupplierReports(params: {
     };
     return {
       id: s.id,
+      shopId: s.shopId,
+      shopCode,
+      shopName,
       supplierCode: s.supplierCode,
       name: s.name,
       contactPerson: s.contactPerson,
@@ -948,8 +1284,8 @@ export async function getSupplierReports(params: {
     },
     summary: {
       totalSuppliers: filteredSuppliers.length,
-      activeSuppliers: filteredSuppliers.filter((s) => s.status === 'active').length,
-      inactiveSuppliers: filteredSuppliers.filter((s) => s.status !== 'active').length,
+      activeSuppliers: filteredSuppliers.filter(({ supplier: s }) => s.status === 'active').length,
+      inactiveSuppliers: filteredSuppliers.filter(({ supplier: s }) => s.status !== 'active').length,
       suppliersWithPayablesCount: outstandingPayables.length,
       totalOutstandingPayablesPaisa: outstandingPayables.reduce(
         (sum, s) => sum + s.outstandingPayablePaisa,

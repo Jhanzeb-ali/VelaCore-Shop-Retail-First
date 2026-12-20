@@ -191,12 +191,12 @@ export const SalesReportPage: React.FC<{ onNavigate: (path: string) => void }> =
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
               <div className="px-5 py-4 border-b border-slate-200 font-display text-sm font-semibold">
-                Seller-Wise Sales & Returns
+                Shopkeeper-Wise Sales &amp; Returns
               </div>
               <table className="w-full text-sm text-left">
                 <thead className="bg-slate-50 text-xs font-medium text-slate-500 border-b border-slate-200">
                   <tr>
-                    <th className="px-5 py-3">Seller</th>
+                    <th className="px-5 py-3">Shopkeeper</th>
                     <th className="px-4 py-3 text-right">Orders</th>
                     <th className="px-4 py-3 text-right">Gross</th>
                     <th className="px-4 py-3 text-right">Returns</th>
@@ -207,7 +207,7 @@ export const SalesReportPage: React.FC<{ onNavigate: (path: string) => void }> =
                   {data.sellerBreakdown.length === 0 ? (
                     <tr>
                       <td colSpan={5} className="px-5 py-6 text-center text-xs text-slate-500">
-                        No seller activity in this period.
+                        No shopkeeper activity in this period.
                       </td>
                     </tr>
                   ) : (
@@ -279,7 +279,7 @@ export const SalesReportPage: React.FC<{ onNavigate: (path: string) => void }> =
                 <thead className="bg-slate-50 text-xs font-medium text-slate-500 border-b border-slate-200">
                   <tr>
                     <th className="px-5 py-3">Invoice</th>
-                    <th className="px-4 py-3">Seller</th>
+                    <th className="px-4 py-3">Shopkeeper</th>
                     <th className="px-4 py-3">Date (PKT)</th>
                     <th className="px-4 py-3 text-right">Original</th>
                     <th className="px-5 py-3 text-right">Returned</th>

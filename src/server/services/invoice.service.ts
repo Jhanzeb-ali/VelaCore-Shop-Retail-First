@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gte, lte, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, lte, ne, or, sql, type SQL } from 'drizzle-orm';
 import {
   getRuntimeDb,
   getRuntimeTables,
@@ -8,10 +8,12 @@ import {
 import { ciLike, sqlCountAllInt, toBool } from '../../db/dialect.ts';
 import { ensureShopDefaults, getDateRangeBounds, nextSequenceCode } from '../format.ts';
 import { writeAuditLog } from '../security.ts';
+import { assertShopActiveForWrite, ShopAccessError } from './shop-scope.service.ts';
 
 export interface InvoiceActor {
   id: number;
   role: 'owner' | 'seller';
+  shopId?: number | null;
 }
 
 type DbExecutor = Pick<
@@ -23,6 +25,7 @@ export async function issueInvoiceInTx(
   tx: DbExecutor,
   actor: InvoiceActor,
   params: {
+    shopId: number;
     orderId: number;
     invoiceNumber: string;
     orderNumber: string;
@@ -52,7 +55,19 @@ export async function issueInvoiceInTx(
     return existing[0];
   }
 
-  const [settingsRow] = await tx.select().from(shopSettings).limit(1);
+  let [settingsRow] = await tx
+    .select()
+    .from(shopSettings)
+    .where(eq(shopSettings.shopId, params.shopId))
+    .limit(1);
+  if (!settingsRow) {
+    await ensureShopDefaults(params.shopId, tx as unknown as RuntimeDb);
+    [settingsRow] = await tx
+      .select()
+      .from(shopSettings)
+      .where(eq(shopSettings.shopId, params.shopId))
+      .limit(1);
+  }
   const [sellerRow] = await tx
     .select({ fullName: users.fullName })
     .from(users)
@@ -64,6 +79,7 @@ export async function issueInvoiceInTx(
   const [created] = await tx
     .insert(invoices)
     .values({
+      shopId: params.shopId,
       invoiceNumber: params.invoiceNumber,
       orderId: params.orderId,
       orderNumberSnapshot: params.orderNumber,
@@ -106,12 +122,14 @@ export async function issueInvoiceInTx(
 
   await writeAuditLog(
     {
+      shopId: params.shopId,
       userId: actor.id,
       userRole: actor.role,
       action: 'INVOICE_ISSUED',
       entityType: 'invoice',
       entityId: created.id,
       newValues: {
+        shopId: params.shopId,
         invoiceNumber: created.invoiceNumber,
         orderId: created.orderId,
         orderNumber: created.orderNumberSnapshot,
@@ -142,6 +160,7 @@ export async function createPaymentReceiptInTx(
   tx: DbExecutor,
   actor: InvoiceActor,
   params: {
+    shopId: number;
     paymentId: number;
     orderId: number;
     sellerId: number;
@@ -168,7 +187,19 @@ export async function createPaymentReceiptInTx(
     return { receipt: existing[0], created: false };
   }
 
-  const [settingsRow] = await tx.select().from(shopSettings).limit(1);
+  let [settingsRow] = await tx
+    .select()
+    .from(shopSettings)
+    .where(eq(shopSettings.shopId, params.shopId))
+    .limit(1);
+  if (!settingsRow) {
+    await ensureShopDefaults(params.shopId, tx as unknown as RuntimeDb);
+    [settingsRow] = await tx
+      .select()
+      .from(shopSettings)
+      .where(eq(shopSettings.shopId, params.shopId))
+      .limit(1);
+  }
   const [invoiceRow] = await tx
     .select({ id: invoices.id })
     .from(invoices)
@@ -184,12 +215,14 @@ export async function createPaymentReceiptInTx(
     tx as unknown as RuntimeDb,
     'RCP',
     'payment_receipts',
-    'receipt_number'
+    'receipt_number',
+    { shopId: params.shopId }
   );
 
   const [created] = await tx
     .insert(paymentReceipts)
     .values({
+      shopId: params.shopId,
       receiptNumber,
       paymentId: params.paymentId,
       orderId: params.orderId,
@@ -214,12 +247,14 @@ export async function createPaymentReceiptInTx(
 
   await writeAuditLog(
     {
+      shopId: params.shopId,
       userId: actor.id,
       userRole: actor.role,
       action: 'PAYMENT_RECEIPT_GENERATED',
       entityType: 'payment_receipt',
       entityId: created.id,
       newValues: {
+        shopId: params.shopId,
         receiptNumber: created.receiptNumber,
         paymentId: created.paymentId,
         orderId: created.orderId,
@@ -266,12 +301,40 @@ export async function issuePaymentReceiptForPayment(
     };
   }
 
-  if (actor.role === 'seller' && payRow.sellerId !== actor.id) {
+  if (actor.role === 'seller') {
+    if (!actor.shopId || actor.shopId <= 0) {
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'SHOP_NOT_ASSIGNED',
+        error: 'No active shop is assigned to this shopkeeper account.',
+      };
+    }
+    if (Number(payRow.shopId) !== actor.shopId) {
+      await writeAuditLog({
+        shopId: actor.shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'payment',
+        entityId: paymentId,
+        newValues: { recordShopId: payRow.shopId, actorShopId: actor.shopId },
+        ipAddress: ipAddress ?? null,
+      }).catch(() => {});
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'CROSS_SHOP_ACCESS_DENIED',
+        error: 'Access denied: Payment belongs to another shop.',
+      };
+    }
+  } else if (actor.shopId && Number(payRow.shopId) !== actor.shopId) {
     return {
       ok: false as const,
       status: 403,
-      code: 'FORBIDDEN',
-      error: 'Forbidden: You can only generate receipts for your own orders',
+      code: 'CROSS_SHOP_ACCESS_DENIED',
+      error: 'Access denied: Payment belongs to another shop.',
     };
   }
 
@@ -290,73 +353,84 @@ export async function issuePaymentReceiptForPayment(
     };
   }
 
-  return runInRuntimeTransaction(async (tx) => {
-    const [ord] = await tx
-      .select({
-        id: orders.id,
-        orderNumber: orders.orderNumber,
-        invoiceNumber: orders.invoiceNumber,
-        sellerId: orders.sellerId,
-        customerId: orders.customerId,
-        customerNameSnapshot: orders.customerNameSnapshot,
-        customerPhoneSnapshot: orders.customerPhoneSnapshot,
-        grandTotalPaisa: orders.grandTotalPaisa,
-        returnedAmountPaisa: orders.returnedAmountPaisa,
-        paidAmountPaisa: orders.paidAmountPaisa,
-        orderStatus: orders.orderStatus,
-      })
-      .from(orders)
-      .where(eq(orders.id, payRow.orderId!))
-      .limit(1);
+  try {
+    return await runInRuntimeTransaction(async (tx) => {
+      const [ord] = await tx
+        .select({
+          id: orders.id,
+          shopId: orders.shopId,
+          orderNumber: orders.orderNumber,
+          invoiceNumber: orders.invoiceNumber,
+          sellerId: orders.sellerId,
+          customerId: orders.customerId,
+          customerNameSnapshot: orders.customerNameSnapshot,
+          customerPhoneSnapshot: orders.customerPhoneSnapshot,
+          grandTotalPaisa: orders.grandTotalPaisa,
+          returnedAmountPaisa: orders.returnedAmountPaisa,
+          paidAmountPaisa: orders.paidAmountPaisa,
+          orderStatus: orders.orderStatus,
+        })
+        .from(orders)
+        .where(eq(orders.id, payRow.orderId!))
+        .limit(1);
 
-    if (!ord) {
+      if (!ord) {
+        return {
+          ok: false as const,
+          status: 404,
+          code: 'ORDER_NOT_FOUND',
+          error: 'Linked order not found',
+        };
+      }
+
+      await assertShopActiveForWrite(tx, Number(ord.shopId), actor);
+
+      const [cust] = await tx
+        .select({ name: customers.name, phone: customers.phone })
+        .from(customers)
+        .where(eq(customers.id, ord.customerId))
+        .limit(1);
+
+      const netOrderPaisa =
+        ord.orderStatus === 'cancelled'
+          ? 0
+          : Math.max(0, ord.grandTotalPaisa - ord.returnedAmountPaisa);
+      const remainingBalanceAfter = Math.max(0, netOrderPaisa - ord.paidAmountPaisa);
+
+      const res = await createPaymentReceiptInTx(
+        tx,
+        { id: payRow.userId, role: actor.role, shopId: Number(ord.shopId) },
+        {
+          shopId: Number(ord.shopId),
+          paymentId: payRow.id,
+          orderId: ord.id,
+          sellerId: ord.sellerId,
+          customerName: ord.customerNameSnapshot || cust?.name || 'Walk-in Customer',
+          customerPhone: ord.customerPhoneSnapshot || cust?.phone || null,
+          invoiceNumber: ord.invoiceNumber,
+          orderNumber: ord.orderNumber,
+          amountReceivedPaisa: payRow.amountPaisa,
+          paymentMethod: payRow.paymentMethod,
+          referenceNumber: payRow.referenceNumber,
+          remainingBalanceAfterPaisa: remainingBalanceAfter,
+          receivedAt: payRow.receivedAt || payRow.createdAt,
+        },
+        ipAddress
+      );
+
       return {
-        ok: false as const,
-        status: 404,
-        code: 'ORDER_NOT_FOUND',
-        error: 'Linked order not found',
+        ok: true as const,
+        status: res.created ? (201 as const) : (200 as const),
+        receipt: res.receipt,
+        deduplicated: !res.created,
       };
+    });
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.status, code: err.code, error: err.message };
     }
-
-    const [cust] = await tx
-      .select({ name: customers.name, phone: customers.phone })
-      .from(customers)
-      .where(eq(customers.id, ord.customerId))
-      .limit(1);
-
-    const netOrderPaisa =
-      ord.orderStatus === 'cancelled'
-        ? 0
-        : Math.max(0, ord.grandTotalPaisa - ord.returnedAmountPaisa);
-    const remainingBalanceAfter = Math.max(0, netOrderPaisa - ord.paidAmountPaisa);
-
-    const res = await createPaymentReceiptInTx(
-      tx,
-      { id: payRow.userId, role: actor.role },
-      {
-        paymentId: payRow.id,
-        orderId: ord.id,
-        sellerId: ord.sellerId,
-        customerName: ord.customerNameSnapshot || cust?.name || 'Walk-in Customer',
-        customerPhone: ord.customerPhoneSnapshot || cust?.phone || null,
-        invoiceNumber: ord.invoiceNumber,
-        orderNumber: ord.orderNumber,
-        amountReceivedPaisa: payRow.amountPaisa,
-        paymentMethod: payRow.paymentMethod,
-        referenceNumber: payRow.referenceNumber,
-        remainingBalanceAfterPaisa: remainingBalanceAfter,
-        receivedAt: payRow.receivedAt || payRow.createdAt,
-      },
-      ipAddress
-    );
-
-    return {
-      ok: true as const,
-      status: res.created ? (201 as const) : (200 as const),
-      receipt: res.receipt,
-      deduplicated: !res.created,
-    };
-  });
+    throw err;
+  }
 }
 
 export async function listInvoices(
@@ -369,20 +443,57 @@ export async function listInvoices(
     paymentStatus: 'all' | 'paid' | 'partial' | 'unpaid';
     invoiceStatus: 'all' | 'issued' | 'void';
     sellerId?: number;
+    shopId?: number | null;
+    shopIds?: number[] | null;
+    ownOnly?: boolean;
     page: number;
     pageSize: number;
   }
 ) {
   const db = getRuntimeDb();
-  const { invoices, orders } = getRuntimeTables();
+  const { invoices, orders, shops } = getRuntimeTables();
   const { start, end } = getDateRangeBounds(params.preset, params.start, params.end);
 
   const conditions: SQL[] = [gte(invoices.issuedAt, start), lte(invoices.issuedAt, end)];
 
   if (actor.role === 'seller') {
-    conditions.push(eq(invoices.sellerId, actor.id));
-  } else if (params.sellerId) {
-    conditions.push(eq(invoices.sellerId, params.sellerId));
+    if (actor.shopId && params.shopId && params.shopId !== actor.shopId) {
+      await writeAuditLog({
+        shopId: actor.shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'invoice',
+        entityId: 'list',
+        newValues: { requestedShopId: params.shopId, actorShopId: actor.shopId },
+      }).catch(() => {});
+      throw new ShopAccessError(
+        403,
+        'CROSS_SHOP_ACCESS_DENIED',
+        'Access denied: Shopkeepers can only view invoices for their assigned shop.'
+      );
+    }
+    const effShopId = actor.shopId ?? params.shopId ?? null;
+    if (effShopId) {
+      conditions.push(eq(invoices.shopId, effShopId));
+      if (params.ownOnly) {
+        conditions.push(eq(invoices.sellerId, actor.id));
+      } else if (params.sellerId) {
+        conditions.push(eq(invoices.sellerId, params.sellerId));
+      }
+    } else {
+      conditions.push(eq(invoices.sellerId, actor.id));
+    }
+  } else {
+    if (params.shopId && params.shopId > 0) {
+      conditions.push(eq(invoices.shopId, params.shopId));
+    } else if (params.shopIds && params.shopIds.length > 0) {
+      conditions.push(inArray(invoices.shopId, params.shopIds));
+    }
+    if (params.sellerId) {
+      conditions.push(eq(invoices.sellerId, params.sellerId));
+    }
   }
 
   if (params.paymentStatus !== 'all') {
@@ -418,6 +529,9 @@ export async function listInvoices(
     db
       .select({
         id: invoices.id,
+        shopId: invoices.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         invoiceNumber: invoices.invoiceNumber,
         orderId: invoices.orderId,
         orderNumber: invoices.orderNumberSnapshot,
@@ -439,6 +553,7 @@ export async function listInvoices(
         issuedAt: invoices.issuedAt,
       })
       .from(invoices)
+      .leftJoin(shops, eq(invoices.shopId, shops.id))
       .innerJoin(orders, eq(invoices.orderId, orders.id))
       .where(whereClause)
       .orderBy(desc(invoices.issuedAt), desc(invoices.id))
@@ -493,18 +608,25 @@ export async function listInvoices(
 
 export async function getInvoiceDetail(
   actor: InvoiceActor,
-  idOrOrder: { invoiceId?: number; orderId?: number }
+  idOrOrder: { invoiceId?: number; orderId?: number },
+  shopId?: number | null
 ) {
   const db = getRuntimeDb();
-  const { invoices, orderItems, orders, paymentReceipts, payments, users } = getRuntimeTables();
+  const { invoices, orderItems, orders, paymentReceipts, payments, shops, users } =
+    getRuntimeTables();
   const whereCond =
     idOrOrder.invoiceId !== undefined
       ? eq(invoices.id, idOrOrder.invoiceId)
       : eq(invoices.orderId, idOrOrder.orderId!);
 
   const rows = await db
-    .select()
+    .select({
+      invoice: invoices,
+      shopCode: shops.code,
+      shopName: shops.name,
+    })
     .from(invoices)
+    .leftJoin(shops, eq(invoices.shopId, shops.id))
     .where(whereCond)
     .limit(1);
 
@@ -512,13 +634,46 @@ export async function getInvoiceDetail(
     return { ok: false as const, status: 404, error: 'Invoice not found' };
   }
 
-  const invoice = rows[0];
+  const invoice = {
+    ...rows[0].invoice,
+    shopCode: rows[0].shopCode,
+    shopName: rows[0].shopName,
+  };
 
-  if (actor.role === 'seller' && invoice.sellerId !== actor.id) {
+  if (actor.role === 'seller') {
+    const effShop = actor.shopId ?? shopId ?? null;
+    if (effShop) {
+      if (Number(invoice.shopId) !== effShop) {
+        await writeAuditLog({
+          shopId: effShop,
+          userId: actor.id,
+          userRole: actor.role,
+          action: 'CROSS_SHOP_ACCESS_DENIED',
+          actionResult: 'denied',
+          entityType: 'invoice',
+          entityId: invoice.id,
+          newValues: { recordShopId: invoice.shopId, actorShopId: effShop },
+        }).catch(() => {});
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'CROSS_SHOP_ACCESS_DENIED',
+          error: 'Access denied: Invoice belongs to another shop.',
+        };
+      }
+    } else if (invoice.sellerId !== actor.id) {
+      return {
+        ok: false as const,
+        status: 403,
+        error: 'Forbidden: You can only view invoices for your own sales',
+      };
+    }
+  } else if (shopId && Number(invoice.shopId) !== shopId) {
     return {
       ok: false as const,
       status: 403,
-      error: 'Forbidden: You can only view invoices for your own sales',
+      code: 'CROSS_SHOP_ACCESS_DENIED',
+      error: 'Access denied: Invoice belongs to another shop.',
     };
   }
 
@@ -613,7 +768,8 @@ export async function recordInvoiceReprint(
   actor: InvoiceActor,
   invoiceId: number,
   options: { paperSize?: string; layout?: string },
-  ipAddress?: string | null
+  ipAddress?: string | null,
+  shopId?: number | null
 ) {
   const db = getRuntimeDb();
   const { invoices } = getRuntimeTables();
@@ -627,11 +783,41 @@ export async function recordInvoiceReprint(
     return { ok: false as const, status: 404, error: 'Invoice not found' };
   }
 
-  if (actor.role === 'seller' && inv.sellerId !== actor.id) {
+  if (actor.role === 'seller') {
+    const effShop = actor.shopId ?? shopId ?? null;
+    if (effShop) {
+      if (Number(inv.shopId) !== effShop) {
+        await writeAuditLog({
+          shopId: effShop,
+          userId: actor.id,
+          userRole: actor.role,
+          action: 'CROSS_SHOP_ACCESS_DENIED',
+          actionResult: 'denied',
+          entityType: 'invoice',
+          entityId: invoiceId,
+          newValues: { recordShopId: inv.shopId, actorShopId: effShop },
+          ipAddress: ipAddress || null,
+        }).catch(() => {});
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'CROSS_SHOP_ACCESS_DENIED',
+          error: 'Access denied: Invoice belongs to another shop.',
+        };
+      }
+    } else if (inv.sellerId !== actor.id) {
+      return {
+        ok: false as const,
+        status: 403,
+        error: 'Forbidden: You can only reprint invoices for your own sales',
+      };
+    }
+  } else if (shopId && Number(inv.shopId) !== shopId) {
     return {
       ok: false as const,
       status: 403,
-      error: 'Forbidden: You can only reprint invoices for your own sales',
+      code: 'CROSS_SHOP_ACCESS_DENIED',
+      error: 'Access denied: Invoice belongs to another shop.',
     };
   }
 
@@ -647,12 +833,14 @@ export async function recordInvoiceReprint(
     .returning();
 
   await writeAuditLog({
+    shopId: Number(inv.shopId),
     userId: actor.id,
     userRole: actor.role,
     action: 'INVOICE_REPRINTED',
     entityType: 'invoice',
     entityId: inv.id,
     newValues: {
+      shopId: Number(inv.shopId),
       invoiceNumber: inv.invoiceNumber,
       orderId: inv.orderId,
       reprintCount: updated.reprintCount,
@@ -670,14 +858,47 @@ export async function recordInvoiceReprint(
 
 export async function listPaymentReceipts(
   actor: InvoiceActor,
-  params: { q?: string; orderId?: number; page: number; pageSize: number }
+  params: {
+    q?: string;
+    orderId?: number;
+    shopId?: number | null;
+    shopIds?: number[] | null;
+    page: number;
+    pageSize: number;
+  }
 ) {
   const db = getRuntimeDb();
-  const { paymentReceipts } = getRuntimeTables();
+  const { paymentReceipts, shops } = getRuntimeTables();
   const conditions: SQL[] = [];
 
   if (actor.role === 'seller') {
-    conditions.push(eq(paymentReceipts.sellerId, actor.id));
+    if (actor.shopId && params.shopId && params.shopId !== actor.shopId) {
+      await writeAuditLog({
+        shopId: actor.shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'payment_receipt',
+        entityId: 'list',
+        newValues: { requestedShopId: params.shopId, actorShopId: actor.shopId },
+      }).catch(() => {});
+      throw new ShopAccessError(
+        403,
+        'CROSS_SHOP_ACCESS_DENIED',
+        'Access denied: Shopkeepers can only view receipts for their assigned shop.'
+      );
+    }
+    const effShopId = actor.shopId ?? params.shopId ?? null;
+    if (effShopId) {
+      conditions.push(eq(paymentReceipts.shopId, effShopId));
+    } else {
+      conditions.push(eq(paymentReceipts.sellerId, actor.id));
+    }
+  } else if (params.shopId && params.shopId > 0) {
+    conditions.push(eq(paymentReceipts.shopId, params.shopId));
+  } else if (params.shopIds && params.shopIds.length > 0) {
+    conditions.push(inArray(paymentReceipts.shopId, params.shopIds));
   }
 
   if (params.orderId) {
@@ -707,8 +928,13 @@ export async function listPaymentReceipts(
       .from(paymentReceipts)
       .where(whereClause),
     db
-      .select()
+      .select({
+        receipt: paymentReceipts,
+        shopCode: shops.code,
+        shopName: shops.name,
+      })
       .from(paymentReceipts)
+      .leftJoin(shops, eq(paymentReceipts.shopId, shops.id))
       .where(whereClause)
       .orderBy(desc(paymentReceipts.receivedAt), desc(paymentReceipts.id))
       .limit(params.pageSize)
@@ -718,7 +944,11 @@ export async function listPaymentReceipts(
   const total = countRes[0]?.total ?? 0;
 
   return {
-    receipts: rows,
+    receipts: rows.map((r) => ({
+      ...r.receipt,
+      shopCode: r.shopCode,
+      shopName: r.shopName,
+    })),
     pagination: {
       total,
       page: params.page,
@@ -728,37 +958,93 @@ export async function listPaymentReceipts(
   };
 }
 
-export async function getPaymentReceiptDetail(actor: InvoiceActor, receiptId: number) {
+export async function getPaymentReceiptDetail(
+  actor: InvoiceActor,
+  receiptId: number,
+  shopId?: number | null
+) {
   const db = getRuntimeDb();
-  const { paymentReceipts } = getRuntimeTables();
-  const [receipt] = await db
-    .select()
+  const { paymentReceipts, shops } = getRuntimeTables();
+  const [row] = await db
+    .select({
+      receipt: paymentReceipts,
+      shopCode: shops.code,
+      shopName: shops.name,
+    })
     .from(paymentReceipts)
+    .leftJoin(shops, eq(paymentReceipts.shopId, shops.id))
     .where(eq(paymentReceipts.id, receiptId))
     .limit(1);
 
-  if (!receipt) {
+  if (!row) {
     return { ok: false as const, status: 404, error: 'Payment receipt not found' };
   }
 
-  if (actor.role === 'seller' && receipt.sellerId !== actor.id) {
+  const receipt = {
+    ...row.receipt,
+    shopCode: row.shopCode,
+    shopName: row.shopName,
+  };
+
+  if (actor.role === 'seller') {
+    const effShop = actor.shopId ?? shopId ?? null;
+    if (effShop) {
+      if (Number(receipt.shopId) !== effShop) {
+        await writeAuditLog({
+          shopId: effShop,
+          userId: actor.id,
+          userRole: actor.role,
+          action: 'CROSS_SHOP_ACCESS_DENIED',
+          actionResult: 'denied',
+          entityType: 'payment_receipt',
+          entityId: receiptId,
+          newValues: { recordShopId: receipt.shopId, actorShopId: effShop },
+        }).catch(() => {});
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'CROSS_SHOP_ACCESS_DENIED',
+          error: 'Access denied: Receipt belongs to another shop.',
+        };
+      }
+    } else if (receipt.sellerId !== actor.id) {
+      return {
+        ok: false as const,
+        status: 403,
+        error: 'Forbidden: You can only view payment receipts for your own orders',
+      };
+    }
+  } else if (shopId && Number(receipt.shopId) !== shopId) {
     return {
       ok: false as const,
       status: 403,
-      error: 'Forbidden: You can only view payment receipts for your own orders',
+      code: 'CROSS_SHOP_ACCESS_DENIED',
+      error: 'Access denied: Receipt belongs to another shop.',
     };
   }
 
   return { ok: true as const, receipt };
 }
 
-export async function getInvoiceSettings() {
-  await ensureShopDefaults();
+export async function getInvoiceSettings(shopId?: number | null) {
   const db = getRuntimeDb();
   const { shopSettings } = getRuntimeTables();
-  const [row] = await db.select().from(shopSettings).limit(1);
+  const targetShopId = shopId && Number.isInteger(shopId) && shopId > 0 ? shopId : null;
+  if (!targetShopId) {
+    return null;
+  }
+  await ensureShopDefaults(targetShopId);
+  const [row] = await db
+    .select()
+    .from(shopSettings)
+    .where(eq(shopSettings.shopId, targetShopId))
+    .limit(1);
+  if (!row) {
+    return null;
+  }
   return {
     id: row.id,
+    shopId: row.shopId,
     shopName: row.shopName,
     shopLogoUrl: row.shopLogoUrl,
     contactNumber: row.contactNumber,
@@ -779,6 +1065,7 @@ export async function getInvoiceSettings() {
 export async function updateInvoiceSettings(
   actor: InvoiceActor,
   input: {
+    shopId?: number | null;
     shopName?: string;
     shopLogoUrl?: string | null;
     contactNumber?: string;
@@ -793,28 +1080,126 @@ export async function updateInvoiceSettings(
     showSkuOnInvoice?: boolean;
     showSellerOnInvoice?: boolean;
   },
-  ipAddress?: string | null
+  ipAddress?: string | null,
+  explicitShopId?: number | null
 ) {
-  if (actor.role !== 'owner') {
+  const targetShopId =
+    actor.role === 'seller'
+      ? (actor.shopId ?? null)
+      : (explicitShopId ?? input.shopId ?? actor.shopId ?? null);
+
+  if (actor.role === 'seller') {
+    if (!targetShopId || targetShopId <= 0) {
+      return {
+        ok: false as const,
+        status: 403,
+        error: 'Forbidden: Only the Shop Owner or an assigned Shopkeeper can modify receipt settings',
+      };
+    }
+    if (
+      (explicitShopId && explicitShopId !== targetShopId) ||
+      (input.shopId && input.shopId !== targetShopId)
+    ) {
+      await writeAuditLog({
+        shopId: targetShopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'shop_settings',
+        entityId: String(explicitShopId ?? input.shopId),
+        newValues: { requestedShopId: explicitShopId ?? input.shopId, actorShopId: targetShopId },
+        ipAddress: ipAddress || null,
+      }).catch(() => {});
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'CROSS_SHOP_ACCESS_DENIED',
+        error: 'Access denied: Cannot modify receipt settings for another shop.',
+      };
+    }
+  } else if (!targetShopId || targetShopId <= 0) {
     return {
       ok: false as const,
-      status: 403,
-      error: 'Forbidden: Only the Shop Owner can modify invoice settings',
+      status: 400,
+      code: 'SHOP_REQUIRED_FOR_WRITE',
+      error: 'A specific shop must be selected to modify invoice settings',
     };
   }
 
-  await ensureShopDefaults();
   const db = getRuntimeDb();
-  const { shopSettings } = getRuntimeTables();
-  const [current] = await db.select().from(shopSettings).limit(1);
+  try {
+    await assertShopActiveForWrite(db, targetShopId, actor);
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.status, code: err.code, error: err.message };
+    }
+    throw err;
+  }
+
+  await ensureShopDefaults(targetShopId);
+  const { shopSettings, shops } = getRuntimeTables();
+  const [current] = await db
+    .select()
+    .from(shopSettings)
+    .where(eq(shopSettings.shopId, targetShopId))
+    .limit(1);
+  if (!current) {
+    return {
+      ok: false as const,
+      status: 404,
+      code: 'SHOP_NOT_FOUND',
+      error: `Shop settings for shop #${targetShopId} not found`,
+    };
+  }
+
+  if (actor.role === 'seller') {
+    if (
+      (input.shopName !== undefined && input.shopName !== current.shopName) ||
+      (input.shopLogoUrl !== undefined && input.shopLogoUrl !== current.shopLogoUrl)
+    ) {
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'FORBIDDEN',
+        error: 'Only the Shop Owner can modify shop display name or branding logo.',
+      };
+    }
+  }
+
+  const cleanShopName =
+    actor.role === 'owner' && input.shopName !== undefined
+      ? input.shopName.trim().replace(/\s+/g, ' ')
+      : undefined;
+
+  if (cleanShopName !== undefined) {
+    const norm = cleanShopName.toLowerCase();
+    const [dup] = await db
+      .select({ id: shops.id })
+      .from(shops)
+      .where(and(eq(shops.normalizedName, norm), ne(shops.id, targetShopId)))
+      .limit(1);
+    if (dup) {
+      return {
+        ok: false as const,
+        status: 409,
+        code: 'DUPLICATE_SHOP_NAME',
+        error: `Another shop named "${cleanShopName}" already exists.`,
+      };
+    }
+  }
+
   const nextPaperSize =
     input.defaultPaperSize ?? input.thermalPaperWidth ?? current.thermalPaperWidth;
 
   const [updated] = await db
     .update(shopSettings)
     .set({
-      shopName: input.shopName ?? current.shopName,
-      shopLogoUrl: input.shopLogoUrl !== undefined ? input.shopLogoUrl : current.shopLogoUrl,
+      shopName: cleanShopName ?? current.shopName,
+      shopLogoUrl:
+        actor.role === 'owner' && input.shopLogoUrl !== undefined
+          ? input.shopLogoUrl
+          : current.shopLogoUrl,
       contactNumber: input.contactNumber ?? current.contactNumber,
       shopEmail: input.shopEmail !== undefined ? input.shopEmail : current.shopEmail,
       shopAddress: input.shopAddress ?? current.shopAddress,
@@ -830,13 +1215,34 @@ export async function updateInvoiceSettings(
     .where(eq(shopSettings.id, current.id))
     .returning();
 
+  if (
+    actor.role === 'owner' &&
+    (cleanShopName !== undefined ||
+      input.contactNumber !== undefined ||
+      input.shopEmail !== undefined ||
+      input.shopAddress !== undefined)
+  ) {
+    await db
+      .update(shops)
+      .set({
+        ...(cleanShopName ? { name: cleanShopName, normalizedName: cleanShopName.toLowerCase() } : {}),
+        ...(input.contactNumber !== undefined ? { phone: input.contactNumber } : {}),
+        ...(input.shopEmail !== undefined ? { email: input.shopEmail } : {}),
+        ...(input.shopAddress !== undefined ? { address: input.shopAddress } : {}),
+        updatedAt: new Date(),
+      })
+      .where(eq(shops.id, targetShopId));
+  }
+
   await writeAuditLog({
+    shopId: targetShopId,
     userId: actor.id,
     userRole: actor.role,
     action: 'INVOICE_SETTINGS_UPDATED',
     entityType: 'shop_settings',
     entityId: current.id,
     previousValues: {
+      shopId: targetShopId,
       shopName: current.shopName,
       shopEmail: current.shopEmail,
       shopAddress: current.shopAddress,
@@ -850,6 +1256,7 @@ export async function updateInvoiceSettings(
       returnPolicy: current.returnPolicy,
     },
     newValues: {
+      shopId: targetShopId,
       shopName: updated.shopName,
       shopEmail: updated.shopEmail,
       shopAddress: updated.shopAddress,
@@ -869,6 +1276,7 @@ export async function updateInvoiceSettings(
     ok: true as const,
     settings: {
       id: updated.id,
+      shopId: updated.shopId,
       shopName: updated.shopName,
       shopLogoUrl: updated.shopLogoUrl,
       contactNumber: updated.contactNumber,

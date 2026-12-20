@@ -7,7 +7,7 @@ export const dynamic = 'force-dynamic';
 
 export default async function SellerDashboardRoute() {
   return (
-    <SellerPageGuard pageTitle="Seller Dashboard">
+    <SellerPageGuard pageTitle="Branch Dashboard">
       <SellerDashboardView />
     </SellerPageGuard>
   );

@@ -9,6 +9,8 @@ import {
 } from 'lucide-react';
 import { ApiError, apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatDateTimeKarachi, formatPKR, makeIdempotencyKey } from '../lib/format.ts';
+import { useAuth } from '../context/AuthContext.tsx';
+import { useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
 import { DetailPageSkeleton } from '../components/Loaders.tsx';
 
 interface StockCountItemRow {
@@ -24,11 +26,11 @@ interface StockCountItemRow {
   batchStatus: string | null;
   liveSystemQty: number;
   hasLiveDrift: boolean;
-  wacPaisa: number;
+  wacPaisa?: number;
   expectedQuantity: number;
   countedQuantity: number | null;
   differenceQuantity: number;
-  varianceCostImpactPaisa: number;
+  varianceCostImpactPaisa?: number;
   concurrentMovementDetected: boolean;
   currentSystemQtyAtConfirm: number | null;
   adjustmentReason: string | null;
@@ -68,6 +70,11 @@ export const StockCountDetailPage: React.FC<{
   countId: number;
   onNavigate: (path: string) => void;
 }> = ({ countId, onNavigate }) => {
+  const { user } = useAuth();
+  const isOwner = user?.role === 'owner';
+  const base = isOwner ? '/owner' : '/seller';
+  const { shopHeaders } = useTargetWriteShop();
+
   const [data, setData] = useState<StockCountDetailResponse | null>(null);
   const [edits, setEdits] = useState<
     Record<number, { counted: string; reason: string; notes: string }>
@@ -179,6 +186,7 @@ export const StockCountDetailPage: React.FC<{
     try {
       const res = await apiFetch<StockCountDetailResponse>(`/api/inventory/stock-counts/${countId}`, {
         method: 'PATCH',
+        headers: shopHeaders,
         body: JSON.stringify({
           notes: sessionNotes.trim() || null,
           items: updates,
@@ -225,6 +233,7 @@ export const StockCountDetailPage: React.FC<{
     try {
       await apiFetch(`/api/inventory/stock-counts/${countId}/complete`, {
         method: 'POST',
+        headers: shopHeaders,
         body: JSON.stringify({
           acknowledgeConcurrentChanges,
           notes: sessionNotes.trim() || null,
@@ -256,6 +265,7 @@ export const StockCountDetailPage: React.FC<{
     try {
       await apiFetch(`/api/inventory/stock-counts/${countId}/cancel`, {
         method: 'POST',
+        headers: shopHeaders,
         body: JSON.stringify({ reason: cancelReason.trim() }),
       });
       setCancelModalOpen(false);
@@ -309,7 +319,9 @@ export const StockCountDetailPage: React.FC<{
         if (diff !== 0) {
           variances += 1;
           netUnits += diff;
-          costImpactPaisa += diff * item.wacPaisa;
+          if (isOwner) {
+            costImpactPaisa += diff * Number(item.wacPaisa ?? 0);
+          }
         }
       }
     }
@@ -320,7 +332,7 @@ export const StockCountDetailPage: React.FC<{
       netUnits,
       costImpactPaisa,
     };
-  }, [data, edits]);
+  }, [data, edits, isOwner]);
 
   if (loading) {
     return <DetailPageSkeleton />;
@@ -331,7 +343,7 @@ export const StockCountDetailPage: React.FC<{
       <div className="space-y-4">
         <button
           type="button"
-          onClick={() => onNavigate('/owner/inventory/stock-counts')}
+          onClick={() => onNavigate(`${base}/inventory/stock-counts`)}
           className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600"
         >
           <ArrowLeft className="h-4 w-4" />
@@ -353,7 +365,7 @@ export const StockCountDetailPage: React.FC<{
         <div className="flex items-center gap-3">
           <button
             type="button"
-            onClick={() => onNavigate('/owner/inventory/stock-counts')}
+            onClick={() => onNavigate(`${base}/inventory/stock-counts`)}
             className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-slate-900"
           >
             <ArrowLeft className="h-4 w-4" />
@@ -414,7 +426,7 @@ export const StockCountDetailPage: React.FC<{
       </div>
 
       {/* KPI Strip */}
-      <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+      <div className={`grid grid-cols-2 ${isOwner ? 'md:grid-cols-5' : 'md:grid-cols-4'} gap-3`}>
         <div className="rounded-xl border border-slate-200 bg-white p-3.5">
           <div className="text-xs text-slate-500">Lines Counted</div>
           <div className="mt-1 font-mono text-base font-semibold text-slate-900">
@@ -441,12 +453,14 @@ export const StockCountDetailPage: React.FC<{
             {summaryStats.netUnits > 0 ? `+${summaryStats.netUnits}` : summaryStats.netUnits}
           </div>
         </div>
-        <div className="rounded-xl border border-slate-200 bg-white p-3.5">
-          <div className="text-xs text-slate-500">Est. Cost Impact</div>
-          <div className="mt-1 font-mono text-base font-semibold text-blue-700">
-            {formatPKR(summaryStats.costImpactPaisa)}
+        {isOwner && (
+          <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+            <div className="text-xs text-slate-500">Est. Cost Impact</div>
+            <div className="mt-1 font-mono text-base font-semibold text-blue-700">
+              {formatPKR(summaryStats.costImpactPaisa)}
+            </div>
           </div>
-        </div>
+        )}
         <div className="rounded-xl border border-slate-200 bg-white p-3.5">
           <div className="text-xs text-slate-500">Started At (PKT)</div>
           <div className="mt-1 font-mono text-xs font-medium text-slate-800">
@@ -484,7 +498,7 @@ export const StockCountDetailPage: React.FC<{
                 <th className="px-4 py-3 text-right">Live Stock</th>
                 <th className="px-4 py-3 text-center">Physical Count</th>
                 <th className="px-4 py-3 text-right">Variance</th>
-                <th className="px-4 py-3 text-right">Cost Impact</th>
+                {isOwner && <th className="px-4 py-3 text-right">Cost Impact</th>}
                 <th className="px-4 py-3">Variance Reason</th>
               </tr>
             </thead>
@@ -500,8 +514,8 @@ export const StockCountDetailPage: React.FC<{
                     : countedNum - item.expectedQuantity;
                 const costImpact =
                   sc.status === 'completed'
-                    ? item.varianceCostImpactPaisa
-                    : variance * item.wacPaisa;
+                    ? Number(item.varianceCostImpactPaisa ?? 0)
+                    : variance * Number(item.wacPaisa ?? 0);
                 return (
                   <tr key={item.id} className="hover:bg-slate-50">
                     <td className="px-4 py-3">
@@ -566,9 +580,11 @@ export const StockCountDetailPage: React.FC<{
                         ? `+${variance}`
                         : variance}
                     </td>
-                    <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-slate-700">
-                      {countedNum === null && isEditable ? '—' : formatPKR(costImpact)}
-                    </td>
+                    {isOwner && (
+                      <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-slate-700">
+                        {countedNum === null && isEditable ? '—' : formatPKR(costImpact)}
+                      </td>
+                    )}
                     <td className="px-4 py-3">
                       {isEditable ? (
                         <input

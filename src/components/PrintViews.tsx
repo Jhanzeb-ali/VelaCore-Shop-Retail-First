@@ -383,7 +383,7 @@ export const SalesInvoicePrint: React.FC<{
             </div>
             {showSeller && (
               <div className="flex justify-between gap-2">
-                <span className="text-slate-500">Seller:</span>
+                <span className="text-slate-500">Shopkeeper:</span>
                 <span className="text-right">{sellerName}</span>
               </div>
             )}

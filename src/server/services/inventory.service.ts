@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, gte, lte, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, gte, inArray, lte, or, sql, type SQL } from 'drizzle-orm';
 import {
   executeRawRows,
   getRuntimeDb,
@@ -28,6 +28,7 @@ import {
   triggerInventoryAdjustmentNotificationSafe,
   triggerProductStockEvaluationsSafe,
 } from './notification-triggers.service.ts';
+import { assertShopActiveForWrite, ShopAccessError } from './shop-scope.service.ts';
 
 type TxExecutor = RuntimeDb;
 
@@ -60,6 +61,7 @@ export async function lockProductAndBalance(tx: TxExecutor, productId: number) {
   const lockedProd = await tx
     .select({
       id: products.id,
+      shopId: products.shopId,
       name: products.name,
       sku: products.sku,
       unit: products.unit,
@@ -83,6 +85,7 @@ export async function lockProductAndBalance(tx: TxExecutor, productId: number) {
   let lockedBal = await tx
     .select({
       id: inventoryBalances.id,
+      shopId: inventoryBalances.shopId,
       productId: inventoryBalances.productId,
       quantityOnHand: inventoryBalances.quantityOnHand,
       weightedAverageCostPaisa: inventoryBalances.weightedAverageCostPaisa,
@@ -107,6 +110,7 @@ export async function lockProductAndBalance(tx: TxExecutor, productId: number) {
     await tx
       .insert(inventoryBalances)
       .values({
+        shopId: Number(pRow.shopId),
         productId,
         quantityOnHand: Math.max(0, Number(pRow.currentQty)),
         weightedAverageCostPaisa: Math.max(0, Number(pRow.purchasePricePaisa)),
@@ -118,6 +122,7 @@ export async function lockProductAndBalance(tx: TxExecutor, productId: number) {
     lockedBal = await tx
       .select({
         id: inventoryBalances.id,
+        shopId: inventoryBalances.shopId,
         productId: inventoryBalances.productId,
         quantityOnHand: inventoryBalances.quantityOnHand,
         weightedAverageCostPaisa: inventoryBalances.weightedAverageCostPaisa,
@@ -133,6 +138,7 @@ export async function lockProductAndBalance(tx: TxExecutor, productId: number) {
   return {
     product: {
       id: Number(pRow.id),
+      shopId: Number(pRow.shopId),
       name: pRow.name,
       sku: pRow.sku,
       unit: pRow.unit,
@@ -145,6 +151,7 @@ export async function lockProductAndBalance(tx: TxExecutor, productId: number) {
     },
     balance: {
       id: Number(bRow.id),
+      shopId: Number(bRow.shopId ?? pRow.shopId),
       quantityOnHand: Number(bRow.quantityOnHand),
       weightedAverageCostPaisa: Number(bRow.weightedAverageCostPaisa),
       openingStockInitialized: toBool(bRow.openingStockInitialized),
@@ -166,11 +173,20 @@ export async function listInventory(params: {
   page: number;
   pageSize: number;
   role: 'owner' | 'seller';
+  shopId?: number | null;
+  shopIds?: number[] | null;
+  posOnly?: boolean;
 }) {
   const db = getRuntimeDb();
-  const { categories, inventoryBalances, products } = getRuntimeTables();
+  const { categories, inventoryBalances, products, shops } = getRuntimeTables();
 
   const conditions: SQL[] = [eq(products.status, 'active')];
+
+  if (params.shopId && params.shopId > 0) {
+    conditions.push(eq(products.shopId, params.shopId));
+  } else if (params.shopIds && params.shopIds.length > 0) {
+    conditions.push(inArray(products.shopId, params.shopIds));
+  }
 
   if (params.categoryId) {
     conditions.push(eq(products.categoryId, params.categoryId));
@@ -188,7 +204,7 @@ export async function listInventory(params: {
     conditions.push(sql`${effectiveQtySql} > 0`);
   }
 
-  if (params.role === 'owner') {
+  if (!params.posOnly) {
     if (params.openingStatus === 'initialized') {
       conditions.push(eq(inventoryBalances.openingStockInitialized, true));
     } else if (params.openingStatus === 'pending') {
@@ -225,6 +241,9 @@ export async function listInventory(params: {
     db
       .select({
         id: products.id,
+        shopId: products.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         sku: products.sku,
         barcode: products.barcode,
         name: products.name,
@@ -244,6 +263,7 @@ export async function listInventory(params: {
         updatedAt: inventoryBalances.updatedAt,
       })
       .from(products)
+      .leftJoin(shops, eq(products.shopId, shops.id))
       .leftJoin(categories, eq(products.categoryId, categories.id))
       .leftJoin(inventoryBalances, eq(products.id, inventoryBalances.productId))
       .where(whereClause)
@@ -265,11 +285,15 @@ export async function listInventory(params: {
     const bd = breakdownMap.get(r.id);
     const quantityOnHand = r.balanceQty ?? r.currentQty;
     const saleableQty = bd ? bd.saleableQty : Math.max(0, quantityOnHand);
-    const effectiveQty = params.role === 'owner' ? quantityOnHand : saleableQty;
     const stockStatus = getStockState(saleableQty, r.minStockLevel);
-    if (params.role !== 'owner') {
+    const isSoldOut = saleableQty <= 0;
+
+    if (params.posOnly) {
       return {
         id: r.id,
+        shopId: r.shopId,
+        shopCode: r.shopCode,
+        shopName: r.shopName,
         sku: r.sku,
         barcode: r.barcode,
         name: r.name,
@@ -278,20 +302,25 @@ export async function listInventory(params: {
         categoryName: r.categoryName,
         unit: r.unit,
         sellingPricePaisa: r.sellingPricePaisa,
-        quantityOnHand: effectiveQty,
+        quantityOnHand: saleableQty,
         saleableQty,
-        currentQty: effectiveQty,
+        currentQty: saleableQty,
         minStockLevel: r.minStockLevel,
         stockStatus,
+        isSoldOut,
         imageUrl: r.imageUrl,
       };
     }
 
+    const isOwner = params.role === 'owner';
     const wacPaisa = Number(r.weightedAverageCostPaisa ?? r.purchasePricePaisa ?? 0);
-    const inventoryValuePaisa = Number(BigInt(quantityOnHand) * BigInt(wacPaisa));
+    const inventoryValuePaisa = Number(BigInt(Math.max(0, quantityOnHand)) * BigInt(Math.max(0, wacPaisa)));
 
     return {
       id: r.id,
+      shopId: r.shopId,
+      shopCode: r.shopCode,
+      shopName: r.shopName,
       sku: r.sku,
       barcode: r.barcode,
       name: r.name,
@@ -300,7 +329,7 @@ export async function listInventory(params: {
       categoryName: r.categoryName,
       unit: r.unit,
       sellingPricePaisa: r.sellingPricePaisa,
-      purchasePricePaisa: r.purchasePricePaisa,
+      ...(isOwner ? { purchasePricePaisa: r.purchasePricePaisa } : {}),
       quantityOnHand,
       saleableQty,
       expiredOnHandQty: bd?.expiredOnHandQty || 0,
@@ -308,11 +337,16 @@ export async function listInventory(params: {
       activeBatchCount: bd?.activeBatchCount || 0,
       nearestExpiryDate: bd?.nearestExpiryDate || null,
       currentQty: quantityOnHand,
-      weightedAverageCostPaisa: wacPaisa,
-      inventoryValuePaisa,
+      ...(isOwner
+        ? {
+            weightedAverageCostPaisa: wacPaisa,
+            inventoryValuePaisa,
+          }
+        : {}),
       openingStockInitialized: Boolean(r.openingStockInitialized),
       minStockLevel: r.minStockLevel,
       stockStatus,
+      isSoldOut,
       imageUrl: r.imageUrl,
       updatedAt: r.updatedAt,
     };
@@ -329,13 +363,17 @@ export async function listInventory(params: {
   };
 }
 
-export async function getInventorySummary() {
+export async function getInventorySummary(params?: {
+  shopId?: number | null;
+  shopIds?: number[] | null;
+}) {
   const db = getRuntimeDb();
   const {
     categories,
     inventoryBalances,
     inventoryMovements,
     products,
+    shops,
     stockPurchases,
     users,
   } = getRuntimeTables();
@@ -344,11 +382,39 @@ export async function getInventorySummary() {
   const todayYmd = todayKarachiYmd();
   const plus30 = shiftKarachiDays(todayYmd, 30);
 
+  const shopId = params?.shopId && params.shopId > 0 ? params.shopId : null;
+  const shopIds = params?.shopIds && params.shopIds.length > 0 ? params.shopIds : null;
+
+  const prodConds: SQL[] = [eq(products.status, 'active')];
+  if (shopId) prodConds.push(eq(products.shopId, shopId));
+  else if (shopIds) prodConds.push(inArray(products.shopId, shopIds));
+
+  const movCond: SQL | undefined = shopId
+    ? eq(inventoryMovements.shopId, shopId)
+    : shopIds
+    ? inArray(inventoryMovements.shopId, shopIds)
+    : undefined;
+
+  const purCond: SQL | undefined = shopId
+    ? eq(stockPurchases.shopId, shopId)
+    : shopIds
+    ? inArray(stockPurchases.shopId, shopIds)
+    : undefined;
+
+  const batchShopWhereSql = shopId
+    ? sql`WHERE shop_id = ${shopId}`
+    : shopIds
+    ? sql`WHERE shop_id IN (${sql.join(shopIds.map((id) => sql`${id}`), sql`, `)})`
+    : sql``;
+
   const [prodRows, breakdownMap, batchExpiryRows, recentMovements, recentPurchases] =
     await Promise.all([
       db
         .select({
           id: products.id,
+          shopId: products.shopId,
+          shopCode: shops.code,
+          shopName: shops.name,
           name: products.name,
           sku: products.sku,
           unit: products.unit,
@@ -362,11 +428,12 @@ export async function getInventorySummary() {
           status: products.status,
         })
         .from(products)
+        .leftJoin(shops, eq(products.shopId, shops.id))
         .leftJoin(categories, eq(products.categoryId, categories.id))
         .leftJoin(inventoryBalances, eq(products.id, inventoryBalances.productId))
-        .where(eq(products.status, 'active'))
+        .where(and(...prodConds))
         .orderBy(asc(products.name)),
-      getProductStockBreakdownMap(db),
+      getProductStockBreakdownMap(db, undefined, { shopId, shopIds }),
       executeRawRows<{ expired_batches: number; expiring_30d_batches: number }>(
         db,
         sql`
@@ -380,11 +447,15 @@ export async function getInventorySummary() {
                 AND expiry_date IS NOT NULL AND expiry_date >= ${todayYmd} AND expiry_date <= ${plus30}
             ) AS INTEGER) AS expiring_30d_batches
           FROM inventory_batches
+          ${batchShopWhereSql}
         `
       ),
       db
         .select({
           id: inventoryMovements.id,
+          shopId: inventoryMovements.shopId,
+          shopCode: shops.code,
+          shopName: shops.name,
           productId: inventoryMovements.productId,
           batchId: inventoryMovements.batchId,
           batchNumberSnapshot: inventoryMovements.batchNumberSnapshot,
@@ -401,13 +472,18 @@ export async function getInventorySummary() {
           createdAt: inventoryMovements.createdAt,
         })
         .from(inventoryMovements)
+        .leftJoin(shops, eq(inventoryMovements.shopId, shops.id))
         .innerJoin(products, eq(inventoryMovements.productId, products.id))
         .leftJoin(users, eq(inventoryMovements.userId, users.id))
+        .where(movCond)
         .orderBy(desc(inventoryMovements.createdAt), desc(inventoryMovements.id))
         .limit(12),
       db
         .select({
           id: stockPurchases.id,
+          shopId: stockPurchases.shopId,
+          shopCode: shops.code,
+          shopName: shops.name,
           purchaseNumber: stockPurchases.purchaseNumber,
           supplierName: stockPurchases.supplierName,
           purchaseDate: stockPurchases.purchaseDate,
@@ -416,6 +492,8 @@ export async function getInventorySummary() {
           paymentStatus: stockPurchases.paymentStatus,
         })
         .from(stockPurchases)
+        .leftJoin(shops, eq(stockPurchases.shopId, shops.id))
+        .where(purCond)
         .orderBy(desc(stockPurchases.createdAt), desc(stockPurchases.id))
         .limit(8),
     ]);
@@ -430,6 +508,9 @@ export async function getInventorySummary() {
   let totalInventoryCostValueBigInt = 0n;
   const attentionProducts: Array<{
     id: number;
+    shopId: number;
+    shopCode: string | null;
+    shopName: string | null;
     name: string;
     sku: string;
     unit: string;
@@ -438,6 +519,7 @@ export async function getInventorySummary() {
     saleableQty: number;
     minStockLevel: number;
     stockStatus: 'out' | 'low';
+    isSoldOut: boolean;
   }> = [];
 
   for (const p of prodRows) {
@@ -459,6 +541,9 @@ export async function getInventorySummary() {
       outOfStockCount += 1;
       attentionProducts.push({
         id: p.id,
+        shopId: p.shopId,
+        shopCode: p.shopCode,
+        shopName: p.shopName,
         name: p.name,
         sku: p.sku,
         unit: p.unit,
@@ -467,11 +552,15 @@ export async function getInventorySummary() {
         saleableQty,
         minStockLevel: p.minStockLevel,
         stockStatus: 'out',
+        isSoldOut: true,
       });
     } else if (saleableQty <= p.minStockLevel) {
       lowStockCount += 1;
       attentionProducts.push({
         id: p.id,
+        shopId: p.shopId,
+        shopCode: p.shopCode,
+        shopName: p.shopName,
         name: p.name,
         sku: p.sku,
         unit: p.unit,
@@ -480,6 +569,7 @@ export async function getInventorySummary() {
         saleableQty,
         minStockLevel: p.minStockLevel,
         stockStatus: 'low',
+        isSoldOut: false,
       });
     }
   }
@@ -506,7 +596,12 @@ export async function getInventorySummary() {
   };
 }
 
-export async function getProductInventoryDetail(productId: number, role: 'owner' | 'seller') {
+export async function getProductInventoryDetail(
+  productId: number,
+  role: 'owner' | 'seller',
+  shopId?: number | null,
+  actor?: { id: number; role: string; ipAddress?: string | null }
+) {
   const db = getRuntimeDb();
   const {
     categories,
@@ -514,6 +609,7 @@ export async function getProductInventoryDetail(productId: number, role: 'owner'
     inventoryBatches,
     inventoryMovements,
     products,
+    shops,
     suppliers,
     users,
   } = getRuntimeTables();
@@ -522,6 +618,9 @@ export async function getProductInventoryDetail(productId: number, role: 'owner'
   const rows = await db
     .select({
       id: products.id,
+      shopId: products.shopId,
+      shopCode: shops.code,
+      shopName: shops.name,
       sku: products.sku,
       barcode: products.barcode,
       name: products.name,
@@ -542,6 +641,7 @@ export async function getProductInventoryDetail(productId: number, role: 'owner'
       updatedAt: inventoryBalances.updatedAt,
     })
     .from(products)
+    .leftJoin(shops, eq(products.shopId, shops.id))
     .leftJoin(categories, eq(products.categoryId, categories.id))
     .leftJoin(inventoryBalances, eq(products.id, inventoryBalances.productId))
     .where(eq(products.id, productId))
@@ -549,33 +649,35 @@ export async function getProductInventoryDetail(productId: number, role: 'owner'
 
   if (rows.length === 0) return null;
   const r = rows[0];
-  if (role !== 'owner' && r.status !== 'active') return null;
+
+  if (shopId && r.shopId !== shopId) {
+    if (actor?.role === 'seller') {
+      await writeAuditLog({
+        shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'product',
+        entityId: productId,
+        newValues: { requestedId: productId, recordShopId: r.shopId, actorShopId: shopId },
+        ipAddress: actor.ipAddress ?? null,
+      }).catch(() => {});
+    }
+    throw new ShopAccessError(
+      403,
+      'CROSS_SHOP_ACCESS_DENIED',
+      'Access denied: Product belongs to another shop.'
+    );
+  }
+
+  if (role !== 'owner' && r.status !== 'active' && !shopId) return null;
 
   const breakdownMap = await getProductStockBreakdownMap(db, [productId]);
   const bd = breakdownMap.get(productId);
   const quantityOnHand = r.balanceQty ?? r.currentQty;
   const saleableQty = bd ? bd.saleableQty : Math.max(0, quantityOnHand);
   const stockStatus = getStockState(saleableQty, r.minStockLevel);
-
-  if (role !== 'owner') {
-    return {
-      inventory: {
-        productId: r.id,
-        sku: r.sku,
-        barcode: r.barcode,
-        name: r.name,
-        categoryName: r.categoryName,
-        unit: r.unit,
-        sellingPricePaisa: r.sellingPricePaisa,
-        quantityOnHand: saleableQty,
-        saleableQty,
-        minStockLevel: r.minStockLevel,
-        stockStatus,
-      },
-      movements: [],
-      batches: [],
-    };
-  }
 
   const wacPaisa = Number(r.weightedAverageCostPaisa ?? r.purchasePricePaisa ?? 0);
   const inventoryValuePaisa = Number(BigInt(quantityOnHand) * BigInt(wacPaisa));
@@ -649,6 +751,9 @@ export async function getProductInventoryDetail(productId: number, role: 'owner'
   return {
     inventory: {
       productId: r.id,
+      shopId: r.shopId,
+      shopCode: r.shopCode,
+      shopName: r.shopName,
       sku: r.sku,
       barcode: r.barcode,
       name: r.name,
@@ -671,6 +776,7 @@ export async function getProductInventoryDetail(productId: number, role: 'owner'
       expiryTrackingEnabled: r.expiryTrackingEnabled,
       defaultExpiryAlertDays: r.defaultExpiryAlertDays,
       stockStatus,
+      isSoldOut: saleableQty <= 0,
       status: r.status,
       updatedAt: r.updatedAt,
     },
@@ -687,11 +793,19 @@ export async function listInventoryMovements(params: {
   end?: string;
   page: number;
   pageSize: number;
+  shopId?: number | null;
+  shopIds?: number[] | null;
 }) {
   const db = getRuntimeDb();
-  const { inventoryMovements, products, users } = getRuntimeTables();
+  const { inventoryMovements, products, shops, users } = getRuntimeTables();
 
   const conditions: SQL[] = [];
+
+  if (params.shopId && params.shopId > 0) {
+    conditions.push(eq(inventoryMovements.shopId, params.shopId));
+  } else if (params.shopIds && params.shopIds.length > 0) {
+    conditions.push(inArray(inventoryMovements.shopId, params.shopIds));
+  }
 
   if (params.productId) {
     conditions.push(eq(inventoryMovements.productId, params.productId));
@@ -729,6 +843,9 @@ export async function listInventoryMovements(params: {
     db
       .select({
         id: inventoryMovements.id,
+        shopId: inventoryMovements.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         productId: inventoryMovements.productId,
         batchId: inventoryMovements.batchId,
         batchNumberSnapshot: inventoryMovements.batchNumberSnapshot,
@@ -750,6 +867,7 @@ export async function listInventoryMovements(params: {
         createdAt: inventoryMovements.createdAt,
       })
       .from(inventoryMovements)
+      .leftJoin(shops, eq(inventoryMovements.shopId, shops.id))
       .innerJoin(products, eq(inventoryMovements.productId, products.id))
       .leftJoin(users, eq(inventoryMovements.userId, users.id))
       .where(whereClause)
@@ -771,7 +889,7 @@ export async function listInventoryMovements(params: {
 }
 
 export async function recordOpeningStock(
-  actor: { id: number; role: string },
+  actor: { id: number; role: string; shopId?: number | null },
   input: {
     productId: number;
     quantity: number;
@@ -809,6 +927,15 @@ export async function recordOpeningStock(
     }
   }
 
+  if (actor.role === 'seller' && (!actor.shopId || actor.shopId <= 0)) {
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'SHOP_NOT_ASSIGNED',
+      error: 'No active shop is assigned to this shopkeeper account. Contact the owner.',
+    };
+  }
+
   let parsedDate = new Date();
   if (input.openingDate) {
     const d = new Date(input.openingDate);
@@ -826,7 +953,9 @@ export async function recordOpeningStock(
   const unitCostPaisa = input.unitCostPkr;
   const totalCostPaisa = Number(BigInt(input.quantity) * BigInt(unitCostPaisa));
 
-  const txRes = await runInRuntimeTransaction(async (tx) => {
+  let txRes;
+  try {
+    txRes = await runInRuntimeTransaction(async (tx) => {
     if (input.idempotencyKey) {
       const existingTx = await tx
         .select()
@@ -852,6 +981,30 @@ export async function recordOpeningStock(
         error: 'Product not found',
       };
     }
+
+    if (actor.shopId && locked.product.shopId !== actor.shopId) {
+      if (actor.role === 'seller') {
+        await writeAuditLog({
+          shopId: actor.shopId,
+          userId: actor.id,
+          userRole: actor.role,
+          action: 'CROSS_SHOP_ACCESS_DENIED',
+          actionResult: 'denied',
+          entityType: 'product',
+          entityId: input.productId,
+          newValues: { recordShopId: locked.product.shopId, actorShopId: actor.shopId },
+          ipAddress,
+        }).catch(() => {});
+      }
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'CROSS_SHOP_ACCESS_DENIED',
+        error: 'Access denied: Product belongs to another shop.',
+      };
+    }
+
+    await assertShopActiveForWrite(tx, locked.product.shopId, actor);
 
     if (locked.product.status !== 'active') {
       return {
@@ -913,6 +1066,7 @@ export async function recordOpeningStock(
     const [createdBatch] = await tx
       .insert(inventoryBatches)
       .values({
+        shopId: locked.product.shopId,
         batchNumber,
         productId: input.productId,
         manufacturingDate: input.manufacturingDate || null,
@@ -950,6 +1104,7 @@ export async function recordOpeningStock(
     const [movement] = await tx
       .insert(inventoryMovements)
       .values({
+        shopId: locked.product.shopId,
         productId: input.productId,
         batchId: createdBatch.id,
         batchNumberSnapshot: createdBatch.batchNumber,
@@ -970,6 +1125,7 @@ export async function recordOpeningStock(
       .returning();
 
     await postOpeningStockJournalInTx(tx, {
+      shopId: locked.product.shopId,
       movementId: movement.id,
       productId: input.productId,
       productName: locked.product.name,
@@ -981,6 +1137,7 @@ export async function recordOpeningStock(
 
     await writeAuditLog(
       {
+        shopId: locked.product.shopId,
         userId: actor.id,
         userRole: actor.role,
         action: 'OPENING_STOCK_CREATED',
@@ -991,6 +1148,7 @@ export async function recordOpeningStock(
           weightedAverageCostPaisa: locked.balance.weightedAverageCostPaisa,
         },
         newValues: {
+          shopId: locked.product.shopId,
           quantityOnHand: input.quantity,
           weightedAverageCostPaisa: unitCostPaisa,
           totalCostPaisa,
@@ -1019,6 +1177,12 @@ export async function recordOpeningStock(
       deduplicated: false,
     };
   });
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
+    throw err;
+  }
 
   if (txRes.ok && !txRes.deduplicated) {
     await triggerProductStockEvaluationsSafe([input.productId]);
@@ -1027,7 +1191,7 @@ export async function recordOpeningStock(
 }
 
 export async function recordInventoryAdjustment(
-  actor: { id: number; role: string },
+  actor: { id: number; role: string; shopId?: number | null },
   input: {
     productId: number;
     batchId?: number | null;
@@ -1069,9 +1233,20 @@ export async function recordInventoryAdjustment(
     }
   }
 
+  if (actor.role === 'seller' && (!actor.shopId || actor.shopId <= 0)) {
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'SHOP_NOT_ASSIGNED',
+      error: 'No active shop is assigned to this shopkeeper account. Contact the owner.',
+    };
+  }
+
   await ensureLegacyStockBatches();
 
-  const txRes = await runInRuntimeTransaction(async (tx) => {
+  let txRes;
+  try {
+    txRes = await runInRuntimeTransaction(async (tx) => {
     if (input.idempotencyKey) {
       const existingTx = await tx
         .select()
@@ -1098,6 +1273,30 @@ export async function recordInventoryAdjustment(
         error: 'Product not found',
       };
     }
+
+    if (actor.shopId && locked.product.shopId !== actor.shopId) {
+      if (actor.role === 'seller') {
+        await writeAuditLog({
+          shopId: actor.shopId,
+          userId: actor.id,
+          userRole: actor.role,
+          action: 'CROSS_SHOP_ACCESS_DENIED',
+          actionResult: 'denied',
+          entityType: 'product',
+          entityId: input.productId,
+          newValues: { recordShopId: locked.product.shopId, actorShopId: actor.shopId },
+          ipAddress,
+        }).catch(() => {});
+      }
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'CROSS_SHOP_ACCESS_DENIED',
+        error: 'Access denied: Product belongs to another shop.',
+      };
+    }
+
+    await assertShopActiveForWrite(tx, locked.product.shopId, actor);
 
     const previousQty = locked.balance.quantityOnHand;
     let delta = 0;
@@ -1206,6 +1405,7 @@ export async function recordInventoryAdjustment(
         const [newBatch] = await tx
           .insert(inventoryBatches)
           .values({
+            shopId: locked.product.shopId,
             batchNumber: batchNum,
             productId: input.productId,
             manufacturingDate: input.manufacturingDate || null,
@@ -1349,6 +1549,7 @@ export async function recordInventoryAdjustment(
     const [movement] = await tx
       .insert(inventoryMovements)
       .values({
+        shopId: locked.product.shopId,
         productId: input.productId,
         batchId: affectedBatchId,
         batchNumberSnapshot: affectedBatchNumber,
@@ -1368,6 +1569,7 @@ export async function recordInventoryAdjustment(
       .returning();
 
     await postInventoryAdjustmentJournalInTx(tx, {
+      shopId: locked.product.shopId,
       movementId: movement.id,
       productName: locked.product.name,
       sku: locked.product.sku,
@@ -1388,6 +1590,7 @@ export async function recordInventoryAdjustment(
 
     await writeAuditLog(
       {
+        shopId: locked.product.shopId,
         userId: actor.id,
         userRole: actor.role,
         action: auditAction,
@@ -1399,6 +1602,7 @@ export async function recordInventoryAdjustment(
           weightedAverageCostPaisa: locked.balance.weightedAverageCostPaisa,
         },
         newValues: {
+          shopId: locked.product.shopId,
           productId: input.productId,
           batchId: affectedBatchId,
           batchNumber: affectedBatchNumber,
@@ -1422,13 +1626,21 @@ export async function recordInventoryAdjustment(
       newQty,
       weightedAverageCostPaisa: nextWacPaisa,
       deduplicated: false,
+      _shopId: locked.product.shopId,
       _productName: locked.product.name,
       _sku: locked.product.sku,
     };
   });
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
+    throw err;
+  }
 
   if (txRes.ok && !txRes.deduplicated && txRes._productName !== undefined && txRes._sku !== undefined) {
     await triggerInventoryAdjustmentNotificationSafe({
+      shopId: txRes._shopId,
       productId: input.productId,
       productName: txRes._productName,
       sku: txRes._sku,

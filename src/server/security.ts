@@ -18,9 +18,11 @@ export async function checkRateLimit(
 }
 
 export interface AuditEntryInput {
+  shopId?: number | null;
   userId?: number | null;
   userRole: string;
   action: string;
+  actionResult?: 'allowed' | 'denied' | 'failed';
   entityType: string;
   entityId?: string | number | null;
   previousValues?: unknown;
@@ -38,9 +40,11 @@ export async function writeAuditLog(
     const db = executor ?? getRuntimeDb();
     const { auditLogs } = getRuntimeTables();
     await db.insert(auditLogs).values({
+      shopId: entry.shopId ?? null,
       userId: entry.userId ?? null,
       userRole: entry.userRole,
       action: entry.action,
+      actionResult: entry.actionResult ?? 'allowed',
       entityType: entry.entityType,
       entityId: entry.entityId != null ? String(entry.entityId) : null,
       previousValues: entry.previousValues ?? null,

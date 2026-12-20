@@ -6,6 +6,7 @@ import {
   handleApiError,
   jsonOk,
   parseQueryWithSchema,
+  resolveRouteShopScope,
 } from '../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -16,6 +17,8 @@ export async function GET(req: NextRequest) {
     const auth = await authenticateRequest(req, { checkCsrf: false });
     if (!auth.ok) return auth.response;
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
+
     const parsed = parseQueryWithSchema(req, listInvoicesQuerySchema, {
       fallbackMessage: 'Invalid invoice filters',
       style: 'legacy',
@@ -24,8 +27,16 @@ export async function GET(req: NextRequest) {
     if (!parsed.ok) return parsed.response;
 
     const result = await listInvoices(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
-      parsed.data
+      {
+        id: auth.auth.user.id,
+        role: auth.auth.user.role,
+        shopId: scope.mode === 'single' ? scope.shopId : null,
+      },
+      {
+        ...parsed.data,
+        shopId: scope.mode === 'single' ? scope.shopId : null,
+        shopIds: scope.mode === 'all' ? scope.shopIds : null,
+      }
     );
     return jsonOk(result as unknown as Record<string, unknown>);
   } catch (error) {

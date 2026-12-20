@@ -8,12 +8,15 @@ export type Permission =
   | 'inventory:manage'
   | 'purchases:manage'
   | 'orders:read_all'
+  | 'orders:read_shop'
   | 'orders:read_own'
   | 'orders:cancel'
   | 'invoices:read_all'
+  | 'invoices:read_shop'
   | 'invoices:read_own'
   | 'returns:process'
   | 'returns:read_all'
+  | 'returns:read_shop'
   | 'returns:read_own'
   | 'refunds:process'
   | 'customers:manage'
@@ -22,8 +25,12 @@ export type Permission =
   | 'expenses:manage'
   | 'accounting:manage'
   | 'sellers:manage'
+  | 'shops:manage'
+  | 'owner:reauth'
+  | 'records:delete'
   | 'audit_logs:read'
   | 'settings:manage'
+  | 'settings:shop_receipt'
   | 'security:manage'
   | 'backups:export'
   | 'backups:restore'
@@ -40,12 +47,15 @@ const OWNER_PERMISSIONS = new Set<Permission>([
   'inventory:manage',
   'purchases:manage',
   'orders:read_all',
+  'orders:read_shop',
   'orders:read_own',
   'orders:cancel',
   'invoices:read_all',
+  'invoices:read_shop',
   'invoices:read_own',
   'returns:process',
   'returns:read_all',
+  'returns:read_shop',
   'returns:read_own',
   'refunds:process',
   'customers:manage',
@@ -54,8 +64,12 @@ const OWNER_PERMISSIONS = new Set<Permission>([
   'expenses:manage',
   'accounting:manage',
   'sellers:manage',
+  'shops:manage',
+  'owner:reauth',
+  'records:delete',
   'audit_logs:read',
   'settings:manage',
+  'settings:shop_receipt',
   'security:manage',
   'backups:export',
   'backups:restore',
@@ -68,12 +82,23 @@ const OWNER_PERMISSIONS = new Set<Permission>([
 const SELLER_PERMISSIONS = new Set<Permission>([
   'pos:sell',
   'products:read',
+  'products:manage',
+  'categories:manage',
+  'inventory:manage',
+  'purchases:manage',
   'orders:read_own',
+  'orders:read_shop',
   'invoices:read_own',
+  'invoices:read_shop',
   'returns:process',
   'returns:read_own',
+  'returns:read_shop',
   'refunds:process',
   'customers:manage',
+  'reports:sales',
+  'expenses:manage',
+  'audit_logs:read',
+  'settings:shop_receipt',
   'notifications:read',
   'notifications:preferences',
 ]);

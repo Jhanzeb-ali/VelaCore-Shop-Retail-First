@@ -16,6 +16,8 @@ import {
 import { apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import { formatMovementTypeLabel } from '../shared/catalog.ts';
+import { useAuth } from '../context/AuthContext.tsx';
+import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
 import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface InventoryRow {
@@ -28,15 +30,15 @@ interface InventoryRow {
   categoryName: string | null;
   unit: string;
   sellingPricePaisa: number;
-  purchasePricePaisa: number;
+  purchasePricePaisa?: number;
   quantityOnHand: number;
   saleableQty?: number;
   expiredOnHandQty?: number;
   quarantinedQty?: number;
   activeBatchCount?: number;
   nearestExpiryDate?: string | null;
-  weightedAverageCostPaisa: number;
-  inventoryValuePaisa: number;
+  weightedAverageCostPaisa?: number;
+  inventoryValuePaisa?: number;
   openingStockInitialized: boolean;
   minStockLevel: number;
   stockStatus: 'in' | 'low' | 'out';
@@ -49,7 +51,7 @@ interface SummaryData {
     lowStockCount: number;
     outOfStockCount: number;
     pendingOpeningStockCount: number;
-    totalInventoryCostValuePaisa: number;
+    totalInventoryCostValuePaisa?: number;
   };
   attentionProducts: Array<{
     id: number;
@@ -74,7 +76,7 @@ interface SummaryData {
     userName: string | null;
     createdAt: string;
   }>;
-  recentPurchases: Array<{
+  recentPurchases?: Array<{
     id: number;
     purchaseNumber: string;
     supplierName: string | null;
@@ -94,6 +96,11 @@ export const InventoryPage: React.FC<{
   onNavigate: (path: string) => void;
   initialStockFilter?: 'all' | 'in' | 'low' | 'out';
 }> = ({ onNavigate, initialStockFilter = 'all' }) => {
+  const { user } = useAuth();
+  const isOwner = user?.role === 'owner';
+  const base = isOwner ? '/owner' : '/seller';
+  const { overrideShopId, setOverrideShopId, shopHeaders, needsSelection } = useTargetWriteShop();
+
   const [activeTab, setActiveTab] = useState<'balances' | 'opening' | 'attention'>('balances');
   const [summaryData, setSummaryData] = useState<SummaryData | null>(null);
   const [items, setItems] = useState<InventoryRow[]>([]);
@@ -174,7 +181,9 @@ export const InventoryPage: React.FC<{
   const openOpeningModal = (row: InventoryRow) => {
     setOpeningTarget(row);
     setOpeningQty('1');
-    setOpeningUnitCostPkr((row.purchasePricePaisa / 100).toFixed(2));
+    setOpeningUnitCostPkr(
+      row.purchasePricePaisa != null ? (row.purchasePricePaisa / 100).toFixed(2) : '0.00'
+    );
     setOpeningDate(new Date().toISOString().slice(0, 10));
     setOpeningBatchNumber('');
     setOpeningMfgDate('');
@@ -187,6 +196,10 @@ export const InventoryPage: React.FC<{
   const handleOpeningSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!openingTarget || submittingOpening) return;
+    if (needsSelection) {
+      setError('Select a target branch shop first.');
+      return;
+    }
     setSubmittingOpening(true);
     setError(null);
     try {
@@ -195,6 +208,7 @@ export const InventoryPage: React.FC<{
         .slice(2, 8)}`;
       await apiFetch('/api/inventory/opening-stock', {
         method: 'POST',
+        headers: shopHeaders,
         body: JSON.stringify({
           productId: openingTarget.id,
           quantity: parseInt(openingQty, 10),
@@ -221,6 +235,11 @@ export const InventoryPage: React.FC<{
 
   return (
     <div className="space-y-6">
+      <TargetShopBanner
+        label="Inventory Branch Scope"
+        overrideShopId={overrideShopId}
+        setOverrideShopId={setOverrideShopId}
+      />
       {/* Top Action Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
@@ -262,7 +281,7 @@ export const InventoryPage: React.FC<{
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => onNavigate('/owner/inventory/batches')}
+            onClick={() => onNavigate(`${base}/inventory/batches`)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
           >
             <Layers className="h-3.5 w-3.5" />
@@ -270,7 +289,7 @@ export const InventoryPage: React.FC<{
           </button>
           <button
             type="button"
-            onClick={() => onNavigate('/owner/inventory/expiry')}
+            onClick={() => onNavigate(`${base}/inventory/expiry`)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
           >
             <CalendarClock className="h-3.5 w-3.5" />
@@ -278,7 +297,7 @@ export const InventoryPage: React.FC<{
           </button>
           <button
             type="button"
-            onClick={() => onNavigate('/owner/inventory/reorder')}
+            onClick={() => onNavigate(`${base}/inventory/reorder`)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
           >
             <RefreshCw className="h-3.5 w-3.5" />
@@ -286,7 +305,7 @@ export const InventoryPage: React.FC<{
           </button>
           <button
             type="button"
-            onClick={() => onNavigate('/owner/inventory/stock-counts')}
+            onClick={() => onNavigate(`${base}/inventory/stock-counts`)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
           >
             <ClipboardCheck className="h-3.5 w-3.5" />
@@ -294,7 +313,7 @@ export const InventoryPage: React.FC<{
           </button>
           <button
             type="button"
-            onClick={() => onNavigate('/owner/inventory/movements')}
+            onClick={() => onNavigate(`${base}/inventory/movements`)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
           >
             <ClipboardList className="h-3.5 w-3.5" />
@@ -302,7 +321,7 @@ export const InventoryPage: React.FC<{
           </button>
           <button
             type="button"
-            onClick={() => onNavigate('/owner/inventory/adjust')}
+            onClick={() => onNavigate(`${base}/inventory/adjust`)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
           >
             <SlidersHorizontal className="h-3.5 w-3.5" />
@@ -310,7 +329,7 @@ export const InventoryPage: React.FC<{
           </button>
           <button
             type="button"
-            onClick={() => onNavigate('/owner/purchases/new')}
+            onClick={() => onNavigate(`${base}/purchases/new`)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 whitespace-nowrap"
           >
             <ShoppingBag className="h-3.5 w-3.5" />
@@ -321,7 +340,7 @@ export const InventoryPage: React.FC<{
 
       {/* Owner Overview KPI Strip */}
       {sum && (
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className={`grid grid-cols-2 ${isOwner ? 'lg:grid-cols-4' : 'lg:grid-cols-3'} gap-4`}>
           <div className="rounded-xl border border-slate-200 bg-white p-4">
             <div className="text-xs font-medium text-slate-500">Active Products / Units</div>
             <div className="mt-1.5 font-mono text-xl font-semibold tabular-nums text-slate-900">
@@ -354,12 +373,14 @@ export const InventoryPage: React.FC<{
             </div>
           </div>
 
-          <div className="rounded-xl border border-slate-200 bg-white p-4">
-            <div className="text-xs font-medium text-slate-500">Total Inventory Cost Value (WAC)</div>
-            <div className="mt-1.5 font-mono text-xl font-semibold tabular-nums text-blue-700">
-              {formatPKR(sum.totalInventoryCostValuePaisa)}
+          {isOwner && sum.totalInventoryCostValuePaisa !== undefined && (
+            <div className="rounded-xl border border-slate-200 bg-white p-4">
+              <div className="text-xs font-medium text-slate-500">Total Inventory Cost Value (WAC)</div>
+              <div className="mt-1.5 font-mono text-xl font-semibold tabular-nums text-blue-700">
+                {formatPKR(sum.totalInventoryCostValuePaisa)}
+              </div>
             </div>
-          </div>
+          )}
         </div>
       )}
 
@@ -446,17 +467,17 @@ export const InventoryPage: React.FC<{
                     <th className="px-4 py-3 text-right">On Hand</th>
                     <th className="px-4 py-3 text-right">Min Stock</th>
                     <th className="px-4 py-3">Stock Status</th>
-                    <th className="px-4 py-3 text-right">Weighted Avg Cost</th>
-                    <th className="px-4 py-3 text-right">Cost Valuation</th>
+                    {isOwner && <th className="px-4 py-3 text-right">Weighted Avg Cost</th>}
+                    {isOwner && <th className="px-4 py-3 text-right">Cost Valuation</th>}
                     <th className="px-5 py-3 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {loading ? (
-                    <TableRowsSkeleton columns={9} rows={6} />
+                    <TableRowsSkeleton columns={isOwner ? 9 : 7} rows={6} />
                   ) : items.length === 0 ? (
                     <tr>
-                      <td colSpan={9} className="px-5 py-10 text-center text-slate-500">
+                      <td colSpan={isOwner ? 9 : 7} className="px-5 py-10 text-center text-slate-500">
                         {activeTab === 'opening'
                           ? 'All active products already have opening stock initialized.'
                           : 'No inventory records match your current filters.'}
@@ -468,7 +489,7 @@ export const InventoryPage: React.FC<{
                         <td className="px-5 py-3">
                           <button
                             type="button"
-                            onClick={() => onNavigate(`/owner/products/${p.id}`)}
+                            onClick={() => onNavigate(`${base}/products/${p.id}`)}
                             className="font-medium text-slate-900 hover:text-blue-700 text-left"
                           >
                             {p.name}
@@ -508,12 +529,16 @@ export const InventoryPage: React.FC<{
                             <span className="text-emerald-700">In Stock</span>
                           )}
                         </td>
-                        <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-700">
-                          {formatPKR(p.weightedAverageCostPaisa)}
-                        </td>
-                        <td className="px-4 py-3 text-right font-mono font-medium tabular-nums text-slate-900">
-                          {formatPKR(p.inventoryValuePaisa)}
-                        </td>
+                        {isOwner && (
+                          <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-700">
+                            {formatPKR(p.weightedAverageCostPaisa ?? 0)}
+                          </td>
+                        )}
+                        {isOwner && (
+                          <td className="px-4 py-3 text-right font-mono font-medium tabular-nums text-slate-900">
+                            {formatPKR(p.inventoryValuePaisa ?? 0)}
+                          </td>
+                        )}
                         <td className="px-5 py-3 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
                             {!p.openingStockInitialized && p.quantityOnHand === 0 && (
@@ -528,7 +553,7 @@ export const InventoryPage: React.FC<{
                             )}
                             <button
                               type="button"
-                              onClick={() => onNavigate(`/owner/inventory/adjust?productId=${p.id}`)}
+                              onClick={() => onNavigate(`${base}/inventory/adjust?productId=${p.id}`)}
                               className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
                             >
                               <SlidersHorizontal className="h-3 w-3" />
@@ -583,7 +608,7 @@ export const InventoryPage: React.FC<{
               </div>
               <button
                 type="button"
-                onClick={() => onNavigate('/owner/purchases/new')}
+                onClick={() => onNavigate(`${base}/purchases/new`)}
                 className="text-xs font-medium text-blue-700 hover:underline"
               >
                 Create Purchase
@@ -603,7 +628,7 @@ export const InventoryPage: React.FC<{
                     <div>
                       <button
                         type="button"
-                        onClick={() => onNavigate(`/owner/products/${ap.id}`)}
+                        onClick={() => onNavigate(`${base}/products/${ap.id}`)}
                         className="font-medium text-slate-900 hover:text-blue-700"
                       >
                         {ap.name}
@@ -641,7 +666,7 @@ export const InventoryPage: React.FC<{
                 </div>
                 <button
                   type="button"
-                  onClick={() => onNavigate('/owner/inventory/movements')}
+                  onClick={() => onNavigate(`${base}/inventory/movements`)}
                   className="text-xs font-medium text-blue-700 hover:underline"
                 >
                   Full Ledger
@@ -684,53 +709,55 @@ export const InventoryPage: React.FC<{
               </div>
             </div>
 
-            <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
-              <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200">
-                <h2 className="font-display text-sm font-semibold text-slate-900">
-                  Recent Stock Purchases
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => onNavigate('/owner/purchases')}
-                  className="text-xs font-medium text-blue-700 hover:underline"
-                >
-                  All Purchases
-                </button>
+            {isOwner && (
+              <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+                <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200">
+                  <h2 className="font-display text-sm font-semibold text-slate-900">
+                    Recent Stock Purchases
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate(`${base}/purchases`)}
+                    className="text-xs font-medium text-blue-700 hover:underline"
+                  >
+                    All Purchases
+                  </button>
+                </div>
+                <div className="divide-y divide-slate-100 max-h-56 overflow-y-auto">
+                  {(summaryData?.recentPurchases?.length ?? 0) === 0 ? (
+                    <div className="p-6 text-center text-xs text-slate-500">
+                      No stock purchases created yet.
+                    </div>
+                  ) : (
+                    summaryData?.recentPurchases?.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => onNavigate(`${base}/purchases/${p.id}`)}
+                        className="w-full text-left px-5 py-2.5 flex items-center justify-between text-xs hover:bg-slate-50"
+                      >
+                        <div>
+                          <div className="font-mono font-semibold text-blue-700">
+                            {p.purchaseNumber}
+                          </div>
+                          <div className="text-slate-500">
+                            {p.supplierName || 'No Supplier'} · {formatDateKarachi(p.purchaseDate)}
+                          </div>
+                        </div>
+                        <div className="text-right font-mono tabular-nums">
+                          <div className="font-semibold text-slate-900">
+                            {formatPKR(p.totalAmountPaisa)}
+                          </div>
+                          <div className="text-[11px] capitalize text-slate-500">
+                            {p.purchaseStatus} · {p.paymentStatus}
+                          </div>
+                        </div>
+                      </button>
+                    ))
+                  )}
+                </div>
               </div>
-              <div className="divide-y divide-slate-100 max-h-56 overflow-y-auto">
-                {(summaryData?.recentPurchases.length ?? 0) === 0 ? (
-                  <div className="p-6 text-center text-xs text-slate-500">
-                    No stock purchases created yet.
-                  </div>
-                ) : (
-                  summaryData?.recentPurchases.map((p) => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      onClick={() => onNavigate(`/owner/purchases/${p.id}`)}
-                      className="w-full text-left px-5 py-2.5 flex items-center justify-between text-xs hover:bg-slate-50"
-                    >
-                      <div>
-                        <div className="font-mono font-semibold text-blue-700">
-                          {p.purchaseNumber}
-                        </div>
-                        <div className="text-slate-500">
-                          {p.supplierName || 'No Supplier'} · {formatDateKarachi(p.purchaseDate)}
-                        </div>
-                      </div>
-                      <div className="text-right font-mono tabular-nums">
-                        <div className="font-semibold text-slate-900">
-                          {formatPKR(p.totalAmountPaisa)}
-                        </div>
-                        <div className="text-[11px] capitalize text-slate-500">
-                          {p.purchaseStatus} · {p.paymentStatus}
-                        </div>
-                      </div>
-                    </button>
-                  ))
-                )}
-              </div>
-            </div>
+            )}
           </div>
         </div>
       )}

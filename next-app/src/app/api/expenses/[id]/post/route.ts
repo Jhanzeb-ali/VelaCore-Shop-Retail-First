@@ -9,6 +9,7 @@ import {
   jsonOk,
   parseJsonWithSchema,
   parsePositiveIntId,
+  resolveRouteShopScope,
 } from '../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -20,7 +21,6 @@ export async function POST(
 ) {
   try {
     const auth = await authenticateRequest(req, {
-      ownerOnly: true,
       permission: 'expenses:manage',
     });
     if (!auth.ok) return auth.response;
@@ -33,6 +33,9 @@ export async function POST(
       });
     }
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
+    const shopId = scope.mode === 'single' ? scope.shopId : null;
+
     const parsed = await parseJsonWithSchema(req, postDraftExpenseSchema, {
       allowEmpty: true,
       style: 'legacy',
@@ -42,9 +45,9 @@ export async function POST(
     if (!parsed.ok) return parsed.response;
 
     const result = await postDraftExpense(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
+      { id: auth.auth.user.id, role: auth.auth.user.role, shopId },
       id,
-      parsed.data,
+      { ...parsed.data, shopId },
       getClientIp(req)
     );
     if (!result.ok) {

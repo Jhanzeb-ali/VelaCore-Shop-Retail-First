@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { TursoConfigError, TursoSchemaNotReadyError } from '@velacore/db/turso.ts';
+import { isShopAccessError } from '@velacore/server/services/shop-scope.service.ts';
 
 export type ErrorStyle = 'structured' | 'legacy' | 'orders';
 
@@ -202,6 +203,9 @@ export function handleApiError(
     return apiError(error.statusCode, error.code, error.message, style, {
       omitCodeInLegacy: options?.omitCodeInLegacy,
     });
+  }
+  if (isShopAccessError(error)) {
+    return apiError(error.status, error.code, error.message, style);
   }
 
   console.error(logLabel, error);

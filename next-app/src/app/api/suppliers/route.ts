@@ -13,8 +13,9 @@ import {
   getClientIp,
   handleApiError,
   jsonOk,
-  parseJsonWithSchema,
   parseQueryWithSchema,
+  parseRawJson,
+  resolveRouteShopScope,
 } from '../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -24,17 +25,22 @@ export async function GET(req: NextRequest) {
   try {
     const auth = await authenticateRequest(req, {
       checkCsrf: false,
-      ownerOnly: true,
       permission: 'purchases:manage',
     });
     if (!auth.ok) return auth.response;
+
+    const scope = await resolveRouteShopScope(req, auth.auth);
 
     const parsed = parseQueryWithSchema(req, listSuppliersQuerySchema, {
       fallbackMessage: 'Invalid query',
     });
     if (!parsed.ok) return parsed.response;
 
-    const result = await listSuppliers(parsed.data);
+    const result = await listSuppliers({
+      ...parsed.data,
+      shopId: scope.mode === 'single' ? scope.shopId : null,
+      shopIds: scope.mode === 'all' ? scope.shopIds : null,
+    });
     return jsonOk({ success: true, ...result });
   } catch (error) {
     return handleApiError('Next.js GET /api/suppliers error:', error, {
@@ -46,19 +52,36 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   try {
     const auth = await authenticateRequest(req, {
-      ownerOnly: true,
       permission: 'purchases:manage',
     });
     if (!auth.ok) return auth.response;
 
-    const parsed = await parseJsonWithSchema(req, createSupplierSchema, {
-      fallbackMessage: 'Invalid supplier data',
+    const rawRes = await parseRawJson(req);
+    if (!rawRes.ok) return rawRes.response;
+
+    const parsed = createSupplierSchema.safeParse(rawRes.data);
+    if (!parsed.success) {
+      return apiError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid supplier data'
+      );
+    }
+
+    const scope = await resolveRouteShopScope(req, auth.auth, {
+      body: (rawRes.data && typeof rawRes.data === 'object' ? rawRes.data : null) as Record<
+        string,
+        unknown
+      > | null,
+      requireSingleShopForWrite: true,
     });
-    if (!parsed.ok) return parsed.response;
+    if (scope.mode !== 'single') {
+      return apiError(400, 'SHOP_REQUIRED_FOR_WRITE', 'Please select an active shop first.');
+    }
 
     const result = await createSupplier(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
-      parsed.data,
+      { id: auth.auth.user.id, role: auth.auth.user.role, shopId: scope.shopId },
+      { ...parsed.data, shopId: scope.shopId },
       getClientIp(req)
     );
     if (!result.ok) {

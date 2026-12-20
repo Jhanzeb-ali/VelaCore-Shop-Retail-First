@@ -123,6 +123,21 @@ class CookieHttpClient {
       json,
     };
   }
+
+  async confirmAction(payload: {
+    password: string;
+    actionType: 'delete' | 'void' | 'edit' | 'archive' | 'shop_manage' | 'user_manage' | 'security_action';
+    entityType: string;
+    entityId?: number | string | null;
+    shopId?: number | null;
+  }): Promise<string> {
+    const res = await this.request('POST', '/api/owner/security/confirm-action', {
+      body: payload,
+    });
+    assert.equal(res.status, 200);
+    assert.ok(res.json.confirmationToken);
+    return String(res.json.confirmationToken);
+  }
 }
 
 describe('Phase E: Complete Next.js HTTP + Turso + Mock-R2 Integration Verification', () => {
@@ -451,16 +466,16 @@ describe('Phase E: Complete Next.js HTTP + Turso + Mock-R2 Integration Verificat
   describe('Suite 2: RBAC, Catalog, R2 Private Asset Security, Inventory, Purchases, Batches & Concurrency', () => {
     it('enforces RBAC denying Seller from Owner endpoints across domains', async () => {
       const ownerEndpoints: Array<[string, string, unknown?]> = [
+        ['GET', '/api/owner/shops'],
+        ['POST', '/api/owner/shops', { name: 'Forbidden Branch' }],
         ['GET', '/api/owner/sellers'],
         ['GET', '/api/owner/settings'],
         ['GET', '/api/owner/security'],
         ['GET', '/api/owner/backups'],
         ['GET', '/api/owner/system-health'],
         ['GET', '/api/accounting/summary'],
-        ['GET', '/api/expenses'],
         ['GET', '/api/reports/profit-loss'],
         ['GET', '/api/dashboard/owner/summary'],
-        ['POST', '/api/categories', { name: 'Forbidden Cat' }],
       ];
 
       for (const [method, urlPath, body] of ownerEndpoints) {
@@ -475,6 +490,7 @@ describe('Phase E: Complete Next.js HTTP + Turso + Mock-R2 Integration Verificat
 
       // Fake executable magic bytes rejected
       const fakeExe = await ownerClient.request('POST', '/api/uploads/image', {
+        headers: { 'X-Shop-Id': '1' },
         body: {
           fileName: 'evil.png',
           mimeType: 'image/png',
@@ -484,6 +500,7 @@ describe('Phase E: Complete Next.js HTTP + Turso + Mock-R2 Integration Verificat
       assert.equal(fakeExe.status, 400);
 
       const prodUpload = await ownerClient.request('POST', '/api/uploads/image', {
+        headers: { 'X-Shop-Id': '1' },
         body: {
           fileName: 'serum-bottle.png',
           mimeType: 'image/png',
@@ -496,6 +513,7 @@ describe('Phase E: Complete Next.js HTTP + Turso + Mock-R2 Integration Verificat
       assert(mockR2.objects.has(productImageKey), 'Product image must exist in R2');
 
       const logoUpload = await ownerClient.request('POST', '/api/uploads/logo', {
+        headers: { 'X-Shop-Id': '1' },
         body: {
           fileName: 'velacore-logo.png',
           mimeType: 'image/png',
@@ -507,11 +525,13 @@ describe('Phase E: Complete Next.js HTTP + Turso + Mock-R2 Integration Verificat
 
       // Save shopLogoUrl in shop settings so invoices embed R2 logo!
       const logoSetting = await ownerClient.request('PATCH', '/api/settings', {
+        headers: { 'X-Shop-Id': '1' },
         body: { shopLogoUrl: logoUpload.json.url },
       });
       assert.equal(logoSetting.status, 200);
 
       const docUpload = await ownerClient.request('POST', '/api/uploads/document', {
+        headers: { 'X-Shop-Id': '1' },
         body: {
           fileName: 'tax-certificate.pdf',
           mimeType: 'application/pdf',
@@ -543,17 +563,15 @@ describe('Phase E: Complete Next.js HTTP + Turso + Mock-R2 Integration Verificat
 
     it('manages categories & products, enforces 405 archive-only, hides purchase costs from Seller, and blocks SQLi searches', async () => {
       const catRes = await ownerClient.request('POST', '/api/categories', {
+        headers: { 'X-Shop-Id': '1' },
         body: { name: 'Skincare Serums', description: 'Facial skincare & serums' },
       });
       assert.equal(catRes.status, 201);
       categoryId = catRes.json.category.id;
 
-      const delCat = await ownerClient.request('DELETE', `/api/categories/${categoryId}`);
-      assert.equal(delCat.status, 405);
-      assert.equal(delCat.json.error.code, 'ARCHIVE_ONLY');
-
       // Create product 1 with batch & expiry tracking (PKR 1,250.50 buy, PKR 2,499.75 sell -> decimal paisa precision)
       const p1Res = await ownerClient.request('POST', '/api/products', {
+        headers: { 'X-Shop-Id': '1' },
         body: {
           sku: 'VC-SER-001',
           barcode: '896100000101',
@@ -585,6 +603,7 @@ describe('Phase E: Complete Next.js HTTP + Turso + Mock-R2 Integration Verificat
 
       // Create product 2 (for opening stock + purchase + stock count)
       const p2Res = await ownerClient.request('POST', '/api/products', {
+        headers: { 'X-Shop-Id': '1' },
         body: {
           sku: 'VC-CRM-002',
           name: 'Hyaluronic Barrier Cream',
@@ -613,10 +632,26 @@ describe('Phase E: Complete Next.js HTTP + Turso + Mock-R2 Integration Verificat
       assert.equal(sellerProdDetail.status, 200);
       assert.equal(sellerProdDetail.json.product.purchasePricePaisa, undefined);
       assert.equal(sellerProdDetail.json.product.sellingPricePaisa, 249975);
+
+      // Delete category requires Owner reauth and refuses when products are assigned (409 CATEGORY_IN_USE)
+      const delCatNoReauth = await ownerClient.request('DELETE', `/api/categories/${categoryId}`);
+      assert.equal(delCatNoReauth.status, 403);
+      const delCatToken = await ownerClient.confirmAction({
+        password: 'OwnerPassword@2026!',
+        actionType: 'delete',
+        entityType: 'category',
+        entityId: categoryId,
+      });
+      const delCat = await ownerClient.request('DELETE', `/api/categories/${categoryId}`, {
+        headers: { 'X-Owner-Action-Token': delCatToken },
+      });
+      assert.equal(delCat.status, 409);
+      assert.equal(delCat.json.error.code, 'CATEGORY_IN_USE');
     });
 
     it('processes Suppliers, Opening Stock, Purchases (draft -> receive -> payment), Batches (quarantine/release), and Stock Counts', async () => {
       const supRes = await ownerClient.request('POST', '/api/suppliers', {
+        headers: { 'X-Shop-Id': '1' },
         body: {
           name: 'Karachi Glow Distributors',
           contactPerson: 'Bilal Ahmed',
@@ -629,6 +664,7 @@ describe('Phase E: Complete Next.js HTTP + Turso + Mock-R2 Integration Verificat
 
       // Opening stock for product 2
       const openRes = await ownerClient.request('POST', '/api/inventory/opening-stock', {
+        headers: { 'X-Shop-Id': '1' },
         body: {
           productId: secondProductId,
           quantity: 10,
@@ -642,6 +678,7 @@ describe('Phase E: Complete Next.js HTTP + Turso + Mock-R2 Integration Verificat
 
       // Create draft purchase for 3 more units of product 1 (partial payment on receive)
       const draftPur = await ownerClient.request('POST', '/api/purchases', {
+        headers: { 'X-Shop-Id': '1' },
         body: {
           supplierId,
           supplierInvoiceNumber: 'SUP-INV-9001',
@@ -667,11 +704,13 @@ describe('Phase E: Complete Next.js HTTP + Turso + Mock-R2 Integration Verificat
       purchaseId = draftPur.json.purchase.id;
 
       const patchDraft = await ownerClient.request('PATCH', `/api/purchases/${purchaseId}`, {
+        headers: { 'X-Shop-Id': '1' },
         body: { notes: 'Verified batch lot via phone' },
       });
       assert.equal(patchDraft.status, 200);
 
       const receivePur = await ownerClient.request('POST', `/api/purchases/${purchaseId}/receive`, {
+        headers: { 'X-Shop-Id': '1' },
         body: {
           paidAmountPkr: '2000',
           paymentMethod: 'cash',
@@ -683,6 +722,7 @@ describe('Phase E: Complete Next.js HTTP + Turso + Mock-R2 Integration Verificat
 
       // Settle remaining supplier balance
       const supPayRes = await ownerClient.request('POST', `/api/purchases/${purchaseId}/payments`, {
+        headers: { 'X-Shop-Id': '1' },
         body: {
           amountPkr: '1751.50',
           paymentMethod: 'bank_transfer',
@@ -700,6 +740,7 @@ describe('Phase E: Complete Next.js HTTP + Turso + Mock-R2 Integration Verificat
       batchId = purBatch.id;
 
       const quarantineRes = await ownerClient.request('POST', `/api/inventory/batches/${batchId}/quarantine`, {
+        headers: { 'X-Shop-Id': '1' },
         body: { quantity: 1, reason: 'Seal inspection check' },
       });
       assert.equal(quarantineRes.status, 200);
@@ -707,12 +748,14 @@ describe('Phase E: Complete Next.js HTTP + Turso + Mock-R2 Integration Verificat
         quarantineRes.json.movement?.batchId ?? quarantineRes.json.quarantinedBatchId ?? batchId;
 
       const releaseRes = await ownerClient.request('POST', `/api/inventory/batches/${quarantinedBatchId}/release`, {
+        headers: { 'X-Shop-Id': '1' },
         body: { quantity: 1, reason: 'Inspection passed' },
       });
       assert.equal(releaseRes.status, 200);
 
       // Physical stock count lifecycle (no variance for secondProductId)
       const scCreate = await ownerClient.request('POST', '/api/inventory/stock-counts', {
+        headers: { 'X-Shop-Id': '1' },
         body: {
           scopeType: 'custom',
           productIds: [secondProductId],
@@ -726,6 +769,7 @@ describe('Phase E: Complete Next.js HTTP + Turso + Mock-R2 Integration Verificat
       const lineItemId = scDetail.json.items[0].id;
 
       const scUpdate = await ownerClient.request('PATCH', `/api/inventory/stock-counts/${countId}`, {
+        headers: { 'X-Shop-Id': '1' },
         body: {
           items: [
             {
@@ -739,6 +783,7 @@ describe('Phase E: Complete Next.js HTTP + Turso + Mock-R2 Integration Verificat
       assert.equal(scUpdate.status, 200);
 
       const scComplete = await ownerClient.request('POST', `/api/inventory/stock-counts/${countId}/complete`, {
+        headers: { 'X-Shop-Id': '1' },
         body: { acknowledgeConcurrentChanges: true },
       });
       assert.equal(scComplete.status, 200);
@@ -804,6 +849,7 @@ describe('Phase E: Complete Next.js HTTP + Turso + Mock-R2 Integration Verificat
       primaryCustomerId = cust1.json.customer.id;
 
       const custDup = await ownerClient.request('POST', '/api/customers', {
+        headers: { 'X-Shop-Id': '1' },
         body: {
           name: '=CMD("calc") Formula Name',
           phone: '0334-1122334',
@@ -862,10 +908,12 @@ describe('Phase E: Complete Next.js HTTP + Turso + Mock-R2 Integration Verificat
 
       // Merge duplicate customer into primaryCustomerId AFTER creating an extra customer to merge
       const cust3 = await ownerClient.request('POST', '/api/customers', {
+        headers: { 'X-Shop-Id': '1' },
         body: { name: 'Zainab Dup', phone: '0335-7778889', city: 'Karachi' },
       });
       assert.equal(cust3.status, 201);
       const mergeRes = await ownerClient.request('POST', '/api/customers/merge', {
+        headers: { 'X-Shop-Id': '1' },
         body: {
           sourceCustomerId: cust3.json.customer.id,
           targetCustomerId: primaryCustomerId,
@@ -939,6 +987,7 @@ describe('Phase E: Complete Next.js HTTP + Turso + Mock-R2 Integration Verificat
     it('processes Expense R2 attachments, Expense posting, Cash/Bank movements, Accounting Health & Ledger Integrity', async () => {
       const pdfBase64 = createValidTestPdfBuffer().toString('base64');
       const attRes = await ownerClient.request('POST', '/api/expenses/attachments', {
+        headers: { 'X-Shop-Id': '1' },
         body: {
           fileName: 'ke-bill-may.pdf',
           mimeType: 'application/pdf',
@@ -950,6 +999,7 @@ describe('Phase E: Complete Next.js HTTP + Turso + Mock-R2 Integration Verificat
 
       // Post Owner capital inflow before recording expense payment
       const capRes = await ownerClient.request('POST', '/api/accounting/cash-bank/movements', {
+        headers: { 'X-Shop-Id': '1' },
         body: {
           movementType: 'owner_capital',
           accountCode: '1000',
@@ -963,6 +1013,7 @@ describe('Phase E: Complete Next.js HTTP + Turso + Mock-R2 Integration Verificat
 
       // Create & post operating expense linked to R2 private attachment
       const expRes = await ownerClient.request('POST', '/api/expenses', {
+        headers: { 'X-Shop-Id': '1' },
         body: {
           category: 'Electricity',
           description: 'Shop Electricity Bill',
@@ -978,15 +1029,27 @@ describe('Phase E: Complete Next.js HTTP + Turso + Mock-R2 Integration Verificat
       assert.equal(expRes.status, 201);
       expenseId = expRes.json.expense.id;
 
-      // Verify private expense receipt RBAC (seller forbidden, owner allowed)
+      // Verify private expense receipt RBAC: anon blocked (401), same-shop Shopkeeper & Owner allowed (200, no-store)
+      const expAttAnon = await anonClient.request('GET', `/api/images/${expenseReceiptKey}`);
+      assert.equal(expAttAnon.status, 401);
       const expAttSeller = await sellerClient.request('GET', `/api/images/${expenseReceiptKey}`);
-      assert.equal(expAttSeller.status, 403);
+      assert.equal(expAttSeller.status, 200);
       const expAttOwner = await ownerClient.request('GET', `/api/images/${expenseReceiptKey}`);
       assert.equal(expAttOwner.status, 200);
 
-      // Immutability: DELETE /api/expenses/:id -> 405
-      const delExp = await ownerClient.request('DELETE', `/api/expenses/${expenseId}`);
-      assert.equal(delExp.status, 405);
+      // Immutability: DELETE /api/expenses/:id requires Owner reauth -> blocks posted expense deletion with 409
+      const delExpNoReauth = await ownerClient.request('DELETE', `/api/expenses/${expenseId}`);
+      assert.equal(delExpNoReauth.status, 403);
+      const delExpToken = await ownerClient.confirmAction({
+        password: 'OwnerPassword@2026!',
+        actionType: 'delete',
+        entityType: 'expense',
+        entityId: expenseId,
+      });
+      const delExp = await ownerClient.request('DELETE', `/api/expenses/${expenseId}`, {
+        headers: { 'X-Shop-Id': '1', 'X-Owner-Action-Token': delExpToken },
+      });
+      assert.equal(delExp.status, 409);
 
       const healthRes = await ownerClient.request('GET', '/api/accounting/health');
       assert.equal(healthRes.status, 200);
@@ -1070,20 +1133,35 @@ describe('Phase E: Complete Next.js HTTP + Turso + Mock-R2 Integration Verificat
 
       const backupNumber = String(backupCreate.json.backup.backupNumber);
 
-      // Isolated SQLite schema restore drill
+      // Isolated SQLite schema restore drill (requires Owner action token)
+      const isoRestoreToken = await ownerClient.confirmAction({
+        password: 'OwnerPassword@2026!',
+        actionType: 'security_action',
+        entityType: 'database_backup',
+        entityId: backupId,
+      });
       const isoRestore = await ownerClient.request('POST', `/api/owner/backups/${backupId}/restore`, {
+        headers: { 'X-Owner-Action-Token': isoRestoreToken },
         body: {
           mode: 'isolated_schema_verify',
           confirmationPhrase: `VERIFY RESTORE ${backupNumber}`,
         },
       });
       assert.equal(isoRestore.status, 200);
-      assert.equal(isoRestore.json.summary.isolationMethod, 'sqlite_in_memory_isolated');
+      assert.equal(isoRestore.json.summary.isolationMethod, 'sqlite_in_memory_relational_fk');
+      assert.equal(isoRestore.json.summary.foreignKeysEnforced, true);
       assert.equal(isoRestore.json.summary.parityMatched, true);
       assert.equal(isoRestore.json.summary.productionOverwritten, false);
 
-      // Controlled apply rejected with 409 safety guard
+      // Controlled apply rejected with 409 safety guard (after passing Owner reauth)
+      const controlledApplyToken = await ownerClient.confirmAction({
+        password: 'OwnerPassword@2026!',
+        actionType: 'security_action',
+        entityType: 'database_backup',
+        entityId: backupId,
+      });
       const controlledApply = await ownerClient.request('POST', `/api/owner/backups/${backupId}/restore`, {
+        headers: { 'X-Owner-Action-Token': controlledApplyToken },
         body: {
           mode: 'controlled_apply',
           confirmationPhrase: `RESTORE LIVE ${backupNumber}`,
@@ -1101,8 +1179,16 @@ describe('Phase E: Complete Next.js HTTP + Turso + Mock-R2 Integration Verificat
       assert.equal(sysHealth.json.database.connected, true);
       assert.equal(sysHealth.json.storage.healthy, true);
 
-      // Backup delete cleans up R2 object
-      const delBackup = await ownerClient.request('DELETE', `/api/owner/backups/${backupId}`);
+      // Backup delete cleans up R2 object (requires Owner action token)
+      const delToken = await ownerClient.confirmAction({
+        password: 'OwnerPassword@2026!',
+        actionType: 'delete',
+        entityType: 'database_backup',
+        entityId: backupId,
+      });
+      const delBackup = await ownerClient.request('DELETE', `/api/owner/backups/${backupId}`, {
+        headers: { 'X-Owner-Action-Token': delToken },
+      });
       assert.equal(delBackup.status, 200);
 
       // Verify Karachi timezone rollover helper directly (UTC 18:59 -> next Karachi day at 19:00 UTC)

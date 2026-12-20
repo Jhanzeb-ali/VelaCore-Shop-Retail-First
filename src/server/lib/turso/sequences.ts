@@ -47,11 +47,21 @@ export interface SequenceCounterState {
   updatedAt: string;
 }
 
+export function normalizeShopTagForCode(shopCodeOrTag?: string | null): string | null {
+  if (!shopCodeOrTag) return null;
+  const cleaned = shopCodeOrTag
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
+  return cleaned ? cleaned.slice(0, 12) : null;
+}
+
 export function formatDailyDocumentCode(
   prefix: string,
   ymdCompact: string,
   sequenceValue: number,
-  padWidth = 6
+  padWidth = 6,
+  shopTag?: string | null
 ): string {
   const cleanPrefix = validatePrefix(prefix);
   if (!/^\d{8}$/.test(ymdCompact)) {
@@ -60,7 +70,11 @@ export function formatDailyDocumentCode(
   if (!Number.isInteger(sequenceValue) || sequenceValue < 1) {
     throw new Error(`Invalid sequenceValue "${sequenceValue}". Expected positive integer.`);
   }
-  return `${cleanPrefix}-${ymdCompact}-${String(sequenceValue).padStart(padWidth, '0')}`;
+  const cleanShopTag = normalizeShopTagForCode(shopTag);
+  const seqStr = String(sequenceValue).padStart(padWidth, '0');
+  return cleanShopTag
+    ? `${cleanPrefix}-${cleanShopTag}-${ymdCompact}-${seqStr}`
+    : `${cleanPrefix}-${ymdCompact}-${seqStr}`;
 }
 
 export function formatEntitySequenceCode(
@@ -80,7 +94,7 @@ export function formatEntitySequenceCode(
  * write transaction (or the caller's existing transaction).
  *
  * If `initialMinSeed` is supplied (for example when initializing from an existing
- * PostgreSQL max sequence), guarantees the returned value is strictly greater than
+ * max sequence), guarantees the returned value is strictly greater than
  * both the stored `current_value` and `initialMinSeed`, and never resets backward.
  */
 export async function allocateTursoSequence(
@@ -213,8 +227,8 @@ export async function seedTursoSequenceCounter(
 }
 
 /**
- * Generates the next daily Karachi-timezone prefixed document number
- * (e.g. `INV-20261206-000001`, `PUR-20261206-000001`, `JE-20261206-000001`).
+ * Generates the next daily Karachi-timezone prefixed document number.
+ * When `shopCode` / `shopTag` is supplied, emits `INV-SHP001-20261214-000001`.
  */
 export async function nextTursoDocumentCode(
   client: Client,
@@ -222,39 +236,57 @@ export async function nextTursoDocumentCode(
   options: {
     date?: Date;
     ymdCompact?: string;
+    shopId?: number | null;
+    shopCode?: string | null;
     initialMinSeed?: number;
     existingTx?: Transaction;
   } = {}
 ): Promise<string> {
   const cleanPrefix = validatePrefix(prefix);
   const ymdCompact = options.ymdCompact || getKarachiDateParts(options.date).ymdCompact;
-  const sequenceName = `${cleanPrefix}:${ymdCompact}`;
+  const shopTag = normalizeShopTagForCode(options.shopCode);
+  const scopeKey =
+    options.shopId && options.shopId > 0
+      ? `shop:${options.shopId}:${ymdCompact}`
+      : shopTag
+        ? `${shopTag}:${ymdCompact}`
+        : ymdCompact;
+  const sequenceName =
+    options.shopId && options.shopId > 0
+      ? `${cleanPrefix}:S${options.shopId}:${ymdCompact}`
+      : shopTag
+        ? `${cleanPrefix}:${shopTag}:${ymdCompact}`
+        : `${cleanPrefix}:${ymdCompact}`;
   const seqVal = await allocateTursoSequence(client, {
     sequenceName,
     prefix: cleanPrefix,
-    scopeKey: ymdCompact,
+    scopeKey,
     initialMinSeed: options.initialMinSeed,
     existingTx: options.existingTx,
   });
-  return formatDailyDocumentCode(cleanPrefix, ymdCompact, seqVal);
+  return formatDailyDocumentCode(cleanPrefix, ymdCompact, seqVal, 6, shopTag);
 }
 
 /**
- * Generates the next global customer or supplier entity code (`CUS-000001`, `SUP-000001`).
+ * Generates the next customer or supplier entity code (`CUS-000001`, `SUP-000001`),
+ * scoped per shop when `shopId` is provided.
  */
 export async function nextTursoEntityCode(
   client: Client,
   prefix: 'CUS' | 'SUP',
   options: {
+    shopId?: number | null;
     initialMinSeed?: number;
     existingTx?: Transaction;
   } = {}
 ): Promise<string> {
-  const sequenceName = `${prefix}:global`;
+  const hasShop = Boolean(options.shopId && options.shopId > 0);
+  const scopeKey = hasShop ? `shop:${options.shopId}` : 'global';
+  const sequenceName = hasShop ? `${prefix}:S${options.shopId}` : `${prefix}:global`;
   const seqVal = await allocateTursoSequence(client, {
     sequenceName,
     prefix,
-    scopeKey: 'global',
+    scopeKey,
     initialMinSeed: options.initialMinSeed,
     existingTx: options.existingTx,
   });

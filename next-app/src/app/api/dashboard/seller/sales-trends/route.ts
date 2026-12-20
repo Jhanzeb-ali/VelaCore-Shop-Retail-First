@@ -7,6 +7,7 @@ import {
   handleApiError,
   jsonOk,
   parseQueryWithSchema,
+  resolveRouteShopScope,
 } from '../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -16,6 +17,8 @@ export async function GET(req: NextRequest) {
   try {
     const auth = await authenticateRequest(req, { checkCsrf: false });
     if (!auth.ok) return auth.response;
+
+    const scope = await resolveRouteShopScope(req, auth.auth);
 
     const parsed = parseQueryWithSchema(req, sellerDashboardQuerySchema, {
       style: 'legacy',
@@ -29,7 +32,7 @@ export async function GET(req: NextRequest) {
       auth.auth.user.role !== 'owner' &&
       parsed.data.sellerId !== auth.auth.user.id
     ) {
-      return apiError(403, 'FORBIDDEN', "Sellers cannot access another seller's trends", 'legacy', {
+      return apiError(403, 'FORBIDDEN', "Shopkeepers cannot access another shopkeeper's trends", 'legacy', {
         omitCodeInLegacy: true,
       });
     }
@@ -38,7 +41,7 @@ export async function GET(req: NextRequest) {
       auth.auth.user.role === 'owner' && parsed.data.sellerId
         ? parsed.data.sellerId
         : auth.auth.user.id;
-    const result = await getSellerSalesTrends(targetSellerId, parsed.data);
+    const result = await getSellerSalesTrends(targetSellerId, parsed.data, scope.shopId);
     return jsonOk(result as unknown as Record<string, unknown>);
   } catch (error) {
     return handleApiError('Next.js GET /api/dashboard/seller/sales-trends error:', error, {

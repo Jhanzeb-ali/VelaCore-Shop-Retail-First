@@ -11,6 +11,8 @@ import {
   X,
 } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
+import { useAuth } from '../context/AuthContext.tsx';
+import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
 import { formatDateKarachi, formatPKR } from '../lib/format.ts';
 import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
@@ -60,6 +62,11 @@ interface SuppliersResponse {
 export const SuppliersPage: React.FC<{ onNavigate: (path: string) => void }> = ({
   onNavigate,
 }) => {
+  const { user } = useAuth();
+  const isOwner = user?.role === 'owner';
+  const base = isOwner ? '/owner' : '/seller';
+  const { overrideShopId, setOverrideShopId, shopHeaders, needsSelection } = useTargetWriteShop();
+
   const [suppliers, setSuppliers] = useState<SupplierRow[]>([]);
   const [cities, setCities] = useState<string[]>([]);
   const [summary, setSummary] = useState<SuppliersResponse['summary'] | null>(null);
@@ -168,6 +175,10 @@ export const SuppliersPage: React.FC<{ onNavigate: (path: string) => void }> = (
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
+    if (!editing && needsSelection) {
+      setError('Please select a target branch before creating a supplier.');
+      return;
+    }
     setSubmitting(true);
     setError(null);
     setToast(null);
@@ -187,12 +198,14 @@ export const SuppliersPage: React.FC<{ onNavigate: (path: string) => void }> = (
       if (editing) {
         await apiFetch(`/api/suppliers/${editing.id}`, {
           method: 'PATCH',
+          headers: shopHeaders,
           body: JSON.stringify(payload),
         });
         setToast(`Updated supplier "${name.trim()}".`);
       } else {
         await apiFetch('/api/suppliers', {
           method: 'POST',
+          headers: shopHeaders,
           body: JSON.stringify(payload),
         });
         setToast(`Created supplier "${name.trim()}".`);
@@ -214,6 +227,7 @@ export const SuppliersPage: React.FC<{ onNavigate: (path: string) => void }> = (
     try {
       await apiFetch(`/api/suppliers/${statusTarget.supplier.id}/${statusTarget.action}`, {
         method: 'POST',
+        headers: shopHeaders,
       });
       setToast(
         `Supplier "${statusTarget.supplier.name}" status updated (${statusTarget.action}).`
@@ -255,25 +269,29 @@ export const SuppliersPage: React.FC<{ onNavigate: (path: string) => void }> = (
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {isOwner && (
+            <>
+              <button
+                type="button"
+                onClick={() => handleExportCsv('suppliers')}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Export CSV
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('/owner/suppliers/reports')}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                <BarChart3 className="h-3.5 w-3.5" />
+                Supplier Reports
+              </button>
+            </>
+          )}
           <button
             type="button"
-            onClick={() => handleExportCsv('suppliers')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
-          >
-            <Download className="h-3.5 w-3.5" />
-            Export CSV
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('/owner/suppliers/reports')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
-          >
-            <BarChart3 className="h-3.5 w-3.5" />
-            Supplier Reports
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('/owner/purchases')}
+            onClick={() => onNavigate(`${base}/purchases`)}
             className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
             Stock Purchases
@@ -328,17 +346,19 @@ export const SuppliersPage: React.FC<{ onNavigate: (path: string) => void }> = (
             </div>
           </div>
 
-          <div className="rounded-xl border border-slate-200 bg-white p-4 flex flex-col justify-between">
-            <div className="text-xs text-slate-500">Payables Export</div>
-            <button
-              type="button"
-              onClick={() => handleExportCsv('supplier_balances')}
-              className="mt-2 inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
-            >
-              <Download className="h-3.5 w-3.5" />
-              Balances CSV
-            </button>
-          </div>
+          {isOwner && (
+            <div className="rounded-xl border border-slate-200 bg-white p-4 flex flex-col justify-between">
+              <div className="text-xs text-slate-500">Payables Export</div>
+              <button
+                type="button"
+                onClick={() => handleExportCsv('supplier_balances')}
+                className="mt-2 inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Balances CSV
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -454,7 +474,7 @@ export const SuppliersPage: React.FC<{ onNavigate: (path: string) => void }> = (
                 suppliers.map((s) => (
                   <tr
                     key={s.id}
-                    onClick={() => onNavigate(`/owner/suppliers/${s.id}`)}
+                    onClick={() => onNavigate(`${base}/suppliers/${s.id}`)}
                     className="hover:bg-slate-50 cursor-pointer"
                   >
                     <td className="px-5 py-3 font-mono text-xs font-semibold text-slate-700 whitespace-nowrap">
@@ -612,6 +632,15 @@ export const SuppliersPage: React.FC<{ onNavigate: (path: string) => void }> = (
                 <X className="h-4 w-4" />
               </button>
             </div>
+
+            {!editing && (
+              <TargetShopBanner
+                compact
+                label="Supplier Branch"
+                overrideShopId={overrideShopId}
+                setOverrideShopId={setOverrideShopId}
+              />
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>

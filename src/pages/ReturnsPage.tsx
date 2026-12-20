@@ -300,7 +300,7 @@ export const ReturnsPage: React.FC<{
         setError(
           isOwner
             ? `No active order found matching "${q.trim()}".`
-            : `No personal order found matching "${q.trim()}".`
+            : `No active branch order found matching "${q.trim()}".`
         );
       }
     } catch (err: unknown) {
@@ -549,7 +549,7 @@ export const ReturnsPage: React.FC<{
                   </div>
                   <div className="text-xs text-slate-600 mt-0.5">
                     {ord.customerName}
-                    {ord.customerPhone ? ` (${ord.customerPhone})` : ''} · Seller: {ord.sellerName}{' '}
+                    {ord.customerPhone ? ` (${ord.customerPhone})` : ''} · Shopkeeper: {ord.sellerName}{' '}
                     · {formatDateTimeKarachi(ord.createdAt)}
                   </div>
                 </div>
@@ -600,7 +600,7 @@ export const ReturnsPage: React.FC<{
               <div className="text-xs text-slate-600 mt-0.5">
                 Customer: {selectedOrder.customerName}
                 {selectedOrder.customerPhone ? ` (${selectedOrder.customerPhone})` : ''} · Original
-                Seller: {selectedOrder.sellerName} · {formatDateTimeKarachi(selectedOrder.createdAt)}
+                Shopkeeper: {selectedOrder.sellerName} · {formatDateTimeKarachi(selectedOrder.createdAt)}
               </div>
             </div>
             <div className="text-right text-xs space-y-0.5">

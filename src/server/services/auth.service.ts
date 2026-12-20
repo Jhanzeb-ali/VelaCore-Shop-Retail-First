@@ -1,11 +1,11 @@
 import crypto from 'node:crypto';
-import { eq, or } from 'drizzle-orm';
+import { asc, desc, eq, ne, or } from 'drizzle-orm';
 import {
   getRuntimeDb,
   getRuntimeTables,
   runInRuntimeTransaction,
 } from '../../db/runtime.ts';
-import { ensureShopDefaults } from '../format.ts';
+import { ensurePlatformDefaults, ensureShopDefaults } from '../format.ts';
 import { writeAuditLog } from '../security.ts';
 import { hashPassword, validatePasswordStrength, verifyPassword } from '../lib/auth/password.ts';
 import { checkPersistentRateLimit } from '../lib/auth/rate-limit.ts';
@@ -30,19 +30,37 @@ export function sanitizePublicUser(u: {
   fullName: string;
   phone: string | null;
   role: string;
+  assignedShopId?: number | null;
+  assignedShopCode?: string | null;
+  assignedShopName?: string | null;
+  assignedShopStatus?: string | null;
   isActive: boolean;
   mustChangePassword: boolean;
   lastLoginAt?: Date | null;
   createdAt?: Date;
 }) {
+  const normalizedRole = (u.role === 'owner' ? 'owner' : 'seller') as 'owner' | 'seller';
+  const normalizedShopStatus: 'active' | 'inactive' | 'archived' | null =
+    normalizedRole === 'owner'
+      ? null
+      : u.assignedShopStatus === 'active' ||
+          u.assignedShopStatus === 'inactive' ||
+          u.assignedShopStatus === 'archived'
+        ? u.assignedShopStatus
+        : null;
+  const userStatus: 'active' | 'inactive' = u.isActive ? 'active' : 'inactive';
   return {
     id: u.id,
     username: u.username,
     email: u.email,
     fullName: u.fullName,
     phone: u.phone,
-    role: (u.role === 'owner' ? 'owner' : 'seller') as 'owner' | 'seller',
-    status: u.isActive ? 'active' : 'inactive',
+    role: normalizedRole,
+    assignedShopId: normalizedRole === 'owner' ? null : (u.assignedShopId ?? null),
+    assignedShopCode: normalizedRole === 'owner' ? null : (u.assignedShopCode ?? null),
+    assignedShopName: normalizedRole === 'owner' ? null : (u.assignedShopName ?? null),
+    assignedShopStatus: normalizedShopStatus,
+    status: userStatus,
     isActive: u.isActive,
     mustChangePassword: Boolean(u.mustChangePassword),
     lastLoginAt: u.lastLoginAt ?? null,
@@ -51,24 +69,47 @@ export function sanitizePublicUser(u: {
 }
 
 export async function getBootstrapStatus() {
-  await ensureShopDefaults();
+  await ensurePlatformDefaults();
   const db = getRuntimeDb();
-  const { shopSettings, users } = getRuntimeTables();
-  const owners = await db
-    .select({ id: users.id })
-    .from(users)
-    .where(eq(users.role, 'owner'))
-    .limit(1);
-  const settings = await db.select().from(shopSettings).limit(1);
+  const { platformSettings, shopSettings, shops, users } = getRuntimeTables();
+
+  const existingAnyShop = await db.select({ id: shops.id }).from(shops).limit(1);
+  if (existingAnyShop.length === 0) {
+    await ensureShopDefaults(1);
+  }
+
+  const [owners, [platformRow], [primaryShop]] = await Promise.all([
+    db.select({ id: users.id }).from(users).where(eq(users.role, 'owner')).limit(1),
+    db.select().from(platformSettings).limit(1),
+    db
+      .select({ id: shops.id, name: shops.name })
+      .from(shops)
+      .where(ne(shops.status, 'archived'))
+      .orderBy(desc(shops.isPrimary), asc(shops.id))
+      .limit(1),
+  ]);
+
+  const settingsRow = primaryShop
+    ? (
+        await db
+          .select({
+            shopName: shopSettings.shopName,
+            shopLogoUrl: shopSettings.shopLogoUrl,
+          })
+          .from(shopSettings)
+          .where(eq(shopSettings.shopId, primaryShop.id))
+          .limit(1)
+      )[0] ?? null
+    : null;
   const envSecret = process.env.OWNER_BOOTSTRAP_SECRET?.trim() || '';
 
   return {
     needsOwnerSetup: owners.length === 0,
     requiresBootstrapSecret: envSecret.length > 0,
-    shopName: settings[0]?.shopName || 'VelaCore Retail Store',
-    appName: settings[0]?.appName || 'VelaCore',
-    shopLogoUrl: settings[0]?.shopLogoUrl || null,
-    loginWelcomeSubtitle: settings[0]?.loginWelcomeSubtitle || null,
+    shopName: settingsRow?.shopName || primaryShop?.name || 'VelaCore Retail Store',
+    appName: platformRow?.appName || 'VelaCore',
+    shopLogoUrl: settingsRow?.shopLogoUrl || null,
+    loginWelcomeSubtitle: platformRow?.loginWelcomeSubtitle || null,
   };
 }
 
@@ -116,10 +157,10 @@ export async function bootstrapOwner(
     return { ok: false as const, status: 400, code: 'WEAK_PASSWORD', error: pwError };
   }
 
-  await ensureShopDefaults();
+  await ensureShopDefaults(1);
   const passwordHash = await hashPassword(input.password);
 
-  const { shopSettings, users } = getRuntimeTables();
+  const { shopSettings, shops, users } = getRuntimeTables();
   const txResult = await runInRuntimeTransaction(async (tx) => {
     const existingOwners = await tx
       .select({ id: users.id })
@@ -138,6 +179,7 @@ export async function bootstrapOwner(
         email: input.email,
         fullName: input.fullName,
         role: 'owner',
+        assignedShopId: null,
         passwordHash,
         mustChangePassword: false,
         passwordUpdatedAt: new Date(),
@@ -147,23 +189,44 @@ export async function bootstrapOwner(
       .returning();
 
     if (input.shopName || input.contactNumber || input.shopAddress) {
-      const currentSettings = await tx.select().from(shopSettings).limit(1);
-      if (currentSettings.length > 0) {
+      const [primaryShop] = await tx.select().from(shops).where(eq(shops.id, 1)).limit(1);
+      if (primaryShop) {
+        const nextShopName = input.shopName?.trim() || primaryShop.name;
+        await tx
+          .update(shops)
+          .set({
+            name: nextShopName,
+            normalizedName: nextShopName.toLowerCase().replace(/\s+/g, ' '),
+            phone: input.contactNumber || primaryShop.phone,
+            address: input.shopAddress || primaryShop.address,
+            createdByUserId: owner.id,
+            updatedAt: new Date(),
+          })
+          .where(eq(shops.id, primaryShop.id));
+      }
+
+      const [currentSettings] = await tx
+        .select()
+        .from(shopSettings)
+        .where(eq(shopSettings.shopId, 1))
+        .limit(1);
+      if (currentSettings) {
         await tx
           .update(shopSettings)
           .set({
-            shopName: input.shopName || currentSettings[0].shopName,
-            contactNumber: input.contactNumber || currentSettings[0].contactNumber,
-            shopAddress: input.shopAddress || currentSettings[0].shopAddress,
+            shopName: input.shopName || currentSettings.shopName,
+            contactNumber: input.contactNumber || currentSettings.contactNumber,
+            shopAddress: input.shopAddress || currentSettings.shopAddress,
             updatedAt: new Date(),
           })
-          .where(eq(shopSettings.id, currentSettings[0].id));
+          .where(eq(shopSettings.id, currentSettings.id));
       }
     }
 
     const session = await createSessionRecord(
       {
         userId: owner.id,
+        activeShopId: null,
         userAgent: meta.userAgent,
         ipAddress: meta.ipAddress,
       },
@@ -172,6 +235,7 @@ export async function bootstrapOwner(
 
     await writeAuditLog(
       {
+        shopId: null,
         userId: owner.id,
         userRole: 'owner',
         action: 'OWNER_ACCOUNT_CLAIMED',
@@ -227,14 +291,21 @@ export async function loginWithPassword(
   }
 
   const db = getRuntimeDb();
-  const { shopSettings, users } = getRuntimeTables();
+  const { platformSettings, shops, users } = getRuntimeTables();
   const matched = await db
-    .select()
+    .select({
+      user: users,
+      shopCode: shops.code,
+      shopName: shops.name,
+      shopStatus: shops.status,
+    })
     .from(users)
+    .leftJoin(shops, eq(users.assignedShopId, shops.id))
     .where(or(eq(users.username, identifier), eq(users.email, identifier)))
     .limit(1);
 
-  const user = matched[0];
+  const row = matched[0];
+  const user = row?.user;
   if (!user || !user.passwordHash) {
     return {
       ok: false as const,
@@ -244,13 +315,43 @@ export async function loginWithPassword(
     };
   }
 
-  if (!user.isActive) {
+  if (!user.isActive || user.archivedAt) {
     return {
       ok: false as const,
       status: 403,
       code: 'ACCOUNT_INACTIVE',
       error: 'This account is deactivated. Please contact the shop owner.',
     };
+  }
+
+  if (user.role !== 'owner') {
+    if (!user.assignedShopId || !row.shopCode) {
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'SHOP_NOT_ASSIGNED',
+        error: 'No shop is assigned to this shopkeeper account. Contact the owner.',
+      };
+    }
+    if (row.shopStatus !== 'active') {
+      await writeAuditLog({
+        shopId: user.assignedShopId,
+        userId: user.id,
+        userRole: user.role,
+        action: 'LOGIN_DENIED_SHOP_INACTIVE',
+        actionResult: 'denied',
+        entityType: 'shop',
+        entityId: user.assignedShopId,
+        newValues: { shopStatus: row.shopStatus },
+        ipAddress: meta.ipAddress,
+      }).catch(() => {});
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'ASSIGNED_SHOP_INACTIVE',
+        error: `Your assigned shop (${row.shopName}) is currently ${row.shopStatus}. Contact the owner.`,
+      };
+    }
   }
 
   if (user.lockedUntil && user.lockedUntil > new Date()) {
@@ -263,16 +364,19 @@ export async function loginWithPassword(
     };
   }
 
-  const [settingsRow] = await db
+  const [platformRow] = await db
     .select({
-      sessionTimeoutMinutes: shopSettings.sessionTimeoutMinutes,
-      maxLoginAttempts: shopSettings.maxLoginAttempts,
+      sessionTimeoutMinutes: platformSettings.sessionTimeoutMinutes,
+      maxLoginAttempts: platformSettings.maxLoginAttempts,
     })
-    .from(shopSettings)
+    .from(platformSettings)
     .limit(1);
 
-  const maxAttemptsLimit = Math.min(10, Math.max(3, settingsRow?.maxLoginAttempts ?? 5));
-  const sessionTtlMinutes = Math.min(1440, Math.max(30, settingsRow?.sessionTimeoutMinutes ?? 720));
+  const rawMaxAttempts = platformRow?.maxLoginAttempts ?? 5;
+  const rawTimeout = platformRow?.sessionTimeoutMinutes ?? 720;
+
+  const maxAttemptsLimit = Math.min(10, Math.max(3, rawMaxAttempts));
+  const sessionTtlMinutes = Math.min(1440, Math.max(30, rawTimeout));
 
   const valid = await verifyPassword(password, user.passwordHash);
   if (!valid) {
@@ -288,9 +392,11 @@ export async function loginWithPassword(
       .where(eq(users.id, user.id));
 
     await writeAuditLog({
+      shopId: user.assignedShopId ?? null,
       userId: user.id,
       userRole: user.role,
       action: shouldLock ? 'LOGIN_LOCKED' : 'LOGIN_FAILED',
+      actionResult: 'failed',
       entityType: 'user',
       entityId: user.id,
       newValues: { attempts, maxAttemptsLimit },
@@ -316,7 +422,18 @@ export async function loginWithPassword(
     };
   }
 
-  await ensureShopDefaults();
+  if (user.assignedShopId && user.assignedShopId > 0) {
+    await ensureShopDefaults(user.assignedShopId);
+  } else {
+    const { platformSettings } = getRuntimeTables();
+    const existingPlatform = await db
+      .select({ id: platformSettings.id })
+      .from(platformSettings)
+      .limit(1);
+    if (existingPlatform.length === 0) {
+      await db.insert(platformSettings).values({ id: 1 }).onConflictDoNothing();
+    }
+  }
 
   const session = await runInRuntimeTransaction(async (tx) => {
     await tx
@@ -332,6 +449,7 @@ export async function loginWithPassword(
     const createdSession = await createSessionRecord(
       {
         userId: user.id,
+        activeShopId: user.role === 'seller' ? user.assignedShopId : null,
         userAgent: meta.userAgent,
         ipAddress: meta.ipAddress,
         ttlMinutes: sessionTtlMinutes,
@@ -341,12 +459,13 @@ export async function loginWithPassword(
 
     await writeAuditLog(
       {
+        shopId: user.assignedShopId ?? null,
         userId: user.id,
         userRole: user.role,
         action: 'LOGIN',
         entityType: 'session',
         entityId: user.id,
-        newValues: { method: 'password' },
+        newValues: { method: 'password', assignedShopId: user.assignedShopId ?? null },
         ipAddress: meta.ipAddress,
       },
       tx
@@ -357,7 +476,12 @@ export async function loginWithPassword(
 
   return {
     ok: true as const,
-    user: sanitizePublicUser(user),
+    user: sanitizePublicUser({
+      ...user,
+      assignedShopCode: row?.shopCode ?? null,
+      assignedShopName: row?.shopName ?? null,
+      assignedShopStatus: row?.shopStatus ?? null,
+    }),
     rawToken: session.rawToken,
     expiresAt: session.expiresAt,
   };

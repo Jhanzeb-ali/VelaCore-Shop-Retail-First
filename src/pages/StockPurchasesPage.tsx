@@ -8,6 +8,7 @@ import {
   ShoppingBag,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
+import { useAuth } from '../context/AuthContext.tsx';
 import { formatDateKarachi, formatPKR } from '../lib/format.ts';
 import { MobileCardsSkeleton, TableRowsSkeleton } from '../components/Loaders.tsx';
 
@@ -55,6 +56,10 @@ const PAYMENT_STATUS_BADGE: Record<string, string> = {
 export const StockPurchasesPage: React.FC<{ onNavigate: (path: string) => void }> = ({
   onNavigate,
 }) => {
+  const { user } = useAuth();
+  const isOwner = user?.role === 'owner';
+  const base = isOwner ? '/owner' : '/seller';
+
   const [purchases, setPurchases] = useState<PurchaseRow[]>([]);
   const [pagination, setPagination] = useState({ total: 0, page: 1, pageSize: 20, totalPages: 1 });
   const [loading, setLoading] = useState(true);
@@ -126,7 +131,7 @@ export const StockPurchasesPage: React.FC<{ onNavigate: (path: string) => void }
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => onNavigate('/owner/suppliers')}
+            onClick={() => onNavigate(`${base}/suppliers`)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
           >
             <Building2 className="h-3.5 w-3.5" />
@@ -134,7 +139,7 @@ export const StockPurchasesPage: React.FC<{ onNavigate: (path: string) => void }
           </button>
           <button
             type="button"
-            onClick={() => onNavigate('/owner/purchases/new')}
+            onClick={() => onNavigate(`${base}/purchases/new`)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 whitespace-nowrap"
           >
             <Plus className="h-3.5 w-3.5" />
@@ -285,7 +290,7 @@ export const StockPurchasesPage: React.FC<{ onNavigate: (path: string) => void }
                       <td className="px-5 py-3">
                         <button
                           type="button"
-                          onClick={() => onNavigate(`/owner/purchases/${p.id}`)}
+                          onClick={() => onNavigate(`${base}/purchases/${p.id}`)}
                           className="font-mono text-xs font-semibold text-blue-700 hover:underline"
                         >
                           {p.purchaseNumber}
@@ -353,13 +358,13 @@ export const StockPurchasesPage: React.FC<{ onNavigate: (path: string) => void }
                         <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
-                            onClick={() => onNavigate(`/owner/purchases/${p.id}`)}
+                            onClick={() => onNavigate(`${base}/purchases/${p.id}`)}
                             className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
                           >
                             <Eye className="h-3 w-3" />
                             View
                           </button>
-                          {p.purchaseStatus === 'draft' && (
+                          {isOwner && p.purchaseStatus === 'draft' && (
                             <button
                               type="button"
                               onClick={() => onNavigate(`/owner/purchases/${p.id}/edit`)}
@@ -396,7 +401,7 @@ export const StockPurchasesPage: React.FC<{ onNavigate: (path: string) => void }
                   <div>
                     <button
                       type="button"
-                      onClick={() => onNavigate(`/owner/purchases/${p.id}`)}
+                      onClick={() => onNavigate(`${base}/purchases/${p.id}`)}
                       className="font-mono text-xs font-semibold text-blue-700"
                     >
                       {p.purchaseNumber}
@@ -440,12 +445,12 @@ export const StockPurchasesPage: React.FC<{ onNavigate: (path: string) => void }
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => onNavigate(`/owner/purchases/${p.id}`)}
+                      onClick={() => onNavigate(`${base}/purchases/${p.id}`)}
                       className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700"
                     >
                       View
                     </button>
-                    {p.purchaseStatus === 'draft' && (
+                    {isOwner && p.purchaseStatus === 'draft' && (
                       <button
                         type="button"
                         onClick={() => onNavigate(`/owner/purchases/${p.id}/edit`)}

@@ -34,6 +34,7 @@ import {
   ShoppingBag,
   ShoppingCart,
   SlidersHorizontal,
+  Store,
   TrendingUp,
   UserCheck,
   Users,
@@ -42,6 +43,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { useAuth, type AuthUser, type ShopSettings } from '../context/AuthContext.tsx';
+import { useShopScope } from '../context/ShopScopeContext.tsx';
 import { useOnlineStatus, usePWAInstall } from '../lib/usePWAInstall.ts';
 import { RouteProgressBar } from './Loaders.tsx';
 import { NotificationBell } from './NotificationBell.tsx';
@@ -59,6 +61,7 @@ const OWNER_NAV: Array<{ section: string; items: NavItem[] }> = [
     section: 'Operations',
     items: [
       { label: 'Overview', path: '/owner/dashboard', icon: LayoutDashboard },
+      { label: 'Shops', path: '/owner/shops', icon: Store },
       { label: 'Point of Sale', path: '/owner/pos', icon: ShoppingCart },
       { label: 'Orders', path: '/owner/orders', icon: Receipt, matchPrefix: ['/owner/orders/'] },
       { label: 'Invoices', path: '/owner/invoices', icon: FileText, matchPrefix: ['/owner/invoices/', '/owner/payment-receipts'] },
@@ -114,7 +117,7 @@ const OWNER_NAV: Array<{ section: string; items: NavItem[] }> = [
         excludePaths: ['/owner/customers/reports'],
       },
       { label: 'Customer Reports', path: '/owner/customers/reports', icon: BarChart3 },
-      { label: 'Sellers', path: '/owner/sellers', icon: UserCheck },
+      { label: 'Shopkeepers', path: '/owner/sellers', icon: UserCheck },
     ],
   },
   {
@@ -141,7 +144,7 @@ const OWNER_NAV: Array<{ section: string; items: NavItem[] }> = [
     section: 'Analytics & Control',
     items: [
       {
-        label: 'Seller Analytics',
+        label: 'Shopkeeper Analytics',
         path: '/owner/analytics/sellers',
         icon: UserCheck,
         matchPrefix: ['/owner/analytics/sellers/'],
@@ -175,22 +178,16 @@ const SELLER_NAV: Array<{ section: string; items: NavItem[] }> = [
   {
     section: 'Counter Workspace',
     items: [
-      { label: 'My Dashboard', path: '/seller/dashboard', icon: LayoutDashboard },
+      { label: 'Branch Dashboard', path: '/seller/dashboard', icon: LayoutDashboard },
       { label: 'New Sale (POS)', path: '/seller/pos', icon: PlusSquare },
       {
-        label: 'Products',
-        path: '/seller/products',
-        icon: Package,
-        matchPrefix: ['/seller/products/'],
-      },
-      {
-        label: 'My Orders',
+        label: 'Orders',
         path: '/seller/orders',
         icon: Receipt,
         matchPrefix: ['/seller/orders/'],
       },
       {
-        label: 'My Invoices',
+        label: 'Invoices & Receipts',
         path: '/seller/invoices',
         icon: FileText,
         matchPrefix: ['/seller/invoices/', '/seller/payment-receipts'],
@@ -204,8 +201,63 @@ const SELLER_NAV: Array<{ section: string; items: NavItem[] }> = [
     ],
   },
   {
-    section: 'Alerts & Account',
+    section: 'Branch Catalog & Stock',
     items: [
+      {
+        label: 'Products',
+        path: '/seller/products',
+        icon: Package,
+        matchPrefix: ['/seller/products/'],
+      },
+      { label: 'Categories', path: '/seller/categories', icon: FolderTree },
+      { label: 'Inventory', path: '/seller/inventory', icon: Boxes },
+      { label: 'Stock Batches', path: '/seller/inventory/batches', icon: Layers },
+      { label: 'Expiry Monitor', path: '/seller/inventory/expiry', icon: CalendarClock },
+      { label: 'Reorder Suggestions', path: '/seller/inventory/reorder', icon: RefreshCw },
+      {
+        label: 'Stock Counts',
+        path: '/seller/inventory/stock-counts',
+        icon: ClipboardCheck,
+        matchPrefix: ['/seller/inventory/stock-counts/'],
+      },
+      { label: 'Stock Adjustment', path: '/seller/inventory/adjust', icon: SlidersHorizontal },
+      { label: 'Stock Movements', path: '/seller/inventory/movements', icon: ClipboardList },
+      {
+        label: 'Stock Purchases',
+        path: '/seller/purchases',
+        icon: ShoppingBag,
+        matchPrefix: ['/seller/purchases/'],
+      },
+      {
+        label: 'Suppliers',
+        path: '/seller/suppliers',
+        icon: Building2,
+        matchPrefix: ['/seller/suppliers/'],
+      },
+    ],
+  },
+  {
+    section: 'Customers & Expenses',
+    items: [
+      {
+        label: 'Customers',
+        path: '/seller/customers',
+        icon: Users,
+        matchPrefix: ['/seller/customers/'],
+      },
+      { label: 'Branch Expenses', path: '/seller/expenses', icon: CreditCard },
+    ],
+  },
+  {
+    section: 'Branch Reports & Alerts',
+    items: [
+      {
+        label: 'Branch Reports',
+        path: '/seller/reports',
+        icon: BarChart3,
+        matchPrefix: ['/seller/reports/'],
+      },
+      { label: 'Activity Logs', path: '/seller/activity-logs', icon: Activity },
       { label: 'Notifications', path: '/seller/notifications', icon: Bell },
       { label: 'Alert Preferences', path: '/seller/settings/notifications', icon: BellRing },
     ],
@@ -326,6 +378,7 @@ export const OfflineIndicator: React.FC = () => {
 interface SidebarPanelProps {
   activeUser: AuthUser;
   settings: ShopSettings | null;
+  activeBranchLabel: string;
   currentPath: string;
   navGroups: Array<{ section: string; items: NavItem[] }>;
   onNavigate: (path: string) => void;
@@ -339,6 +392,7 @@ const SidebarPanel: React.FC<SidebarPanelProps> = memo(
   ({
     activeUser,
     settings,
+    activeBranchLabel,
     currentPath,
     navGroups,
     onNavigate,
@@ -399,7 +453,7 @@ const SidebarPanel: React.FC<SidebarPanelProps> = memo(
                 {settings?.appName || 'VelaCore'}
               </div>
               <div className="text-xs text-slate-500 truncate max-w-[155px]">
-                {settings?.shopName || 'Retail Store'}
+                {activeBranchLabel}
               </div>
             </div>
           </button>
@@ -462,7 +516,7 @@ const SidebarPanel: React.FC<SidebarPanelProps> = memo(
           <div className="px-2 py-1.5 mb-2">
             <div className="text-sm font-medium text-slate-900 truncate">{activeUser.fullName}</div>
             <div className="text-xs text-slate-500 truncate">
-              {activeUser.role === 'owner' ? 'Shop Owner' : 'Sales Counter'} · @{activeUser.username}
+              {activeUser.role === 'owner' ? 'Shop Owner' : 'Shopkeeper'} · @{activeUser.username}
             </div>
           </div>
           <button
@@ -521,6 +575,8 @@ export const AppLayout: React.FC<LayoutProps> = ({
   children,
 }) => {
   const { user, settings, logout } = useAuth();
+  const { shops, selectedShopId, selectedShop, scopeVersion, setSelectedShopId, loadingShops } =
+    useShopScope();
   const activeUser = user ?? fallbackUser;
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [quickSearch, setQuickSearch] = useState('');
@@ -540,6 +596,13 @@ export const AppLayout: React.FC<LayoutProps> = ({
 
   const isOwner = activeUser.role === 'owner';
   const navGroups = isOwner ? OWNER_NAV : SELLER_NAV;
+  const activeBranchLabel = isOwner
+    ? selectedShop
+      ? `${selectedShop.code} · ${selectedShop.name}`
+      : 'All Shops Combined'
+    : activeUser.assignedShopName
+      ? `${activeUser.assignedShopCode || 'BRANCH'} · ${activeUser.assignedShopName}`
+      : settings?.shopName || 'Assigned Branch';
 
   const handleQuickSearch = (e: React.FormEvent) => {
     e.preventDefault();
@@ -583,6 +646,7 @@ export const AppLayout: React.FC<LayoutProps> = ({
         <SidebarPanel
           activeUser={activeUser}
           settings={settings}
+          activeBranchLabel={activeBranchLabel}
           currentPath={currentPath}
           navGroups={navGroups}
           onNavigate={handleNavClick}
@@ -608,6 +672,7 @@ export const AppLayout: React.FC<LayoutProps> = ({
             <SidebarPanel
               activeUser={activeUser}
               settings={settings}
+              activeBranchLabel={activeBranchLabel}
               currentPath={currentPath}
               navGroups={navGroups}
               onNavigate={handleNavClick}
@@ -622,12 +687,12 @@ export const AppLayout: React.FC<LayoutProps> = ({
 
       {/* Main Content Shell */}
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="no-print sticky top-0 z-30 flex items-center justify-between gap-4 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6 py-3">
-          <div className="flex items-center gap-3 min-w-0">
+        <header className="no-print sticky top-0 z-30 flex items-center justify-between gap-2 sm:gap-4 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-3 sm:px-6 py-3">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
-              className="lg:hidden rounded-lg border border-slate-200 p-2 text-slate-600 hover:bg-slate-50"
+              className="lg:hidden shrink-0 rounded-lg border border-slate-200 p-2 text-slate-600 hover:bg-slate-50"
               aria-label="Open menu"
             >
               <Menu className="h-5 w-5" />
@@ -637,8 +702,43 @@ export const AppLayout: React.FC<LayoutProps> = ({
             </h1>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
-            <form onSubmit={handleQuickSearch} className="hidden md:flex items-center relative">
+          <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
+            {isOwner ? (
+              <div className="flex items-center gap-1 sm:gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2 sm:px-2.5 py-1.5 max-w-[115px] sm:max-w-[230px] min-w-0">
+                <Store className="h-3.5 w-3.5 text-blue-700 shrink-0" />
+                <label htmlFor="owner-branch-switcher" className="sr-only">
+                  Active branch scope
+                </label>
+                <select
+                  id="owner-branch-switcher"
+                  value={selectedShopId === 'all' ? 'all' : String(selectedShopId)}
+                  disabled={loadingShops && shops.length === 0}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setSelectedShopId(v === 'all' ? 'all' : Number(v));
+                  }}
+                  className="bg-transparent text-xs font-medium text-slate-800 focus:outline-none w-full min-w-0 truncate cursor-pointer"
+                >
+                  <option value="all">All Shops Combined</option>
+                  {shops.map((shop) => (
+                    <option key={shop.id} value={String(shop.id)}>
+                      {shop.code} · {shop.name}
+                      {shop.city ? ` (${shop.city})` : ''}
+                      {shop.status !== 'active' ? ` [${shop.status}]` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (
+              <div
+                className="hidden sm:flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 max-w-[210px]"
+                title={activeBranchLabel}
+              >
+                <Store className="h-3.5 w-3.5 text-slate-500 shrink-0" />
+                <span className="truncate">{activeBranchLabel}</span>
+              </div>
+            )}
+            <form onSubmit={handleQuickSearch} className="hidden xl:flex items-center relative">
               <Search className="h-4 w-4 text-slate-400 absolute left-3 pointer-events-none" />
               <input
                 type="text"
@@ -646,7 +746,7 @@ export const AppLayout: React.FC<LayoutProps> = ({
                 onChange={(e) => setQuickSearch(e.target.value)}
                 aria-label="Quick search invoice, SKU, or product"
                 placeholder="Search invoice, SKU, product..."
-                className="w-60 rounded-lg border border-slate-200 bg-slate-50 pl-9 pr-3 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:bg-white focus:border-blue-600 focus:outline-none"
+                className="w-52 rounded-lg border border-slate-200 bg-slate-50 pl-9 pr-3 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:bg-white focus:border-blue-600 focus:outline-none"
               />
             </form>
             <NotificationBell
@@ -659,10 +759,10 @@ export const AppLayout: React.FC<LayoutProps> = ({
               type="button"
               onClick={() => handleNavClick(isOwner ? '/owner/pos' : '/seller/pos')}
               onMouseEnter={() => onPrefetch?.(isOwner ? '/owner/pos' : '/seller/pos')}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-2.5 sm:px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0"
             >
               <ShoppingCart className="h-3.5 w-3.5" />
-              New Sale
+              <span>New Sale</span>
             </button>
           </div>
         </header>
@@ -674,7 +774,7 @@ export const AppLayout: React.FC<LayoutProps> = ({
           tabIndex={-1}
           className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto pb-20 lg:pb-8 focus:outline-none"
         >
-          {children}
+          <div key={`scope-${scopeVersion}`}>{children}</div>
         </main>
 
         {/* Mobile Bottom Quick Bar */}

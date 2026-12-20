@@ -13,6 +13,8 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
+import { useAuth } from '../context/AuthContext.tsx';
+import { useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
 import { formatDateKarachi, formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import { DetailPageSkeleton } from '../components/Loaders.tsx';
 
@@ -115,6 +117,11 @@ export const SupplierDetailPage: React.FC<{
   supplierId: number;
   onNavigate: (path: string) => void;
 }> = ({ supplierId, onNavigate }) => {
+  const { user } = useAuth();
+  const isOwner = user?.role === 'owner';
+  const base = isOwner ? '/owner' : '/seller';
+  const { shopHeaders } = useTargetWriteShop();
+
   const [data, setData] = useState<SupplierDetailResponse | null>(null);
   const [activeTab, setActiveTab] = useState<'purchases' | 'payments' | 'notes'>('purchases');
   const [loading, setLoading] = useState(true);
@@ -185,6 +192,7 @@ export const SupplierDetailPage: React.FC<{
     try {
       await apiFetch(`/api/suppliers/${supplierId}`, {
         method: 'PATCH',
+        headers: shopHeaders,
         body: JSON.stringify({
           ...(formCode.trim() ? { supplierCode: formCode.trim().toUpperCase() } : {}),
           name: formName.trim(),
@@ -214,7 +222,10 @@ export const SupplierDetailPage: React.FC<{
     setError(null);
     setToast(null);
     try {
-      await apiFetch(`/api/suppliers/${supplierId}/${action}`, { method: 'POST' });
+      await apiFetch(`/api/suppliers/${supplierId}/${action}`, {
+        method: 'POST',
+        headers: shopHeaders,
+      });
       setToast(`Supplier status updated (${action}).`);
       await loadSupplier();
     } catch (err: unknown) {
@@ -233,6 +244,7 @@ export const SupplierDetailPage: React.FC<{
     try {
       await apiFetch(`/api/suppliers/${supplierId}/notes`, {
         method: 'POST',
+        headers: shopHeaders,
         body: JSON.stringify({
           noteType,
           note: noteText.trim(),
@@ -258,7 +270,7 @@ export const SupplierDetailPage: React.FC<{
         <div className="text-sm text-rose-700">{error || 'Supplier not found'}</div>
         <button
           type="button"
-          onClick={() => onNavigate('/owner/suppliers')}
+          onClick={() => onNavigate(`${base}/suppliers`)}
           className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
         >
           Back to Suppliers
@@ -275,7 +287,7 @@ export const SupplierDetailPage: React.FC<{
       <div className="flex flex-wrap items-center justify-between gap-3">
         <button
           type="button"
-          onClick={() => onNavigate('/owner/suppliers')}
+          onClick={() => onNavigate(`${base}/suppliers`)}
           className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
         >
           <ArrowLeft className="h-3.5 w-3.5" />
@@ -285,7 +297,7 @@ export const SupplierDetailPage: React.FC<{
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => onNavigate('/owner/purchases/new')}
+            onClick={() => onNavigate(`${base}/purchases/new`)}
             className="rounded-lg border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-100"
           >
             + New Stock Purchase
@@ -514,7 +526,7 @@ export const SupplierDetailPage: React.FC<{
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => onNavigate(`/owner/purchases/${p.id}`)}
+                        onClick={() => onNavigate(`${base}/purchases/${p.id}`)}
                         className="font-mono text-sm font-semibold text-blue-700 hover:underline"
                       >
                         {p.purchaseNumber}
@@ -629,7 +641,7 @@ export const SupplierDetailPage: React.FC<{
                       <td className="px-4 py-3">
                         <button
                           type="button"
-                          onClick={() => onNavigate(`/owner/purchases/${pay.purchaseId}`)}
+                          onClick={() => onNavigate(`${base}/purchases/${pay.purchaseId}`)}
                           className="font-mono text-xs text-blue-700 hover:underline"
                         >
                           {pay.purchaseNumber}

@@ -24,8 +24,11 @@ async function main() {
   );
 
   const mismatches: string[] = [];
-  if (SQLITE_BUSINESS_TABLE_NAMES.length !== 48) {
-    mismatches.push(`Expected 48 business tables, found ${SQLITE_BUSINESS_TABLE_NAMES.length}`);
+  const expectedBusinessTableCount = 51;
+  if (SQLITE_BUSINESS_TABLE_NAMES.length !== expectedBusinessTableCount) {
+    mismatches.push(
+      `Expected ${expectedBusinessTableCount} business tables, found ${SQLITE_BUSINESS_TABLE_NAMES.length}`
+    );
   }
   if (Object.keys(sqliteBusinessRelations).length !== 24) {
     mismatches.push(`Expected 24 relation sets, found ${Object.keys(sqliteBusinessRelations).length}`);

@@ -17,6 +17,10 @@ export interface AuthenticatedUser {
   fullName: string;
   phone: string | null;
   role: 'owner' | 'seller';
+  assignedShopId: number | null;
+  assignedShopCode: string | null;
+  assignedShopName: string | null;
+  assignedShopStatus: string | null;
   status: 'active' | 'inactive';
   isActive: boolean;
   mustChangePassword: boolean;

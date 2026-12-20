@@ -6,6 +6,7 @@ import {
   handleApiError,
   jsonOk,
   parsePositiveIntId,
+  resolveRouteShopScope,
 } from '../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -27,12 +28,16 @@ export async function GET(
       });
     }
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
+    const shopId = scope.mode === 'single' ? scope.shopId : null;
+
     const detail = await getInvoiceDetail(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
-      { orderId }
+      { id: auth.auth.user.id, role: auth.auth.user.role, shopId },
+      { orderId },
+      shopId
     );
     if (!detail.ok) {
-      return apiError(detail.status, 'NOT_FOUND', detail.error, 'legacy', {
+      return apiError(detail.status, detail.code ?? 'NOT_FOUND', detail.error, 'legacy', {
         omitCodeInLegacy: true,
       });
     }

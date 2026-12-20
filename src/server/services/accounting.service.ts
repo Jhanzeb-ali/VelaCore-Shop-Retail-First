@@ -22,6 +22,7 @@ import {
   type RuntimeDb,
 } from '../../db/runtime.ts';
 import {
+  ensureShopDefaults,
   getDateRangeBounds,
   getKarachiDateParts,
   nextSequenceCode,
@@ -29,9 +30,61 @@ import {
 } from '../format.ts';
 import { withLockLease } from '../lib/turso/primitives.ts';
 import { writeAuditLog } from '../security.ts';
+import { assertShopActiveForWrite, ShopAccessError } from './shop-scope.service.ts';
 
 type QueryRunner = RuntimeDb;
 type TxExecutor = RuntimeDb;
+
+export interface AccountingShopScope {
+  shopId?: number | null;
+  shopIds?: number[] | null;
+}
+
+function normalizeScopeIds(scope?: AccountingShopScope): {
+  singleShopId: number | null;
+  shopIds: number[] | null;
+} {
+  if (scope?.shopId && Number.isInteger(scope.shopId) && scope.shopId > 0) {
+    return { singleShopId: scope.shopId, shopIds: [scope.shopId] };
+  }
+  if (scope?.shopIds && scope.shopIds.length > 0) {
+    const clean = Array.from(
+      new Set(scope.shopIds.filter((id) => Number.isInteger(id) && id > 0))
+    );
+    if (clean.length === 1) {
+      return { singleShopId: clean[0], shopIds: clean };
+    }
+    if (clean.length > 0) {
+      return { singleShopId: null, shopIds: clean };
+    }
+  }
+  return { singleShopId: null, shopIds: null };
+}
+
+function buildShopSqlCondition(col: AnyColumn, scope?: AccountingShopScope): SQL | undefined {
+  const { singleShopId, shopIds } = normalizeScopeIds(scope);
+  if (singleShopId !== null) return eq(col, singleShopId);
+  if (shopIds && shopIds.length > 0) return inArray(col, shopIds);
+  return undefined;
+}
+
+function buildRawShopClause(
+  columnSql: string,
+  scope?: AccountingShopScope,
+  prefix: 'WHERE' | 'AND' = 'AND'
+): SQL {
+  const { singleShopId, shopIds } = normalizeScopeIds(scope);
+  if (singleShopId !== null) {
+    return sql`${sql.raw(prefix)} ${sql.raw(columnSql)} = ${singleShopId}`;
+  }
+  if (shopIds && shopIds.length > 0) {
+    return sql`${sql.raw(prefix)} ${sql.raw(columnSql)} IN (${sql.join(
+      shopIds.map((id) => sql`${id}`),
+      sql`, `
+    )})`;
+  }
+  return sql``;
+}
 
 export type AccountType =
   | 'asset'
@@ -382,6 +435,7 @@ export interface JournalLineInput {
 export async function postJournalEntryInTx(
   tx: TxExecutor,
   params: {
+    shopId?: number | null;
     entryDate?: Date;
     description: string;
     sourceType: string;
@@ -493,13 +547,24 @@ export async function postJournalEntryInTx(
     );
   }
 
-  const entryNumber = await nextSequenceCode(tx, 'JE', 'journal_entries', 'entry_number');
+  if (!params.shopId || !Number.isInteger(params.shopId) || params.shopId <= 0) {
+    throw new ShopAccessError(
+      400,
+      'SHOP_REQUIRED_FOR_WRITE',
+      'A valid shopId is required to post a journal entry.'
+    );
+  }
+  const resolvedShopId = params.shopId;
+  const entryNumber = await nextSequenceCode(tx, 'JE', 'journal_entries', 'entry_number', {
+    shopId: resolvedShopId,
+  });
   const now = new Date();
   const entryDate = params.entryDate || now;
 
   const [entry] = await tx
     .insert(journalEntries)
     .values({
+      shopId: resolvedShopId,
       entryNumber,
       entryDate,
       description: params.description.trim(),
@@ -549,6 +614,7 @@ export async function postJournalEntryInTx(
 export async function postOrderSaleJournalInTx(
   tx: TxExecutor,
   params: {
+    shopId?: number | null;
     orderId: number;
     orderNumber: string;
     invoiceNumber: string;
@@ -601,6 +667,7 @@ export async function postOrderSaleJournalInTx(
   if (lines.length < 2) return null;
 
   return postJournalEntryInTx(tx, {
+    shopId: params.shopId,
     entryDate: params.soldAt,
     description: `Sale completed ${params.invoiceNumber} (${params.orderNumber})`,
     sourceType: 'order',
@@ -615,6 +682,7 @@ export async function postOrderSaleJournalInTx(
 export async function postOrderPaymentJournalInTx(
   tx: TxExecutor,
   params: {
+    shopId?: number | null;
     paymentId: number;
     paymentNumber: string;
     orderId: number;
@@ -680,6 +748,7 @@ export async function postOrderPaymentJournalInTx(
   }
 
   return postJournalEntryInTx(tx, {
+    shopId: params.shopId,
     entryDate: params.receivedAt,
     description: descText,
     sourceType: 'order_payment',
@@ -694,6 +763,7 @@ export async function postOrderPaymentJournalInTx(
 export async function postOrderCancellationJournalInTx(
   tx: TxExecutor,
   params: {
+    shopId?: number | null;
     orderId: number;
     orderNumber: string;
     invoiceNumber: string;
@@ -760,6 +830,7 @@ export async function postOrderCancellationJournalInTx(
     .limit(1);
 
   return postJournalEntryInTx(tx, {
+    shopId: params.shopId,
     entryDate: params.cancelledAt,
     description: `Order cancelled ${params.invoiceNumber}: ${params.reason}`,
     sourceType: 'order_cancellation',
@@ -775,6 +846,7 @@ export async function postOrderCancellationJournalInTx(
 export async function postReturnJournalInTx(
   tx: TxExecutor,
   params: {
+    shopId?: number | null;
     returnId: number;
     returnNumber: string;
     invoiceNumber: string;
@@ -832,6 +904,7 @@ export async function postReturnJournalInTx(
   if (lines.length < 2) return null;
 
   return postJournalEntryInTx(tx, {
+    shopId: params.shopId,
     entryDate: params.returnDate,
     description: `Customer return ${params.returnNumber} (${params.invoiceNumber})`,
     sourceType: 'return',
@@ -846,6 +919,7 @@ export async function postReturnJournalInTx(
 export async function postRefundJournalInTx(
   tx: TxExecutor,
   params: {
+    shopId?: number | null;
     refundId: number;
     refundNumber: string;
     returnNumber: string;
@@ -902,6 +976,7 @@ export async function postRefundJournalInTx(
   }
 
   return postJournalEntryInTx(tx, {
+    shopId: params.shopId,
     entryDate: params.refundedAt,
     description: `Customer refund ${params.refundNumber} for ${params.returnNumber} (${params.invoiceNumber})`,
     sourceType: 'refund',
@@ -916,6 +991,7 @@ export async function postRefundJournalInTx(
 export async function postPurchaseReceivedJournalInTx(
   tx: TxExecutor,
   params: {
+    shopId?: number | null;
     purchaseId: number;
     purchaseNumber: string;
     supplierName: string | null;
@@ -927,6 +1003,7 @@ export async function postPurchaseReceivedJournalInTx(
   if (params.totalAmountPaisa <= 0) return null;
 
   return postJournalEntryInTx(tx, {
+    shopId: params.shopId,
     entryDate: params.receivedAt,
     description: `Stock purchase received ${params.purchaseNumber}${params.supplierName ? ` (${params.supplierName})` : ''}`,
     sourceType: 'purchase',
@@ -952,6 +1029,7 @@ export async function postPurchaseReceivedJournalInTx(
 export async function postPurchasePaymentJournalInTx(
   tx: TxExecutor,
   params: {
+    shopId?: number | null;
     purchasePaymentId: number;
     paymentNumber: string;
     purchaseNumber: string;
@@ -969,6 +1047,7 @@ export async function postPurchasePaymentJournalInTx(
   const isReversal = params.entryType === 'reversal' || params.signedAmountPaisa < 0;
 
   return postJournalEntryInTx(tx, {
+    shopId: params.shopId,
     entryDate: params.paidAt,
     description: `${isReversal ? 'Supplier payment reversal' : 'Supplier payment'} ${params.paymentNumber} (${params.purchaseNumber})`,
     sourceType: 'purchase_payment',
@@ -1007,6 +1086,7 @@ export async function postPurchasePaymentJournalInTx(
 export async function postOpeningStockJournalInTx(
   tx: TxExecutor,
   params: {
+    shopId?: number | null;
     movementId: number;
     productId: number;
     productName: string;
@@ -1019,6 +1099,7 @@ export async function postOpeningStockJournalInTx(
   if (params.totalCostPaisa <= 0) return null;
 
   return postJournalEntryInTx(tx, {
+    shopId: params.shopId,
     entryDate: params.openingDate,
     description: `Opening stock initialized for ${params.productName} (${params.sku})`,
     sourceType: 'opening_stock',
@@ -1044,6 +1125,7 @@ export async function postOpeningStockJournalInTx(
 export async function postInventoryAdjustmentJournalInTx(
   tx: TxExecutor,
   params: {
+    shopId?: number | null;
     movementId: number;
     productName: string;
     sku: string;
@@ -1059,6 +1141,7 @@ export async function postInventoryAdjustmentJournalInTx(
 
   const isDecrease = params.quantityChange < 0;
   return postJournalEntryInTx(tx, {
+    shopId: params.shopId,
     entryDate: params.createdAt,
     description: `Inventory adjustment (${params.movementType}) for ${params.productName} (${params.sku}): ${params.reason}`,
     sourceType: 'inventory_adjustment',
@@ -1098,22 +1181,35 @@ export async function postInventoryAdjustmentJournalInTx(
 // CHART OF ACCOUNTS MANAGEMENT (Owner-only)
 // =============================================================================
 
-export async function listChartOfAccounts() {
+export async function listChartOfAccounts(scope?: AccountingShopScope) {
   await ensureAccountingDefaults();
   const db = getRuntimeDb();
-  const { chartOfAccounts, journalEntryLines } = getRuntimeTables();
+  const { chartOfAccounts, journalEntries, journalEntryLines } = getRuntimeTables();
+  const shopCond = buildShopSqlCondition(journalEntries.shopId, scope);
 
   const [accounts, totals] = await Promise.all([
     db.select().from(chartOfAccounts).orderBy(asc(chartOfAccounts.code)),
-    db
-      .select({
-        accountId: journalEntryLines.accountId,
-        debitPaisa: sqlCastInt(sql`coalesce(sum(${journalEntryLines.debitPaisa}), 0)`),
-        creditPaisa: sqlCastInt(sql`coalesce(sum(${journalEntryLines.creditPaisa}), 0)`),
-        lineCount: sqlCountAllInt(),
-      })
-      .from(journalEntryLines)
-      .groupBy(journalEntryLines.accountId),
+    shopCond
+      ? db
+          .select({
+            accountId: journalEntryLines.accountId,
+            debitPaisa: sqlCastInt(sql`coalesce(sum(${journalEntryLines.debitPaisa}), 0)`),
+            creditPaisa: sqlCastInt(sql`coalesce(sum(${journalEntryLines.creditPaisa}), 0)`),
+            lineCount: sqlCountAllInt(),
+          })
+          .from(journalEntryLines)
+          .innerJoin(journalEntries, eq(journalEntryLines.journalEntryId, journalEntries.id))
+          .where(shopCond)
+          .groupBy(journalEntryLines.accountId)
+      : db
+          .select({
+            accountId: journalEntryLines.accountId,
+            debitPaisa: sqlCastInt(sql`coalesce(sum(${journalEntryLines.debitPaisa}), 0)`),
+            creditPaisa: sqlCastInt(sql`coalesce(sum(${journalEntryLines.creditPaisa}), 0)`),
+            lineCount: sqlCountAllInt(),
+          })
+          .from(journalEntryLines)
+          .groupBy(journalEntryLines.accountId),
   ]);
 
   const byAcc = new Map(totals.map((t) => [t.accountId, t]));
@@ -1318,11 +1414,19 @@ export async function listJournalEntries(params: {
   end?: string;
   page: number;
   pageSize: number;
+  shopId?: number | null;
+  shopIds?: number[] | null;
 }) {
   await ensureAccountingDefaults();
   const db = getRuntimeDb();
-  const { journalEntries, journalEntryLines, users } = getRuntimeTables();
+  const { journalEntries, journalEntryLines, shops, users } = getRuntimeTables();
   const conds: SQL[] = [];
+
+  const shopCond = buildShopSqlCondition(journalEntries.shopId, {
+    shopId: params.shopId,
+    shopIds: params.shopIds,
+  });
+  if (shopCond) conds.push(shopCond);
 
   if (params.sourceType && params.sourceType !== 'all') {
     conds.push(eq(journalEntries.sourceType, params.sourceType));
@@ -1371,6 +1475,9 @@ export async function listJournalEntries(params: {
     db
       .select({
         id: journalEntries.id,
+        shopId: journalEntries.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         entryNumber: journalEntries.entryNumber,
         entryDate: journalEntries.entryDate,
         description: journalEntries.description,
@@ -1388,6 +1495,7 @@ export async function listJournalEntries(params: {
         createdAt: journalEntries.createdAt,
       })
       .from(journalEntries)
+      .leftJoin(shops, eq(journalEntries.shopId, shops.id))
       .leftJoin(users, eq(journalEntries.createdBy, users.id))
       .where(whereClause)
       .orderBy(desc(journalEntries.entryDate), desc(journalEntries.id))
@@ -1432,10 +1540,11 @@ export async function listJournalEntries(params: {
 // CASH & BANK MANAGEMENT
 // =============================================================================
 
-export async function getCashBankOverview() {
+export async function getCashBankOverview(scope?: AccountingShopScope) {
   await ensureAccountingDefaults();
   const db = getRuntimeDb();
-  const { cashAccountMovements, chartOfAccounts, journalEntries, journalEntryLines, users } = getRuntimeTables();
+  const { cashAccountMovements, chartOfAccounts, journalEntries, journalEntryLines, shops, users } =
+    getRuntimeTables();
 
   const cashAccounts = await db
     .select()
@@ -1444,22 +1553,38 @@ export async function getCashBankOverview() {
     .orderBy(asc(chartOfAccounts.code));
 
   const cashAccountIds = cashAccounts.map((a) => a.id);
+  const jeShopCond = buildShopSqlCondition(journalEntries.shopId, scope);
+  const movShopCond = buildShopSqlCondition(cashAccountMovements.shopId, scope);
 
   const [aggRows, recentMovements, cashJeLines] = await Promise.all([
     cashAccountIds.length > 0
-      ? db
-          .select({
-            accountId: journalEntryLines.accountId,
-            inflowPaisa: sqlCastInt(sql`coalesce(sum(${journalEntryLines.debitPaisa}), 0)`),
-            outflowPaisa: sqlCastInt(sql`coalesce(sum(${journalEntryLines.creditPaisa}), 0)`),
-          })
-          .from(journalEntryLines)
-          .where(inArray(journalEntryLines.accountId, cashAccountIds))
-          .groupBy(journalEntryLines.accountId)
+      ? jeShopCond
+        ? db
+            .select({
+              accountId: journalEntryLines.accountId,
+              inflowPaisa: sqlCastInt(sql`coalesce(sum(${journalEntryLines.debitPaisa}), 0)`),
+              outflowPaisa: sqlCastInt(sql`coalesce(sum(${journalEntryLines.creditPaisa}), 0)`),
+            })
+            .from(journalEntryLines)
+            .innerJoin(journalEntries, eq(journalEntryLines.journalEntryId, journalEntries.id))
+            .where(and(inArray(journalEntryLines.accountId, cashAccountIds), jeShopCond))
+            .groupBy(journalEntryLines.accountId)
+        : db
+            .select({
+              accountId: journalEntryLines.accountId,
+              inflowPaisa: sqlCastInt(sql`coalesce(sum(${journalEntryLines.debitPaisa}), 0)`),
+              outflowPaisa: sqlCastInt(sql`coalesce(sum(${journalEntryLines.creditPaisa}), 0)`),
+            })
+            .from(journalEntryLines)
+            .where(inArray(journalEntryLines.accountId, cashAccountIds))
+            .groupBy(journalEntryLines.accountId)
       : Promise.resolve([]),
     db
       .select({
         id: cashAccountMovements.id,
+        shopId: cashAccountMovements.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         movementNumber: cashAccountMovements.movementNumber,
         accountId: cashAccountMovements.accountId,
         counterAccountId: cashAccountMovements.counterAccountId,
@@ -1475,13 +1600,18 @@ export async function getCashBankOverview() {
         createdAt: cashAccountMovements.createdAt,
       })
       .from(cashAccountMovements)
+      .leftJoin(shops, eq(cashAccountMovements.shopId, shops.id))
       .leftJoin(users, eq(cashAccountMovements.createdBy, users.id))
+      .where(movShopCond)
       .orderBy(desc(cashAccountMovements.movementDate), desc(cashAccountMovements.id))
       .limit(40),
     cashAccountIds.length > 0
       ? db
           .select({
             lineId: journalEntryLines.id,
+            shopId: journalEntries.shopId,
+            shopCode: shops.code,
+            shopName: shops.name,
             accountCode: journalEntryLines.accountCodeSnapshot,
             accountName: journalEntryLines.accountNameSnapshot,
             debitPaisa: journalEntryLines.debitPaisa,
@@ -1496,7 +1626,12 @@ export async function getCashBankOverview() {
           })
           .from(journalEntryLines)
           .innerJoin(journalEntries, eq(journalEntryLines.journalEntryId, journalEntries.id))
-          .where(inArray(journalEntryLines.accountId, cashAccountIds))
+          .leftJoin(shops, eq(journalEntries.shopId, shops.id))
+          .where(
+            jeShopCond
+              ? and(inArray(journalEntryLines.accountId, cashAccountIds), jeShopCond)
+              : inArray(journalEntryLines.accountId, cashAccountIds)
+          )
           .orderBy(desc(journalEntries.entryDate), desc(journalEntryLines.id))
           .limit(60)
       : Promise.resolve([]),
@@ -1536,8 +1671,9 @@ export async function getCashBankOverview() {
 }
 
 export async function recordCashBankMovement(
-  actor: { id: number; role: string },
+  actor: { id: number; role: string; shopId?: number | null },
   input: {
+    shopId?: number | null;
     movementType:
       | 'opening_balance'
       | 'owner_capital'
@@ -1556,6 +1692,16 @@ export async function recordCashBankMovement(
   },
   ipAddress?: string | null
 ) {
+  const targetShopId = input.shopId ?? actor.shopId ?? null;
+  if (!targetShopId || targetShopId <= 0) {
+    return {
+      ok: false as const,
+      status: 400,
+      code: 'SHOP_REQUIRED_FOR_WRITE',
+      error: 'Please select a specific active shop before recording a cash movement.',
+    };
+  }
+
   const db = getRuntimeDb();
   const { cashAccountMovements, chartOfAccounts } = getRuntimeTables();
 
@@ -1566,6 +1712,14 @@ export async function recordCashBankMovement(
       .where(eq(cashAccountMovements.idempotencyKey, input.idempotencyKey))
       .limit(1);
     if (existing.length > 0) {
+      if (Number(existing[0].shopId) !== targetShopId) {
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'CROSS_SHOP_ACCESS_DENIED',
+          error: 'Idempotency key belongs to another shop.',
+        };
+      }
       return { ok: true as const, status: 200 as const, movement: existing[0], deduplicated: true };
     }
   }
@@ -1590,8 +1744,10 @@ export async function recordCashBankMovement(
     }
   }
 
-  return runInRuntimeTransaction(async (tx) => {
-    await ensureAccountingDefaults(tx);
+  try {
+    return await runInRuntimeTransaction(async (tx) => {
+      await assertShopActiveForWrite(tx, targetShopId, actor);
+      await ensureAccountingDefaults(tx);
 
     if (input.idempotencyKey) {
       const existingTx = await tx
@@ -1672,11 +1828,18 @@ export async function recordCashBankMovement(
     }
 
     const counterAcc = byCode.get(counterCode)!;
-    const movementNumber = await nextSequenceCode(tx, 'CASH', 'cash_account_movements', 'movement_number');
+    const movementNumber = await nextSequenceCode(
+      tx,
+      'CASH',
+      'cash_account_movements',
+      'movement_number',
+      { shopId: targetShopId }
+    );
 
     const [movement] = await tx
       .insert(cashAccountMovements)
       .values({
+        shopId: targetShopId,
         movementNumber,
         accountId: sourceAcc.id,
         counterAccountId: counterAcc.id,
@@ -1693,6 +1856,7 @@ export async function recordCashBankMovement(
       .returning();
 
     const jeRes = await postJournalEntryInTx(tx, {
+      shopId: targetShopId,
       entryDate: movementDate,
       description: `${input.movementType.replace(/_/g, ' ')} (${movementNumber}): ${input.reason.trim()}`,
       sourceType: jeSourceType,
@@ -1712,6 +1876,7 @@ export async function recordCashBankMovement(
 
     await writeAuditLog(
       {
+        shopId: targetShopId,
         userId: actor.id,
         userRole: actor.role,
         action: 'CASH_MOVEMENT_RECORDED',
@@ -1734,20 +1899,32 @@ export async function recordCashBankMovement(
 
     return { ok: true as const, status: 201 as const, movement: updatedMovement, deduplicated: false };
   });
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
+    throw err;
+  }
 }
 
 // =============================================================================
 // RECEIVABLES & PAYABLES REPORTS
 // =============================================================================
 
-export async function getCustomerReceivablesReport() {
+export async function getCustomerReceivablesReport(scope?: AccountingShopScope) {
   const db = getRuntimeDb();
-  const { customers, payments } = getRuntimeTables();
+  const { customers, payments, shops } = getRuntimeTables();
+  const rawOrderShopClause = buildRawShopClause('o.shop_id', scope, 'AND');
+  const payShopCond = buildShopSqlCondition(payments.shopId, scope);
+
   const unpaidOrdersRows = await executeRawRows<Record<string, unknown>>(
     db,
     sql`
     SELECT
       o.id AS order_id,
+      o.shop_id,
+      s.code AS shop_code,
+      s.name AS shop_name,
       o.order_number,
       o.invoice_number,
       o.customer_id,
@@ -1761,6 +1938,7 @@ export async function getCustomerReceivablesReport() {
       o.payment_status,
       o.sold_at
     FROM orders o
+    LEFT JOIN shops s ON s.id = o.shop_id
     INNER JOIN customers c ON c.id = o.customer_id
     INNER JOIN users u ON u.id = o.seller_id
     LEFT JOIN (
@@ -1770,6 +1948,7 @@ export async function getCustomerReceivablesReport() {
       GROUP BY order_id
     ) rf ON rf.order_id = o.id
     WHERE o.order_status = 'completed'
+      ${rawOrderShopClause}
     ORDER BY o.sold_at DESC
   `
   );
@@ -1777,6 +1956,9 @@ export async function getCustomerReceivablesReport() {
   const nowMs = Date.now();
   const rows: Array<{
     orderId: number;
+    shopId: number;
+    shopCode: string | null;
+    shopName: string | null;
     orderNumber: string;
     invoiceNumber: string;
     customerId: number;
@@ -1832,6 +2014,9 @@ export async function getCustomerReceivablesReport() {
 
     rows.push({
       orderId: Number(raw.order_id),
+      shopId: Number(raw.shop_id || 0),
+      shopCode: raw.shop_code ? String(raw.shop_code) : null,
+      shopName: raw.shop_name ? String(raw.shop_name) : null,
       orderNumber: String(raw.order_number),
       invoiceNumber: String(raw.invoice_number),
       customerId: custId,
@@ -1861,9 +2046,13 @@ export async function getCustomerReceivablesReport() {
     byCustomer.set(custId, cur);
   }
 
+  const payTypeCond = inArray(payments.transactionType, ['sale_payment', 'partial_payment']);
   const recentCollections = await db
     .select({
       id: payments.id,
+      shopId: payments.shopId,
+      shopCode: shops.code,
+      shopName: shops.name,
       paymentNumber: payments.paymentNumber,
       orderId: payments.orderId,
       customerName: customers.name,
@@ -1873,8 +2062,9 @@ export async function getCustomerReceivablesReport() {
       receivedAt: payments.receivedAt,
     })
     .from(payments)
+    .leftJoin(shops, eq(payments.shopId, shops.id))
     .leftJoin(customers, eq(payments.customerId, customers.id))
-    .where(inArray(payments.transactionType, ['sale_payment', 'partial_payment']))
+    .where(payShopCond ? and(payTypeCond, payShopCond) : payTypeCond)
     .orderBy(desc(payments.receivedAt))
     .limit(25);
 
@@ -1891,13 +2081,19 @@ export async function getCustomerReceivablesReport() {
   };
 }
 
-export async function getSupplierPayablesReport() {
+export async function getSupplierPayablesReport(scope?: AccountingShopScope) {
   const db = getRuntimeDb();
-  const { purchasePayments, stockPurchases, suppliers } = getRuntimeTables();
+  const { purchasePayments, shops, stockPurchases, suppliers } = getRuntimeTables();
+  const purShopCond = buildShopSqlCondition(stockPurchases.shopId, scope);
+  const ppShopCond = buildShopSqlCondition(purchasePayments.shopId, scope);
+
   const [purchaseRows, recentPayments, supplierRows] = await Promise.all([
     db
       .select({
         id: stockPurchases.id,
+        shopId: stockPurchases.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         purchaseNumber: stockPurchases.purchaseNumber,
         supplierId: stockPurchases.supplierId,
         supplierName: stockPurchases.supplierName,
@@ -1910,11 +2106,19 @@ export async function getSupplierPayablesReport() {
         paymentStatus: stockPurchases.paymentStatus,
       })
       .from(stockPurchases)
-      .where(eq(stockPurchases.purchaseStatus, 'received'))
+      .leftJoin(shops, eq(stockPurchases.shopId, shops.id))
+      .where(
+        purShopCond
+          ? and(eq(stockPurchases.purchaseStatus, 'received'), purShopCond)
+          : eq(stockPurchases.purchaseStatus, 'received')
+      )
       .orderBy(desc(stockPurchases.purchaseDate)),
     db
       .select({
         id: purchasePayments.id,
+        shopId: purchasePayments.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         paymentNumber: purchasePayments.paymentNumber,
         purchaseId: purchasePayments.purchaseId,
         purchaseNumber: stockPurchases.purchaseNumber,
@@ -1927,6 +2131,8 @@ export async function getSupplierPayablesReport() {
       })
       .from(purchasePayments)
       .innerJoin(stockPurchases, eq(purchasePayments.purchaseId, stockPurchases.id))
+      .leftJoin(shops, eq(purchasePayments.shopId, shops.id))
+      .where(ppShopCond)
       .orderBy(desc(purchasePayments.paidAt))
       .limit(30),
     db.select().from(suppliers),
@@ -1952,6 +2158,9 @@ export async function getSupplierPayablesReport() {
   const nowMs = Date.now();
   const unpaidPurchases: Array<{
     id: number;
+    shopId: number;
+    shopCode: string | null;
+    shopName: string | null;
     purchaseNumber: string;
     supplierId: number | null;
     supplierName: string;
@@ -1995,6 +2204,9 @@ export async function getSupplierPayablesReport() {
       const ageDays = Math.max(0, Math.floor((nowMs - pDate.getTime()) / 86_400_000));
       unpaidPurchases.push({
         id: p.id,
+        shopId: p.shopId,
+        shopCode: p.shopCode ?? null,
+        shopName: p.shopName ?? null,
         purchaseNumber: p.purchaseNumber,
         supplierId: p.supplierId,
         supplierName: sName,
@@ -2031,6 +2243,8 @@ export async function getFinancialProfitAndLoss(params: {
   preset: string;
   start?: string;
   end?: string;
+  shopId?: number | null;
+  shopIds?: number[] | null;
 }) {
   await ensureAccountingDefaults();
   const db = getRuntimeDb();
@@ -2046,6 +2260,12 @@ export async function getFinancialProfitAndLoss(params: {
     stockPurchases,
   } = getRuntimeTables();
   const bounds = getDateRangeBounds(params.preset, params.start, params.end);
+
+  const ordShopCond = buildShopSqlCondition(orders.shopId, params);
+  const retShopCond = buildShopSqlCondition(returns.shopId, params);
+  const expShopCond = buildShopSqlCondition(expenses.shopId, params);
+  const movShopCond = buildShopSqlCondition(inventoryMovements.shopId, params);
+  const purShopCond = buildShopSqlCondition(stockPurchases.shopId, params);
 
   const [
     orderAggRows,
@@ -2068,7 +2288,8 @@ export async function getFinancialProfitAndLoss(params: {
         and(
           eq(orders.orderStatus, 'completed'),
           gte(orders.soldAt, bounds.start),
-          lte(orders.soldAt, bounds.end)
+          lte(orders.soldAt, bounds.end),
+          ...(ordShopCond ? [ordShopCond] : [])
         )
       ),
     db
@@ -2081,7 +2302,8 @@ export async function getFinancialProfitAndLoss(params: {
         and(
           eq(orders.orderStatus, 'completed'),
           gte(orders.soldAt, bounds.start),
-          lte(orders.soldAt, bounds.end)
+          lte(orders.soldAt, bounds.end),
+          ...(ordShopCond ? [ordShopCond] : [])
         )
       ),
     db
@@ -2095,7 +2317,8 @@ export async function getFinancialProfitAndLoss(params: {
         and(
           eq(orders.orderStatus, 'completed'),
           gte(returns.createdAt, bounds.start),
-          lte(returns.createdAt, bounds.end)
+          lte(returns.createdAt, bounds.end),
+          ...(retShopCond ? [retShopCond] : [])
         )
       ),
     db
@@ -2114,7 +2337,8 @@ export async function getFinancialProfitAndLoss(params: {
         and(
           eq(orders.orderStatus, 'completed'),
           gte(returns.createdAt, bounds.start),
-          lte(returns.createdAt, bounds.end)
+          lte(returns.createdAt, bounds.end),
+          ...(retShopCond ? [retShopCond] : [])
         )
       ),
     // Strictly posted operating expenses (excludes drafts and reversed expenses)
@@ -2134,7 +2358,8 @@ export async function getFinancialProfitAndLoss(params: {
         and(
           eq(expenses.status, 'posted'),
           gte(expenses.expenseDate, bounds.start),
-          lte(expenses.expenseDate, bounds.end)
+          lte(expenses.expenseDate, bounds.end),
+          ...(expShopCond ? [expShopCond] : [])
         )
       )
       .groupBy(expenses.categoryId, sql`coalesce(${expenseCategories.name}, ${expenses.category})`, sql`coalesce(${chartOfAccounts.code}, '5990')`),
@@ -2149,7 +2374,13 @@ export async function getFinancialProfitAndLoss(params: {
         ),
       })
       .from(inventoryMovements)
-      .where(and(gte(inventoryMovements.createdAt, bounds.start), lte(inventoryMovements.createdAt, bounds.end))),
+      .where(
+        and(
+          gte(inventoryMovements.createdAt, bounds.start),
+          lte(inventoryMovements.createdAt, bounds.end),
+          ...(movShopCond ? [movShopCond] : [])
+        )
+      ),
     // Inventory asset acquisitions (shown separately as asset purchase, NOT operating expense)
     db
       .select({
@@ -2161,7 +2392,8 @@ export async function getFinancialProfitAndLoss(params: {
         and(
           eq(stockPurchases.purchaseStatus, 'received'),
           gte(stockPurchases.receivedAt, bounds.start),
-          lte(stockPurchases.receivedAt, bounds.end)
+          lte(stockPurchases.receivedAt, bounds.end),
+          ...(purShopCond ? [purShopCond] : [])
         )
       ),
   ]);
@@ -2256,6 +2488,8 @@ export async function getCashFlowReport(
     preset: string;
     start?: string;
     end?: string;
+    shopId?: number | null;
+    shopIds?: number[] | null;
   },
   options?: { includeEndingBalance?: boolean }
 ) {
@@ -2273,6 +2507,13 @@ export async function getCashFlowReport(
   } = getRuntimeTables();
   const bounds = getDateRangeBounds(params.preset, params.start, params.end);
   const includeEndingBalance = options?.includeEndingBalance !== false;
+
+  const payShopCond = buildShopSqlCondition(payments.shopId, params);
+  const rfdShopCond = buildShopSqlCondition(refunds.shopId, params);
+  const ppShopCond = buildShopSqlCondition(purchasePayments.shopId, params);
+  const epShopCond = buildShopSqlCondition(expensePayments.shopId, params);
+  const cmShopCond = buildShopSqlCondition(cashAccountMovements.shopId, params);
+  const jeShopCond = buildShopSqlCondition(journalEntries.shopId, params);
 
   const [orderPayRows, refundOutRows, purchasePayRows, expensePayRows, cashMovRows, cashAccounts] =
     await Promise.all([
@@ -2293,7 +2534,8 @@ export async function getCashFlowReport(
               'partial_payment',
               'payment_reversal',
               'adjustment',
-            ])
+            ]),
+            ...(payShopCond ? [payShopCond] : [])
           )
         )
         .groupBy(payments.paymentMethod, payments.transactionType, payments.entryType),
@@ -2307,7 +2549,8 @@ export async function getCashFlowReport(
           and(
             gte(refunds.refundedAt, bounds.start),
             lte(refunds.refundedAt, bounds.end),
-            sql`${refunds.refundMethod} NOT IN ('store_credit', 'balance_adjustment')`
+            sql`${refunds.refundMethod} NOT IN ('store_credit', 'balance_adjustment')`,
+            ...(rfdShopCond ? [rfdShopCond] : [])
           )
         )
         .groupBy(refunds.refundMethod),
@@ -2323,7 +2566,13 @@ export async function getCashFlowReport(
           ),
         })
         .from(purchasePayments)
-        .where(and(gte(purchasePayments.paidAt, bounds.start), lte(purchasePayments.paidAt, bounds.end)))
+        .where(
+          and(
+            gte(purchasePayments.paidAt, bounds.start),
+            lte(purchasePayments.paidAt, bounds.end),
+            ...(ppShopCond ? [ppShopCond] : [])
+          )
+        )
         .groupBy(purchasePayments.paymentMethod),
       db
         .select({
@@ -2333,7 +2582,13 @@ export async function getCashFlowReport(
           amountPaisa: sqlCastInt(sql`coalesce(sum(${expensePayments.amountPaisa}), 0)`),
         })
         .from(expensePayments)
-        .where(and(gte(expensePayments.paidAt, bounds.start), lte(expensePayments.paidAt, bounds.end)))
+        .where(
+          and(
+            gte(expensePayments.paidAt, bounds.start),
+            lte(expensePayments.paidAt, bounds.end),
+            ...(epShopCond ? [epShopCond] : [])
+          )
+        )
         .groupBy(expensePayments.accountId, expensePayments.paymentMethod, expensePayments.entryType),
       db
         .select({
@@ -2347,7 +2602,8 @@ export async function getCashFlowReport(
         .where(
           and(
             gte(cashAccountMovements.movementDate, bounds.start),
-            lte(cashAccountMovements.movementDate, bounds.end)
+            lte(cashAccountMovements.movementDate, bounds.end),
+            ...(cmShopCond ? [cmShopCond] : [])
           )
         )
         .groupBy(
@@ -2463,7 +2719,13 @@ export async function getCashFlowReport(
           })
           .from(journalEntryLines)
           .innerJoin(journalEntries, eq(journalEntryLines.journalEntryId, journalEntries.id))
-          .where(and(inArray(journalEntryLines.accountId, cashIds), lte(journalEntries.entryDate, bounds.end)))
+          .where(
+            and(
+              inArray(journalEntryLines.accountId, cashIds),
+              lte(journalEntries.entryDate, bounds.end),
+              ...(jeShopCond ? [jeShopCond] : [])
+            )
+          )
           .groupBy(journalEntryLines.accountId)
       : [];
 
@@ -2511,6 +2773,8 @@ export async function getAccountingOverviewSummary(params: {
   start?: string;
   end?: string;
   granularity: 'daily' | 'weekly' | 'monthly';
+  shopId?: number | null;
+  shopIds?: number[] | null;
 }) {
   await ensureAccountingDefaults();
   const db = getRuntimeDb();
@@ -2528,6 +2792,14 @@ export async function getAccountingOverviewSummary(params: {
     stockPurchases,
   } = getRuntimeTables();
   const bounds = getDateRangeBounds(params.preset, params.start, params.end);
+
+  const ordShopCond = buildShopSqlCondition(orders.shopId, params);
+  const retShopCond = buildShopSqlCondition(returns.shopId, params);
+  const expShopCond = buildShopSqlCondition(expenses.shopId, params);
+  const purShopCond = buildShopSqlCondition(stockPurchases.shopId, params);
+  const prodShopCond = buildShopSqlCondition(products.shopId, params);
+  const jeShopCond = buildShopSqlCondition(journalEntries.shopId, params);
+  const rawOrdShopClause = buildRawShopClause('o.shop_id', params, 'AND');
 
   const netOrdSql = sqlGreatestZero(sql`o.grand_total_paisa - o.returned_amount_paisa`);
   const effPaidSql = sqlGreatestZero(sql`o.paid_amount_paisa - coalesce(rf.refunded_out_paisa, 0)`);
@@ -2549,7 +2821,8 @@ export async function getAccountingOverviewSummary(params: {
     cashFlow,
     receivablesAggRows,
     payablesAggRows,
-    cashAccountAggRows,
+    cashBaseAccounts,
+    cashAccountLineTotals,
     invValRows,
     jeStats,
     unpaidExpRes,
@@ -2561,7 +2834,7 @@ export async function getAccountingOverviewSummary(params: {
   ] = await Promise.all([
     getFinancialProfitAndLoss(params),
     getCashFlowReport(params, { includeEndingBalance: false }),
-    // Targeted SQL scalar aggregate for customer receivables (avoids full historical order/collection lists)
+    // Targeted SQL scalar aggregate for customer receivables
     executeRawRows<{ total_receivables_paisa: number | string }>(
       db,
       sql`
@@ -2575,9 +2848,10 @@ export async function getAccountingOverviewSummary(params: {
         GROUP BY order_id
       ) rf ON rf.order_id = o.id
       WHERE o.order_status = 'completed'
+        ${rawOrdShopClause}
     `
     ),
-    // Targeted SQL scalar aggregate for supplier payables (avoids full purchase & supplier tables)
+    // Targeted SQL scalar aggregate for supplier payables
     db
       .select({
         totalPayablesPaisa: sqlCastInt(
@@ -2585,21 +2859,42 @@ export async function getAccountingOverviewSummary(params: {
         ),
       })
       .from(stockPurchases)
-      .where(eq(stockPurchases.purchaseStatus, 'received')),
-    // Targeted SQL aggregate for cash & bank account balances (avoids fetching unused movement/ledger lists)
+      .where(
+        purShopCond
+          ? and(eq(stockPurchases.purchaseStatus, 'received'), purShopCond)
+          : eq(stockPurchases.purchaseStatus, 'received')
+      ),
     db
       .select({
         id: chartOfAccounts.id,
         code: chartOfAccounts.code,
         name: chartOfAccounts.name,
-        inflowPaisa: sqlCastInt(sql`coalesce(sum(${journalEntryLines.debitPaisa}), 0)`),
-        outflowPaisa: sqlCastInt(sql`coalesce(sum(${journalEntryLines.creditPaisa}), 0)`),
       })
       .from(chartOfAccounts)
-      .leftJoin(journalEntryLines, eq(chartOfAccounts.id, journalEntryLines.accountId))
       .where(inArray(chartOfAccounts.code, ['1000', '1010', '1020']))
-      .groupBy(chartOfAccounts.id, chartOfAccounts.code, chartOfAccounts.name)
       .orderBy(asc(chartOfAccounts.code)),
+    jeShopCond
+      ? db
+          .select({
+            accountId: journalEntryLines.accountId,
+            inflowPaisa: sqlCastInt(sql`coalesce(sum(${journalEntryLines.debitPaisa}), 0)`),
+            outflowPaisa: sqlCastInt(sql`coalesce(sum(${journalEntryLines.creditPaisa}), 0)`),
+          })
+          .from(journalEntryLines)
+          .innerJoin(journalEntries, eq(journalEntryLines.journalEntryId, journalEntries.id))
+          .innerJoin(chartOfAccounts, eq(journalEntryLines.accountId, chartOfAccounts.id))
+          .where(and(inArray(chartOfAccounts.code, ['1000', '1010', '1020']), jeShopCond))
+          .groupBy(journalEntryLines.accountId)
+      : db
+          .select({
+            accountId: journalEntryLines.accountId,
+            inflowPaisa: sqlCastInt(sql`coalesce(sum(${journalEntryLines.debitPaisa}), 0)`),
+            outflowPaisa: sqlCastInt(sql`coalesce(sum(${journalEntryLines.creditPaisa}), 0)`),
+          })
+          .from(journalEntryLines)
+          .innerJoin(chartOfAccounts, eq(journalEntryLines.accountId, chartOfAccounts.id))
+          .where(inArray(chartOfAccounts.code, ['1000', '1010', '1020']))
+          .groupBy(journalEntryLines.accountId),
     db
       .select({
         activeProducts: sqlCountAllInt(),
@@ -2613,20 +2908,27 @@ export async function getAccountingOverviewSummary(params: {
       })
       .from(products)
       .leftJoin(inventoryBalances, eq(products.id, inventoryBalances.productId))
-      .where(eq(products.status, 'active')),
+      .where(prodShopCond ? and(eq(products.status, 'active'), prodShopCond) : eq(products.status, 'active')),
     db
       .select({
         totalEntries: sqlCountAllInt(),
         unbalancedCount: sqlCountFilterInt(sql`${journalEntries.totalDebitPaisa} != ${journalEntries.totalCreditPaisa}`),
       })
-      .from(journalEntries),
+      .from(journalEntries)
+      .where(jeShopCond),
     db
       .select({
         unpaidCount: sqlCountAllInt(),
         unpaidPaisa: sqlCastInt(sql`coalesce(sum(${sqlGreatestZero(sql`${expenses.amountPaisa} - ${expenses.paidAmountPaisa}`)}), 0)`),
       })
       .from(expenses)
-      .where(and(eq(expenses.status, 'posted'), inArray(expenses.paidStatus, ['unpaid', 'partial']))),
+      .where(
+        and(
+          eq(expenses.status, 'posted'),
+          inArray(expenses.paidStatus, ['unpaid', 'partial']),
+          ...(expShopCond ? [expShopCond] : [])
+        )
+      ),
     db
       .select({
         bucket: oBucket,
@@ -2637,7 +2939,8 @@ export async function getAccountingOverviewSummary(params: {
         and(
           eq(orders.orderStatus, 'completed'),
           gte(orders.soldAt, bounds.start),
-          lte(orders.soldAt, bounds.end)
+          lte(orders.soldAt, bounds.end),
+          ...(ordShopCond ? [ordShopCond] : [])
         )
       )
       .groupBy(oBucket),
@@ -2652,7 +2955,8 @@ export async function getAccountingOverviewSummary(params: {
         and(
           eq(orders.orderStatus, 'completed'),
           gte(orders.soldAt, bounds.start),
-          lte(orders.soldAt, bounds.end)
+          lte(orders.soldAt, bounds.end),
+          ...(ordShopCond ? [ordShopCond] : [])
         )
       )
       .groupBy(oBucket),
@@ -2667,7 +2971,8 @@ export async function getAccountingOverviewSummary(params: {
         and(
           eq(orders.orderStatus, 'completed'),
           gte(returns.createdAt, bounds.start),
-          lte(returns.createdAt, bounds.end)
+          lte(returns.createdAt, bounds.end),
+          ...(retShopCond ? [retShopCond] : [])
         )
       )
       .groupBy(rBucket),
@@ -2685,7 +2990,8 @@ export async function getAccountingOverviewSummary(params: {
         and(
           eq(orders.orderStatus, 'completed'),
           gte(returns.createdAt, bounds.start),
-          lte(returns.createdAt, bounds.end)
+          lte(returns.createdAt, bounds.end),
+          ...(retShopCond ? [retShopCond] : [])
         )
       )
       .groupBy(rBucket),
@@ -2699,15 +3005,18 @@ export async function getAccountingOverviewSummary(params: {
         and(
           eq(expenses.status, 'posted'),
           gte(expenses.expenseDate, bounds.start),
-          lte(expenses.expenseDate, bounds.end)
+          lte(expenses.expenseDate, bounds.end),
+          ...(expShopCond ? [expShopCond] : [])
         )
       )
       .groupBy(eBucket),
   ]);
 
-  const cashAccounts = cashAccountAggRows.map((a) => {
-    const inflowPaisa = Number(a.inflowPaisa || 0);
-    const outflowPaisa = Number(a.outflowPaisa || 0);
+  const cashTotalMap = new Map(cashAccountLineTotals.map((r) => [r.accountId, r]));
+  const cashAccounts = cashBaseAccounts.map((a) => {
+    const agg = cashTotalMap.get(a.id);
+    const inflowPaisa = Number(agg?.inflowPaisa || 0);
+    const outflowPaisa = Number(agg?.outflowPaisa || 0);
     return {
       id: a.id,
       code: a.code,
@@ -2843,6 +3152,7 @@ export async function runHistoricalAccountingBackfill(
     const movements = await tx
       .select({
         id: inventoryMovements.id,
+        shopId: inventoryMovements.shopId,
         productId: inventoryMovements.productId,
         productName: products.name,
         sku: products.sku,
@@ -2860,6 +3170,7 @@ export async function runHistoricalAccountingBackfill(
     for (const m of movements) {
       if (m.movementType === 'opening_stock' && m.totalCostPaisa > 0) {
         const res = await postOpeningStockJournalInTx(tx, {
+          shopId: m.shopId,
           movementId: m.id,
           productId: m.productId,
           productName: m.productName,
@@ -2883,6 +3194,7 @@ export async function runHistoricalAccountingBackfill(
         m.quantityChange !== 0
       ) {
         const res = await postInventoryAdjustmentJournalInTx(tx, {
+          shopId: m.shopId,
           movementId: m.id,
           productName: m.productName,
           sku: m.sku,
@@ -2907,6 +3219,7 @@ export async function runHistoricalAccountingBackfill(
     const purById = new Map(recPurchases.map((p) => [p.id, p]));
     for (const p of recPurchases) {
       const res = await postPurchaseReceivedJournalInTx(tx, {
+        shopId: p.shopId,
         purchaseId: p.id,
         purchaseNumber: p.purchaseNumber,
         supplierName: p.supplierName,
@@ -2922,6 +3235,7 @@ export async function runHistoricalAccountingBackfill(
       const p = purById.get(pp.purchaseId);
       if (!p) continue;
       const res = await postPurchasePaymentJournalInTx(tx, {
+        shopId: pp.shopId ?? p.shopId,
         purchasePaymentId: pp.id,
         paymentNumber: pp.paymentNumber,
         purchaseNumber: p.purchaseNumber,
@@ -2982,6 +3296,7 @@ export async function runHistoricalAccountingBackfill(
     for (const ord of allOrders) {
       const orderCogs = cogsByOrder.get(ord.id) || 0;
       const saleRes = await postOrderSaleJournalInTx(tx, {
+        shopId: ord.shopId,
         orderId: ord.id,
         orderNumber: ord.orderNumber,
         invoiceNumber: ord.invoiceNumber,
@@ -3021,6 +3336,7 @@ export async function runHistoricalAccountingBackfill(
         if (ev.kind === 'pay') {
           const p = ev.row;
           const res = await postOrderPaymentJournalInTx(tx, {
+            shopId: p.shopId ?? ord.shopId,
             paymentId: p.id,
             paymentNumber: p.paymentNumber,
             orderId: ord.id,
@@ -3046,6 +3362,7 @@ export async function runHistoricalAccountingBackfill(
           const unpaidBefore = Math.max(0, netOrderBefore - effectivePaidBefore);
 
           const res = await postReturnJournalInTx(tx, {
+            shopId: r.shopId ?? ord.shopId,
             returnId: r.id,
             returnNumber: r.returnNumber,
             invoiceNumber: r.invoiceNumber,
@@ -3065,6 +3382,7 @@ export async function runHistoricalAccountingBackfill(
           const overpaidBefore = Math.max(0, effectivePaidBefore - netOrder);
 
           const res = await postRefundJournalInTx(tx, {
+            shopId: rf.shopId ?? ord.shopId,
             refundId: rf.id,
             refundNumber: rf.refundNumber,
             returnNumber: ret?.returnNumber || `RET-${rf.returnId}`,
@@ -3084,6 +3402,7 @@ export async function runHistoricalAccountingBackfill(
 
       if (ord.orderStatus === 'cancelled') {
         const cancelRes = await postOrderCancellationJournalInTx(tx, {
+          shopId: ord.shopId,
           orderId: ord.id,
           orderNumber: ord.orderNumber,
           invoiceNumber: ord.invoiceNumber,
@@ -3111,6 +3430,7 @@ export async function runHistoricalAccountingBackfill(
       const expAcc = (exp.accountId && accById.get(exp.accountId)) || accByCode.get('5990')!;
 
       const jePosted = await postJournalEntryInTx(tx, {
+        shopId: exp.shopId,
         entryDate: toDateValue(exp.expenseDate),
         description: `Operating expense ${exp.expenseNumber}: ${exp.description}`,
         sourceType: 'expense',
@@ -3135,10 +3455,13 @@ export async function runHistoricalAccountingBackfill(
       if (existingExpPays.length === 0 && exp.paidAmountPaisa > 0) {
           const payCashCode = resolvePaymentCashAccountCode(exp.paymentMethod);
           const cashAcc = accByCode.get(payCashCode)!;
-          const payNum = await nextSequenceCode(tx, 'EPAY', 'expense_payments', 'payment_number');
+          const payNum = await nextSequenceCode(tx, 'EPAY', 'expense_payments', 'payment_number', {
+            shopId: exp.shopId,
+          });
           const [epRow] = await tx
             .insert(expensePayments)
             .values({
+              shopId: exp.shopId,
               paymentNumber: payNum,
               expenseId: exp.id,
               amountPaisa: exp.paidAmountPaisa,
@@ -3153,6 +3476,7 @@ export async function runHistoricalAccountingBackfill(
             .returning();
 
           const epJe = await postJournalEntryInTx(tx, {
+            shopId: exp.shopId,
             entryDate: toDateValue(epRow.paidAt),
             description: `Expense payment ${epRow.paymentNumber} for ${exp.expenseNumber}`,
             sourceType: 'expense_payment',
@@ -3171,6 +3495,7 @@ export async function runHistoricalAccountingBackfill(
             const cashAcc = accById.get(epRow.accountId) || accByCode.get('1000')!;
             const isRev = epRow.entryType === 'reversal';
             const epJe = await postJournalEntryInTx(tx, {
+              shopId: epRow.shopId ?? exp.shopId,
               entryDate: toDateValue(epRow.paidAt),
               description: `${isRev ? 'Expense payment reversal' : 'Expense payment'} ${epRow.paymentNumber} for ${exp.expenseNumber}`,
               sourceType: 'expense_payment',
@@ -3194,6 +3519,7 @@ export async function runHistoricalAccountingBackfill(
 
       if (exp.status === 'reversed') {
         const revJe = await postJournalEntryInTx(tx, {
+          shopId: exp.shopId,
           entryDate: toDateValue(exp.reversedAt || exp.updatedAt),
           description: `Expense reversed ${exp.expenseNumber}: ${exp.reversalReason || 'Reversed'}`,
           sourceType: 'expense_reversal',
@@ -3230,10 +3556,21 @@ export async function runHistoricalAccountingBackfill(
   });
 }
 
-export async function getAccountingHealthReport() {
+export async function getAccountingHealthReport(scope?: AccountingShopScope) {
   await ensureAccountingDefaults();
   const db = getRuntimeDb();
   const { inventoryBalances, products } = getRuntimeTables();
+
+  const rawJeWhere = buildRawShopClause('je.shop_id', scope, 'WHERE');
+  const rawJeAnd = buildRawShopClause('je.shop_id', scope, 'AND');
+  const rawOrderAnd = buildRawShopClause('o.shop_id', scope, 'AND');
+  const rawPayAnd = buildRawShopClause('p.shop_id', scope, 'AND');
+  const rawRetAnd = buildRawShopClause('r.shop_id', scope, 'AND');
+  const rawRfdAnd = buildRawShopClause('rf.shop_id', scope, 'AND');
+  const rawPurAnd = buildRawShopClause('sp.shop_id', scope, 'AND');
+  const rawPpAnd = buildRawShopClause('pp.shop_id', scope, 'AND');
+  const rawExpAnd = buildRawShopClause('ex.shop_id', scope, 'AND');
+  const prodShopCond = buildShopSqlCondition(products.shopId, scope);
 
   const [
     unbalancedRows,
@@ -3263,6 +3600,7 @@ export async function getAccountingHealthReport() {
              CAST(coalesce(sum(jel.credit_paisa), 0) AS INTEGER) AS lines_credit
       FROM journal_entries je
       LEFT JOIN journal_entry_lines jel ON jel.journal_entry_id = je.id
+      ${rawJeWhere}
       GROUP BY je.id, je.entry_number, je.total_debit_paisa, je.total_credit_paisa
       HAVING je.total_debit_paisa != je.total_credit_paisa
           OR je.total_debit_paisa != coalesce(sum(jel.debit_paisa), 0)
@@ -3276,6 +3614,7 @@ export async function getAccountingHealthReport() {
       SELECT CAST(count(*) AS INTEGER) AS cnt
       FROM orders o
       WHERE (o.grand_total_paisa > 0 OR o.discount_paisa > 0)
+        ${rawOrderAnd}
         AND NOT EXISTS (
           SELECT 1 FROM journal_entries je
           WHERE je.source_type = 'order' AND je.source_id = CAST(o.id AS TEXT) AND je.source_event = 'sale_created'
@@ -3290,6 +3629,7 @@ export async function getAccountingHealthReport() {
       FROM payments p
       WHERE p.transaction_type IN ('sale_payment', 'partial_payment', 'payment_reversal', 'adjustment')
         AND p.amount_paisa > 0
+        ${rawPayAnd}
         AND NOT EXISTS (
           SELECT 1 FROM journal_entries je
           WHERE je.source_type = 'order_payment' AND je.source_id = CAST(p.id AS TEXT)
@@ -3303,6 +3643,7 @@ export async function getAccountingHealthReport() {
       SELECT CAST(count(*) AS INTEGER) AS cnt
       FROM returns r
       WHERE r.total_refund_paisa > 0
+        ${rawRetAnd}
         AND NOT EXISTS (
           SELECT 1 FROM journal_entries je
           WHERE je.source_type = 'return' AND je.source_id = CAST(r.id AS TEXT) AND je.source_event = 'return_created'
@@ -3317,6 +3658,7 @@ export async function getAccountingHealthReport() {
       FROM refunds rf
       WHERE rf.amount_paisa > 0
         AND rf.refund_method != 'balance_adjustment'
+        ${rawRfdAnd}
         AND NOT EXISTS (
           SELECT 1 FROM journal_entries je
           WHERE je.source_type = 'refund' AND je.source_id = CAST(rf.id AS TEXT) AND je.source_event = 'refund_recorded'
@@ -3330,6 +3672,7 @@ export async function getAccountingHealthReport() {
       SELECT CAST(count(*) AS INTEGER) AS cnt
       FROM stock_purchases sp
       WHERE sp.purchase_status = 'received' AND sp.total_amount_paisa > 0
+        ${rawPurAnd}
         AND NOT EXISTS (
           SELECT 1 FROM journal_entries je
           WHERE je.source_type = 'purchase' AND je.source_id = CAST(sp.id AS TEXT) AND je.source_event = 'purchase_received'
@@ -3343,6 +3686,7 @@ export async function getAccountingHealthReport() {
       SELECT CAST(count(*) AS INTEGER) AS cnt
       FROM purchase_payments pp
       WHERE pp.amount_paisa != 0
+        ${rawPpAnd}
         AND NOT EXISTS (
           SELECT 1 FROM journal_entries je
           WHERE je.source_type = 'purchase_payment' AND je.source_id = CAST(pp.id AS TEXT)
@@ -3356,6 +3700,7 @@ export async function getAccountingHealthReport() {
       SELECT CAST(count(*) AS INTEGER) AS cnt
       FROM expenses ex
       WHERE ex.status IN ('posted', 'reversed') AND ex.amount_paisa > 0
+        ${rawExpAnd}
         AND NOT EXISTS (
           SELECT 1 FROM journal_entries je
           WHERE je.source_type = 'expense' AND je.source_id = CAST(ex.id AS TEXT) AND je.source_event = 'expense_posted'
@@ -3366,9 +3711,10 @@ export async function getAccountingHealthReport() {
     executeRawRows(
       db,
       sql`
-      SELECT source_type, source_id, source_event, CAST(count(*) AS INTEGER) AS cnt
-      FROM journal_entries
-      GROUP BY source_type, source_id, source_event
+      SELECT je.source_type, je.source_id, je.source_event, CAST(count(*) AS INTEGER) AS cnt
+      FROM journal_entries je
+      ${rawJeWhere}
+      GROUP BY je.source_type, je.source_id, je.source_event
       HAVING count(*) > 1
     `
     ),
@@ -3379,6 +3725,7 @@ export async function getAccountingHealthReport() {
       SELECT CAST(count(*) AS INTEGER) AS cnt
       FROM returns r
       WHERE r.refunded_amount_paisa > r.total_refund_paisa
+        ${rawRetAnd}
     `
     ),
     // 11. Over-paid purchases check
@@ -3387,7 +3734,8 @@ export async function getAccountingHealthReport() {
       sql`
       SELECT CAST(count(*) AS INTEGER) AS cnt
       FROM stock_purchases sp
-      WHERE sp.paid_amount_paisa > sp.total_amount_paisa OR sp.paid_amount_paisa < 0
+      WHERE (sp.paid_amount_paisa > sp.total_amount_paisa OR sp.paid_amount_paisa < 0)
+        ${rawPurAnd}
     `
     ),
     // 12. Cash/bank accounts negative warning
@@ -3397,17 +3745,22 @@ export async function getAccountingHealthReport() {
       SELECT coa.code, coa.name,
              CAST((coalesce(sum(jel.debit_paisa), 0) - coalesce(sum(jel.credit_paisa), 0)) AS INTEGER) AS balance_paisa
       FROM chart_of_accounts coa
-      LEFT JOIN journal_entry_lines jel ON jel.account_id = coa.id
+      LEFT JOIN (
+        SELECT jel.account_id, jel.debit_paisa, jel.credit_paisa
+        FROM journal_entry_lines jel
+        INNER JOIN journal_entries je ON je.id = jel.journal_entry_id
+        WHERE 1=1 ${rawJeAnd}
+      ) jel ON jel.account_id = coa.id
       WHERE coa.code IN ('1000', '1010', '1020')
       GROUP BY coa.id, coa.code, coa.name
       HAVING (coalesce(sum(jel.debit_paisa), 0) - coalesce(sum(jel.credit_paisa), 0)) < 0
     `
     ),
     // 13. Inventory asset valuation vs ledger check
-    getFinancialProfitAndLoss({ preset: 'this_year' }),
-    getCustomerReceivablesReport(),
-    getSupplierPayablesReport(),
-    listChartOfAccounts(),
+    getFinancialProfitAndLoss({ preset: 'this_year', shopId: scope?.shopId, shopIds: scope?.shopIds }),
+    getCustomerReceivablesReport(scope),
+    getSupplierPayablesReport(scope),
+    listChartOfAccounts(scope),
     db
       .select({
         wacValuePaisa: sqlCastInt(
@@ -3416,7 +3769,7 @@ export async function getAccountingHealthReport() {
       })
       .from(products)
       .leftJoin(inventoryBalances, eq(products.id, inventoryBalances.productId))
-      .where(eq(products.status, 'active')),
+      .where(prodShopCond ? and(eq(products.status, 'active'), prodShopCond) : eq(products.status, 'active')),
   ]);
 
   const byCode = new Map(coaList.map((a) => [a.code, a]));

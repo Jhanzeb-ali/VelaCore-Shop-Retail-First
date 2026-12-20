@@ -10,6 +10,7 @@ import {
   inspectTursoCompleteSchema,
   provisionCleanTursoDatabase,
 } from '../src/db/sqlite-init.ts';
+import { SQLITE_EXPECTED_BUSINESS_INDEXES } from '../src/db/sqlite-ddl.ts';
 import {
   auditLogs,
   authRateLimits,
@@ -45,6 +46,8 @@ import {
   saleBatchAllocations,
   sessions,
   shopSettings,
+  shops,
+  SQLITE_BUSINESS_TABLE_NAMES,
   stockPurchaseBatchAllocations,
   stockPurchaseItems,
   stockPurchases,
@@ -110,12 +113,12 @@ describe('Turso / libSQL 48-Table Business Schema Integration (Phase C)', () => 
     assert.equal(ready.inspection.businessReady, true);
     assert.equal(ready.inspection.allReady, true);
     assert.equal(ready.inspection.totalFoundationTables, 4);
-    assert.equal(ready.inspection.totalBusinessTables, 48);
+    assert.equal(ready.inspection.totalBusinessTables, SQLITE_BUSINESS_TABLE_NAMES.length);
     assert.equal(ready.inspection.missingFoundationTables.length, 0);
     assert.equal(ready.inspection.missingBusinessTables.length, 0);
     assert.equal(ready.inspection.missingFoundationIndexes.length, 0);
     assert.equal(ready.inspection.missingBusinessIndexes.length, 0);
-    assert.equal(ready.inspection.existingBusinessIndexesCount, 173);
+    assert.equal(ready.inspection.existingBusinessIndexesCount, SQLITE_EXPECTED_BUSINESS_INDEXES.length);
 
     // Idempotent provisioning on empty initialized DB succeeds cleanly
     const cleanProvision = await provisionCleanTursoDatabase(ready.client);
@@ -224,7 +227,17 @@ describe('Turso / libSQL 48-Table Business Schema Integration (Phase C)', () => 
       assert.equal(remainingPrefs.length, 0);
 
       // 3. Unique constraints rejected
+      await completeDb.insert(shops).values({
+        id: 1,
+        code: 'SHP001',
+        name: 'Primary Shop',
+        normalizedName: 'primary shop',
+        address: 'Karachi',
+        status: 'active',
+        isPrimary: true,
+      });
       await completeDb.insert(categories).values({
+        shopId: 1,
         name: 'Beverages',
         normalizedName: 'beverages',
         slug: 'beverages',
@@ -232,6 +245,7 @@ describe('Turso / libSQL 48-Table Business Schema Integration (Phase C)', () => 
       await assert.rejects(
         () =>
           completeDb.insert(categories).values({
+            shopId: 1,
             name: 'Beverages Dup',
             normalizedName: 'beverages',
             slug: 'beverages-2',
@@ -300,10 +314,24 @@ describe('Turso / libSQL 48-Table Business Schema Integration (Phase C)', () => 
     try {
       const exactTimestamp = new Date('2026-12-07T08:15:30.456Z');
 
+      const [shop] = await completeDb
+        .insert(shops)
+        .values({
+          id: 1,
+          code: 'SHP001',
+          name: 'VelaCore Flagship',
+          normalizedName: 'velacore flagship',
+          address: 'Karachi, Pakistan',
+          status: 'active',
+          isPrimary: true,
+        })
+        .returning();
+
       // Settings with JSON defaults & custom array override
       const [settings] = await completeDb
         .insert(shopSettings)
         .values({
+          shopId: shop.id,
           shopName: 'VelaCore Flagship',
           paymentMethods: ['Cash', 'Bank Transfer', 'Mobile Wallet'],
           allowNegativeStock: false,
@@ -329,6 +357,7 @@ describe('Turso / libSQL 48-Table Business Schema Integration (Phase C)', () => 
       const [category] = await completeDb
         .insert(categories)
         .values({
+          shopId: shop.id,
           name: 'Tea & Coffee',
           normalizedName: 'tea & coffee',
           slug: 'tea-coffee',
@@ -338,6 +367,7 @@ describe('Turso / libSQL 48-Table Business Schema Integration (Phase C)', () => 
       const [supplier] = await completeDb
         .insert(suppliers)
         .values({
+          shopId: shop.id,
           supplierCode: 'SUP-001',
           name: 'Karachi Roasters',
           normalizedName: 'karachi roasters',
@@ -351,6 +381,7 @@ describe('Turso / libSQL 48-Table Business Schema Integration (Phase C)', () => 
       const [product] = await completeDb
         .insert(products)
         .values({
+          shopId: shop.id,
           sku: 'ESP-PRO-01',
           normalizedSku: 'esp-pro-01',
           name: 'Commercial Espresso Machine',
@@ -379,6 +410,7 @@ describe('Turso / libSQL 48-Table Business Schema Integration (Phase C)', () => 
       const [purchase] = await completeDb
         .insert(stockPurchases)
         .values({
+          shopId: shop.id,
           purchaseNumber: 'PUR-2026-0001',
           supplierId: supplier.id,
           purchaseDate: exactTimestamp,
@@ -405,6 +437,7 @@ describe('Turso / libSQL 48-Table Business Schema Integration (Phase C)', () => 
         .returning();
 
       await completeDb.insert(purchasePayments).values({
+        shopId: shop.id,
         paymentNumber: 'PPAY-2026-0001',
         purchaseId: purchase.id,
         amountPaisa: purchaseCostPaisa * 10,
@@ -416,6 +449,7 @@ describe('Turso / libSQL 48-Table Business Schema Integration (Phase C)', () => 
       const [batch] = await completeDb
         .insert(inventoryBatches)
         .values({
+          shopId: shop.id,
           batchNumber: 'BATCH-ESP-01',
           productId: product.id,
           purchaseId: purchase.id,
@@ -439,6 +473,7 @@ describe('Turso / libSQL 48-Table Business Schema Integration (Phase C)', () => 
       });
 
       await completeDb.insert(inventoryBalances).values({
+        shopId: shop.id,
         productId: product.id,
         quantityOnHand: 8,
         weightedAverageCostPaisa: purchaseCostPaisa,
@@ -446,6 +481,7 @@ describe('Turso / libSQL 48-Table Business Schema Integration (Phase C)', () => 
       });
 
       await completeDb.insert(inventoryMovements).values({
+        shopId: shop.id,
         productId: product.id,
         batchId: batch.id,
         batchNumberSnapshot: batch.batchNumber,
@@ -465,6 +501,7 @@ describe('Turso / libSQL 48-Table Business Schema Integration (Phase C)', () => 
       const [customer] = await completeDb
         .insert(customers)
         .values({
+          shopId: shop.id,
           customerCode: 'CUST-001',
           name: 'Cafe Clifton',
           phone: '03001234567',
@@ -485,6 +522,7 @@ describe('Turso / libSQL 48-Table Business Schema Integration (Phase C)', () => 
       const [order] = await completeDb
         .insert(orders)
         .values({
+          shopId: shop.id,
           orderNumber: 'ORD-2026-0001',
           invoiceNumber: 'INV-2026-0001',
           customerId: customer.id,
@@ -530,6 +568,7 @@ describe('Turso / libSQL 48-Table Business Schema Integration (Phase C)', () => 
       const [invoice] = await completeDb
         .insert(invoices)
         .values({
+          shopId: shop.id,
           invoiceNumber: order.invoiceNumber,
           orderId: order.id,
           orderNumberSnapshot: order.orderNumber,
@@ -553,6 +592,7 @@ describe('Turso / libSQL 48-Table Business Schema Integration (Phase C)', () => 
       const [payment] = await completeDb
         .insert(payments)
         .values({
+          shopId: shop.id,
           paymentNumber: 'PAY-2026-0001',
           referenceType: 'order',
           referenceId: order.id,
@@ -568,6 +608,7 @@ describe('Turso / libSQL 48-Table Business Schema Integration (Phase C)', () => 
         .returning();
 
       await completeDb.insert(paymentReceipts).values({
+        shopId: shop.id,
         receiptNumber: 'RCP-2026-0001',
         paymentId: payment.id,
         orderId: order.id,
@@ -589,6 +630,7 @@ describe('Turso / libSQL 48-Table Business Schema Integration (Phase C)', () => 
       const [ret] = await completeDb
         .insert(returns)
         .values({
+          shopId: shop.id,
           returnNumber: 'RET-2026-0001',
           orderId: order.id,
           invoiceNumber: order.invoiceNumber,
@@ -633,6 +675,7 @@ describe('Turso / libSQL 48-Table Business Schema Integration (Phase C)', () => 
       });
 
       await completeDb.insert(refunds).values({
+        shopId: shop.id,
         refundNumber: 'RFND-2026-0001',
         returnId: ret.id,
         orderId: order.id,
@@ -679,6 +722,7 @@ describe('Turso / libSQL 48-Table Business Schema Integration (Phase C)', () => 
       const [expense] = await completeDb
         .insert(expenses)
         .values({
+          shopId: shop.id,
           expenseNumber: 'EXP-2026-0001',
           category: expCat.name,
           categoryId: expCat.id,
@@ -693,6 +737,7 @@ describe('Turso / libSQL 48-Table Business Schema Integration (Phase C)', () => 
         .returning();
 
       await completeDb.insert(expensePayments).values({
+        shopId: shop.id,
         paymentNumber: 'EPAY-2026-0001',
         expenseId: expense.id,
         amountPaisa: 75_000_00,
@@ -705,6 +750,7 @@ describe('Turso / libSQL 48-Table Business Schema Integration (Phase C)', () => 
       const [je] = await completeDb
         .insert(journalEntries)
         .values({
+          shopId: shop.id,
           entryNumber: 'JE-2026-0001',
           entryDate: exactTimestamp,
           description: 'Shop rent payment',
@@ -739,6 +785,7 @@ describe('Turso / libSQL 48-Table Business Schema Integration (Phase C)', () => 
       ]);
 
       await completeDb.insert(cashAccountMovements).values({
+        shopId: shop.id,
         movementNumber: 'CMOV-2026-0001',
         accountId: cashAcct.id,
         counterAccountId: rentAcct.id,
@@ -754,6 +801,7 @@ describe('Turso / libSQL 48-Table Business Schema Integration (Phase C)', () => 
       const [notif] = await completeDb
         .insert(notifications)
         .values({
+          shopId: shop.id,
           recipientUserId: owner.id,
           title: 'Order Completed',
           message: 'Order ORD-2026-0001 paid in full',

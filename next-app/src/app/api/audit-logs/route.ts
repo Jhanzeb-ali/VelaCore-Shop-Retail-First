@@ -1,10 +1,11 @@
 import type { NextRequest } from 'next/server';
-import { desc, eq } from 'drizzle-orm';
-import { getRuntimeDb, getRuntimeTables } from '@velacore/db/runtime.ts';
+import { listAuditLogs } from '@velacore/server/services/settings.service.ts';
 import {
   authenticateRequest,
+  getClientIp,
   handleApiError,
   jsonOk,
+  resolveRouteShopScope,
 } from '../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -14,46 +15,33 @@ export async function GET(req: NextRequest) {
   try {
     const auth = await authenticateRequest(req, {
       checkCsrf: false,
-      ownerOnly: true,
       permission: 'audit_logs:read',
     });
     if (!auth.ok) return auth.response;
 
-    const db = getRuntimeDb();
-    const { auditLogs, users } = getRuntimeTables();
+    const scope = await resolveRouteShopScope(req, auth.auth);
     const sp = req.nextUrl.searchParams;
     const entityType = String(sp.get('entityType') || 'all');
-    const actionSearch = String(sp.get('q') || '').trim().toLowerCase();
+    const action = String(sp.get('action') || 'all');
+    const q = String(sp.get('q') || '').trim();
+    const limitParam = Number(sp.get('limit'));
 
-    const rows = await db
-      .select({
-        id: auditLogs.id,
-        userId: auditLogs.userId,
-        userName: users.fullName,
-        userRole: auditLogs.userRole,
-        action: auditLogs.action,
-        entityType: auditLogs.entityType,
-        entityId: auditLogs.entityId,
-        previousValues: auditLogs.previousValues,
-        newValues: auditLogs.newValues,
-        ipAddress: auditLogs.ipAddress,
-        createdAt: auditLogs.createdAt,
-      })
-      .from(auditLogs)
-      .leftJoin(users, eq(auditLogs.userId, users.id))
-      .orderBy(desc(auditLogs.createdAt))
-      .limit(400);
-
-    const filtered = rows.filter((r) => {
-      if (entityType !== 'all' && r.entityType !== entityType) return false;
-      if (actionSearch) {
-        const hay = `${r.action} ${r.entityType} ${r.userName || ''} ${r.entityId || ''}`.toLowerCase();
-        if (!hay.includes(actionSearch)) return false;
-      }
-      return true;
+    const result = await listAuditLogs({
+      actor: {
+        id: auth.auth.user.id,
+        role: auth.auth.user.role,
+        assignedShopId: auth.auth.user.assignedShopId ?? null,
+      },
+      shopId: scope.mode === 'single' ? scope.shopId : null,
+      shopIds: scope.mode === 'all' ? scope.shopIds : null,
+      entityType,
+      action,
+      q,
+      limit: Number.isFinite(limitParam) && limitParam > 0 ? limitParam : 400,
+      ipAddress: getClientIp(req),
     });
 
-    return jsonOk({ logs: filtered });
+    return jsonOk(result);
   } catch (error) {
     return handleApiError('Next.js GET /api/audit-logs error:', error, {
       fallbackMessage: 'Failed to load audit logs',

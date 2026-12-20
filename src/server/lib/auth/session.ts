@@ -45,6 +45,7 @@ type DbExecutor = Pick<RuntimeDb, 'insert' | 'update'> & Partial<Pick<RuntimeDb,
 export async function createSessionRecord(
   params: {
     userId: number;
+    activeShopId?: number | null;
     userAgent?: string | null;
     ipAddress?: string | null;
     ttlMinutes?: number;
@@ -52,7 +53,7 @@ export async function createSessionRecord(
   executor?: DbExecutor
 ): Promise<{ rawToken: string; tokenHash: string; expiresAt: Date }> {
   const db = executor ?? getRuntimeDb();
-  const { sessions, shopSettings } = getRuntimeTables();
+  const { platformSettings, sessions } = getRuntimeTables();
   const rawToken = generateSessionToken();
   const tokenHash = hashSessionToken(rawToken);
   const now = new Date();
@@ -61,11 +62,11 @@ export async function createSessionRecord(
   if (effectiveTtlMinutes === undefined) {
     const reader: RuntimeDb =
       typeof db.select === 'function' ? (db as RuntimeDb) : getRuntimeDb();
-    const [settingsRow] = await reader
-      .select({ sessionTimeoutMinutes: shopSettings.sessionTimeoutMinutes })
-      .from(shopSettings)
+    const [platformRow] = await reader
+      .select({ sessionTimeoutMinutes: platformSettings.sessionTimeoutMinutes })
+      .from(platformSettings)
       .limit(1);
-    effectiveTtlMinutes = settingsRow?.sessionTimeoutMinutes ?? 720;
+    effectiveTtlMinutes = platformRow?.sessionTimeoutMinutes ?? 720;
   }
 
   const clampedMinutes =
@@ -77,6 +78,7 @@ export async function createSessionRecord(
   await db.insert(sessions).values({
     tokenHash,
     userId: params.userId,
+    activeShopId: params.activeShopId ?? null,
     userAgent: params.userAgent ? params.userAgent.slice(0, 300) : null,
     ipAddress: params.ipAddress ? params.ipAddress.slice(0, 64) : null,
     expiresAt,
@@ -88,7 +90,7 @@ export async function createSessionRecord(
 
 export async function lookupActiveSessionByToken(rawToken: string) {
   const db = getRuntimeDb();
-  const { sessions, users } = getRuntimeTables();
+  const { sessions, shops, users } = getRuntimeTables();
   const tokenHash = hashSessionToken(rawToken);
   const now = new Date();
 
@@ -97,6 +99,7 @@ export async function lookupActiveSessionByToken(rawToken: string) {
       sessionId: sessions.id,
       sessionExpiresAt: sessions.expiresAt,
       sessionLastActivityAt: sessions.lastActivityAt,
+      activeShopId: sessions.activeShopId,
       userId: users.id,
       uid: users.uid,
       username: users.username,
@@ -104,6 +107,10 @@ export async function lookupActiveSessionByToken(rawToken: string) {
       fullName: users.fullName,
       phone: users.phone,
       role: users.role,
+      assignedShopId: users.assignedShopId,
+      assignedShopCode: shops.code,
+      assignedShopName: shops.name,
+      assignedShopStatus: shops.status,
       isActive: users.isActive,
       mustChangePassword: users.mustChangePassword,
       lastLoginAt: users.lastLoginAt,
@@ -111,6 +118,7 @@ export async function lookupActiveSessionByToken(rawToken: string) {
     })
     .from(sessions)
     .innerJoin(users, eq(sessions.userId, users.id))
+    .leftJoin(shops, eq(users.assignedShopId, shops.id))
     .where(
       and(
         eq(sessions.tokenHash, tokenHash),
@@ -245,7 +253,7 @@ export async function revokeAllOtherActiveSessionsShopWide(keepTokenHash?: strin
 
 export async function listActiveSessionsForSecurity(currentTokenHash?: string) {
   const db = getRuntimeDb();
-  const { sessions, users } = getRuntimeTables();
+  const { sessions, shops, users } = getRuntimeTables();
   const now = new Date();
   const rows = await db
     .select({
@@ -255,6 +263,9 @@ export async function listActiveSessionsForSecurity(currentTokenHash?: string) {
       username: users.username,
       fullName: users.fullName,
       role: users.role,
+      assignedShopId: users.assignedShopId,
+      assignedShopCode: shops.code,
+      assignedShopName: shops.name,
       isActiveUser: users.isActive,
       userLastLoginAt: users.lastLoginAt,
       userAgent: sessions.userAgent,
@@ -265,6 +276,7 @@ export async function listActiveSessionsForSecurity(currentTokenHash?: string) {
     })
     .from(sessions)
     .innerJoin(users, eq(sessions.userId, users.id))
+    .leftJoin(shops, eq(users.assignedShopId, shops.id))
     .where(and(isNull(sessions.revokedAt), gt(sessions.expiresAt, now)))
     .orderBy(desc(sessions.lastActivityAt), desc(sessions.id))
     .limit(100);

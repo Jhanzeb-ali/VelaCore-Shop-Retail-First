@@ -10,7 +10,8 @@ import {
   getClientIp,
   handleApiError,
   jsonOk,
-  parseJsonWithSchema,
+  parseRawJson,
+  resolveRouteShopScope,
 } from '../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -18,11 +19,19 @@ export const dynamic = 'force-dynamic';
 
 export async function GET(req: NextRequest) {
   try {
-    const auth = await authenticateRequest(req, { checkCsrf: false });
+    const auth = await authenticateRequest(req, {
+      checkCsrf: false,
+      permission: 'settings:shop_receipt',
+    });
     if (!auth.ok) return auth.response;
 
-    const settings = await getInvoiceSettings();
-    return jsonOk({ settings });
+    const scope = await resolveRouteShopScope(req, auth.auth);
+    if (scope.mode !== 'single') {
+      return jsonOk({ shopId: null, scopeMode: 'all', settings: null });
+    }
+
+    const settings = await getInvoiceSettings(scope.shopId);
+    return jsonOk({ shopId: scope.shopId, scopeMode: 'single', settings });
   } catch (error) {
     return handleApiError('Next.js GET /api/settings/invoice error:', error, {
       fallbackMessage: 'Failed to load invoice settings',
@@ -40,20 +49,45 @@ export async function PATCH(req: NextRequest) {
     });
     if (!auth.ok) return auth.response;
 
-    const parsed = await parseJsonWithSchema(req, updateInvoiceSettingsSchema, {
-      style: 'legacy',
-      omitCodeInLegacy: true,
-      fallbackMessage: 'Invalid invoice settings',
+    const rawRes = await parseRawJson(req, { style: 'legacy', omitCodeInLegacy: true });
+    if (!rawRes.ok) return rawRes.response;
+
+    const parsed = updateInvoiceSettingsSchema.safeParse(rawRes.data);
+    if (!parsed.success) {
+      return apiError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid invoice settings',
+        'legacy',
+        { omitCodeInLegacy: true }
+      );
+    }
+
+    const scope = await resolveRouteShopScope(req, auth.auth, {
+      body: (rawRes.data && typeof rawRes.data === 'object' ? rawRes.data : null) as Record<
+        string,
+        unknown
+      > | null,
+      requireSingleShopForWrite: true,
     });
-    if (!parsed.ok) return parsed.response;
+    if (scope.mode !== 'single') {
+      return apiError(
+        400,
+        'SHOP_REQUIRED_FOR_WRITE',
+        'Please select a specific shop to update invoice settings.',
+        'legacy',
+        { omitCodeInLegacy: true }
+      );
+    }
 
     const result = await updateInvoiceSettings(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
+      { id: auth.auth.user.id, role: auth.auth.user.role, shopId: scope.shopId },
       parsed.data,
-      getClientIp(req)
+      getClientIp(req),
+      scope.shopId
     );
     if (!result.ok) {
-      return apiError(result.status, 'BAD_REQUEST', result.error, 'legacy', {
+      return apiError(result.status, 'code' in result && result.code ? result.code : 'BAD_REQUEST', result.error, 'legacy', {
         omitCodeInLegacy: true,
       });
     }

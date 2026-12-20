@@ -10,7 +10,8 @@ import {
   getClientIp,
   handleApiError,
   jsonOk,
-  parseJsonWithSchema,
+  parseRawJson,
+  resolveRouteShopScope,
 } from '../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -25,7 +26,10 @@ export async function GET(req: NextRequest) {
     });
     if (!auth.ok) return auth.response;
 
-    const hub = await getOwnerSettingsHub();
+    const scope = await resolveRouteShopScope(req, auth.auth);
+    const targetShopId = scope.mode === 'single' ? scope.shopId : null;
+
+    const hub = await getOwnerSettingsHub(targetShopId);
     return jsonOk({
       success: true,
       ...hub,
@@ -45,16 +49,31 @@ export async function PATCH(req: NextRequest) {
     });
     if (!auth.ok) return auth.response;
 
-    const parsed = await parseJsonWithSchema(req, updateOwnerSettingsSchema, {
-      allowEmpty: true,
-      fallbackMessage: 'Invalid system settings update',
+    const rawRes = await parseRawJson(req, { allowEmpty: true });
+    if (!rawRes.ok) return rawRes.response;
+
+    const parsed = updateOwnerSettingsSchema.safeParse(rawRes.data ?? {});
+    if (!parsed.success) {
+      return apiError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid system settings update'
+      );
+    }
+
+    const scope = await resolveRouteShopScope(req, auth.auth, {
+      body: (rawRes.data && typeof rawRes.data === 'object' ? rawRes.data : null) as Record<
+        string,
+        unknown
+      > | null,
     });
-    if (!parsed.ok) return parsed.response;
+    const targetShopId = parsed.data.shopId ?? (scope.mode === 'single' ? scope.shopId : null);
 
     const result = await updateOwnerSettings(
       { id: auth.auth.user.id, role: auth.auth.user.role },
       parsed.data,
-      getClientIp(req)
+      getClientIp(req),
+      targetShopId
     );
 
     if (!result.ok) {
@@ -63,7 +82,10 @@ export async function PATCH(req: NextRequest) {
 
     return jsonOk({
       success: true,
+      shopId: result.shopId,
       settings: result.settings,
+      platformSettings: result.platformSettings,
+      shopSettings: result.shopSettings,
     });
   } catch (error) {
     return handleApiError('Next.js PATCH /api/owner/settings error:', error, {

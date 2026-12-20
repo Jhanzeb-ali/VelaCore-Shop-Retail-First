@@ -14,6 +14,7 @@ import { ensureLegacyStockBatches } from './batch.service.ts';
 import { lockProductAndBalance } from './inventory.service.ts';
 import { postInventoryAdjustmentJournalInTx } from './accounting.service.ts';
 import { triggerStockCountCompletedNotificationSafe } from './notification-triggers.service.ts';
+import { assertShopActiveForWrite, ShopAccessError } from './shop-scope.service.ts';
 
 class StockCountAbortError extends Error {
   readonly payload: {
@@ -40,16 +41,26 @@ export async function listStockCounts(params: {
   status?: string;
   page?: number;
   pageSize?: number;
+  shopId?: number | null;
+  shopIds?: number[] | null;
 }) {
   const db = getRuntimeDb();
-  const { categories, stockCounts, users } = getRuntimeTables();
+  const { categories, shops, stockCounts, users } = getRuntimeTables();
 
   const page = params.page ?? 1;
   const pageSize = params.pageSize ?? 30;
   const offset = (page - 1) * pageSize;
 
-  const whereClause =
-    params.status && params.status !== 'all' ? eq(stockCounts.status, params.status) : undefined;
+  const conditions = [];
+  if (params.shopId && params.shopId > 0) {
+    conditions.push(eq(stockCounts.shopId, params.shopId));
+  } else if (params.shopIds && params.shopIds.length > 0) {
+    conditions.push(inArray(stockCounts.shopId, params.shopIds));
+  }
+  if (params.status && params.status !== 'all') {
+    conditions.push(eq(stockCounts.status, params.status));
+  }
+  const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
 
   const [countRes, rows] = await Promise.all([
     db
@@ -59,6 +70,9 @@ export async function listStockCounts(params: {
     db
       .select({
         id: stockCounts.id,
+        shopId: stockCounts.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         countNumber: stockCounts.countNumber,
         status: stockCounts.status,
         scopeType: stockCounts.scopeType,
@@ -77,6 +91,7 @@ export async function listStockCounts(params: {
         netVarianceQty: sql<number>`COALESCE((SELECT CAST(SUM(sci.difference_quantity) AS INTEGER) FROM stock_count_items sci WHERE sci.stock_count_id = ${stockCounts.id}), 0)`,
       })
       .from(stockCounts)
+      .leftJoin(shops, eq(stockCounts.shopId, shops.id))
       .leftJoin(categories, eq(stockCounts.categoryId, categories.id))
       .leftJoin(users, eq(stockCounts.startedBy, users.id))
       .where(whereClause)
@@ -98,8 +113,9 @@ export async function listStockCounts(params: {
 }
 
 export async function createStockCountSession(
-  actor: { id: number; role: string },
+  actor: { id: number; role: string; shopId?: number | null },
   input: {
+    shopId?: number | null;
     scopeType: 'full' | 'category' | 'custom';
     categoryId?: number | null;
     productIds?: number[];
@@ -108,8 +124,19 @@ export async function createStockCountSession(
   },
   ipAddress?: string | null
 ) {
+  const targetShopId = actor.role === 'seller' ? (actor.shopId ?? null) : (input.shopId ?? actor.shopId ?? null);
+  if (!targetShopId || !Number.isInteger(targetShopId) || targetShopId <= 0) {
+    return {
+      ok: false as const,
+      status: 400,
+      code: 'SHOP_REQUIRED_FOR_WRITE',
+      error: 'A specific active shop must be selected to start a stock count',
+    };
+  }
+
   const db = getRuntimeDb();
   const {
+    categories,
     inventoryBalances,
     inventoryBatches,
     products,
@@ -152,8 +179,50 @@ export async function createStockCountSession(
 
   await ensureLegacyStockBatches();
 
-  return runInRuntimeTransaction(async (tx) => {
-    const prodConditions = [eq(products.status, 'active')];
+  try {
+    return await runInRuntimeTransaction(async (tx) => {
+      await assertShopActiveForWrite(tx, targetShopId, actor);
+      if (input.scopeType === 'category' && input.categoryId) {
+      const [catRow] = await tx
+        .select({ id: categories.id, shopId: categories.shopId })
+        .from(categories)
+        .where(eq(categories.id, input.categoryId))
+        .limit(1);
+      if (!catRow) {
+        return {
+          ok: false as const,
+          status: 404,
+          code: 'CATEGORY_NOT_FOUND',
+          error: 'Selected category was not found',
+        };
+      }
+      if (Number(catRow.shopId) !== targetShopId) {
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'CROSS_SHOP_CATEGORY_DENIED',
+          error: 'Selected category belongs to another shop.',
+        };
+      }
+    }
+
+    if (input.scopeType === 'custom' && input.productIds && input.productIds.length > 0) {
+      const requestedRows = await tx
+        .select({ id: products.id, shopId: products.shopId })
+        .from(products)
+        .where(inArray(products.id, input.productIds));
+      const foreign = requestedRows.find((r) => Number(r.shopId) !== targetShopId);
+      if (foreign) {
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'CROSS_SHOP_PRODUCT_DENIED',
+          error: `Product #${foreign.id} belongs to another shop.`,
+        };
+      }
+    }
+
+    const prodConditions = [eq(products.shopId, targetShopId), eq(products.status, 'active')];
     if (input.scopeType === 'category' && input.categoryId) {
       prodConditions.push(eq(products.categoryId, input.categoryId));
     } else if (input.scopeType === 'custom' && input.productIds) {
@@ -178,14 +247,17 @@ export async function createStockCountSession(
         ok: false as const,
         status: 400,
         code: 'NO_PRODUCTS_IN_SCOPE',
-        error: 'No active products matched the selected stock count scope',
+        error: 'No active products matched the selected stock count scope in this shop',
       };
     }
 
-    const countNumber = await nextSequenceCode(tx, 'CNT', 'stock_counts', 'count_number');
+    const countNumber = await nextSequenceCode(tx, 'CNT', 'stock_counts', 'count_number', {
+      shopId: targetShopId,
+    });
     const [session] = await tx
       .insert(stockCounts)
       .values({
+        shopId: targetShopId,
         countNumber,
         status: 'in_progress',
         scopeType: input.scopeType,
@@ -266,12 +338,14 @@ export async function createStockCountSession(
 
     await writeAuditLog(
       {
+        shopId: targetShopId,
         userId: actor.id,
         userRole: actor.role,
         action: 'STOCK_COUNT_STARTED',
         entityType: 'stock_count',
         entityId: session.id,
         newValues: {
+          shopId: targetShopId,
           countNumber,
           scopeType: input.scopeType,
           categoryId: input.categoryId ?? null,
@@ -289,16 +363,27 @@ export async function createStockCountSession(
       lineCount: itemValues.length,
       deduplicated: false,
     };
-  });
+    });
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.status, code: err.code, error: err.message };
+    }
+    throw err;
+  }
 }
 
-export async function getStockCountDetail(countId: number) {
+export async function getStockCountDetail(
+  countId: number,
+  shopId?: number | null,
+  actor?: { id: number; role: string; ipAddress?: string | null }
+) {
   const db = getRuntimeDb();
   const {
     categories,
     inventoryBalances,
     inventoryBatches,
     products,
+    shops,
     stockCountItems,
     stockCounts,
     users,
@@ -307,6 +392,9 @@ export async function getStockCountDetail(countId: number) {
   const sessions = await db
     .select({
       id: stockCounts.id,
+      shopId: stockCounts.shopId,
+      shopCode: shops.code,
+      shopName: shops.name,
       countNumber: stockCounts.countNumber,
       status: stockCounts.status,
       scopeType: stockCounts.scopeType,
@@ -323,6 +411,7 @@ export async function getStockCountDetail(countId: number) {
       cancelReason: stockCounts.cancelReason,
     })
     .from(stockCounts)
+    .leftJoin(shops, eq(stockCounts.shopId, shops.id))
     .leftJoin(categories, eq(stockCounts.categoryId, categories.id))
     .leftJoin(users, eq(stockCounts.startedBy, users.id))
     .where(eq(stockCounts.id, countId))
@@ -330,6 +419,27 @@ export async function getStockCountDetail(countId: number) {
 
   if (sessions.length === 0) return null;
   const session = sessions[0];
+
+  if (shopId && Number(session.shopId) !== shopId) {
+    if (actor?.role === 'seller') {
+      await writeAuditLog({
+        shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'stock_count',
+        entityId: countId,
+        newValues: { requestedId: countId, recordShopId: session.shopId, actorShopId: shopId },
+        ipAddress: actor.ipAddress ?? null,
+      }).catch(() => {});
+    }
+    throw new ShopAccessError(
+      403,
+      'CROSS_SHOP_ACCESS_DENIED',
+      'Access denied: Stock count belongs to another shop.'
+    );
+  }
 
   const items = await db
     .select({
@@ -364,6 +474,8 @@ export async function getStockCountDetail(countId: number) {
     .where(eq(stockCountItems.stockCountId, countId))
     .orderBy(asc(products.name), asc(stockCountItems.id));
 
+  const isOwner = actor?.role === 'owner';
+
   const enrichedItems = items.map((it) => {
     const liveSystemQty =
       it.batchId !== null ? Number(it.liveBatchRemainingQty ?? 0) : Number(it.liveProductOnHandQty ?? 0);
@@ -372,6 +484,15 @@ export async function getStockCountDetail(countId: number) {
       it.countedQuantity !== null
         ? Number(BigInt(it.differenceQuantity) * BigInt(Math.max(0, Number(it.wacPaisa || 0))))
         : 0;
+    if (!isOwner) {
+      const { wacPaisa: _hiddenWac, ...safeItem } = it;
+      void _hiddenWac;
+      return {
+        ...safeItem,
+        liveSystemQty,
+        hasLiveDrift,
+      };
+    }
     return {
       ...it,
       liveSystemQty,
@@ -387,7 +508,7 @@ export async function getStockCountDetail(countId: number) {
 }
 
 export async function updateStockCountItems(
-  actor: { id: number; role: string },
+  actor: { id: number; role: string; shopId?: number | null },
   countId: number,
   input: {
     notes?: string | null;
@@ -402,16 +523,40 @@ export async function updateStockCountItems(
 ) {
   const { stockCountItems, stockCounts } = getRuntimeTables();
 
-  const txRes = await runInRuntimeTransaction(async (tx) => {
-    const locked = await tx
-      .select({ id: stockCounts.id, status: stockCounts.status })
-      .from(stockCounts)
-      .where(eq(stockCounts.id, countId))
-      .limit(1);
-    if (locked.length === 0) {
-      return { ok: false as const, status: 404, code: 'NOT_FOUND', error: 'Stock count session not found' };
-    }
-    const sc = locked[0];
+  let txRes;
+  try {
+    txRes = await runInRuntimeTransaction(async (tx) => {
+      const locked = await tx
+        .select({ id: stockCounts.id, shopId: stockCounts.shopId, status: stockCounts.status })
+        .from(stockCounts)
+        .where(eq(stockCounts.id, countId))
+        .limit(1);
+      if (locked.length === 0) {
+        return { ok: false as const, status: 404, code: 'NOT_FOUND', error: 'Stock count session not found' };
+      }
+      const sc = locked[0];
+      if (actor.shopId && Number(sc.shopId) !== actor.shopId) {
+        if (actor.role === 'seller') {
+          await writeAuditLog({
+            shopId: actor.shopId,
+            userId: actor.id,
+            userRole: actor.role,
+            action: 'CROSS_SHOP_ACCESS_DENIED',
+            actionResult: 'denied',
+            entityType: 'stock_count',
+            entityId: countId,
+            newValues: { recordShopId: sc.shopId, actorShopId: actor.shopId },
+            ipAddress,
+          }).catch(() => {});
+        }
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'CROSS_SHOP_ACCESS_DENIED',
+          error: 'Access denied: Stock count belongs to another shop.',
+        };
+      }
+      await assertShopActiveForWrite(tx, Number(sc.shopId), actor);
     if (sc.status !== 'draft' && sc.status !== 'in_progress') {
       return {
         ok: false as const,
@@ -465,50 +610,85 @@ export async function updateStockCountItems(
 
     await writeAuditLog(
       {
+        shopId: Number(sc.shopId),
         userId: actor.id,
         userRole: actor.role,
         action: 'STOCK_COUNT_UPDATED',
         entityType: 'stock_count',
         entityId: countId,
-        newValues: { updatedItems: input.items.length },
+        newValues: { shopId: Number(sc.shopId), updatedItems: input.items.length },
         ipAddress,
       },
       tx
     );
 
-    return { ok: true as const };
-  });
+    return { ok: true as const, shopId: Number(sc.shopId) };
+    });
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.status, code: err.code, error: err.message };
+    }
+    throw err;
+  }
 
   if (!txRes.ok) {
     return txRes;
   }
 
-  const detail = await getStockCountDetail(countId);
+  const detail = await getStockCountDetail(countId, txRes.shopId, {
+    id: actor.id,
+    role: actor.role,
+    ipAddress: ipAddress ?? null,
+  });
   return { ok: true as const, status: 200 as const, detail };
 }
 
 export async function cancelStockCount(
-  actor: { id: number; role: string },
+  actor: { id: number; role: string; shopId?: number | null },
   countId: number,
   reason: string,
   ipAddress?: string | null
 ) {
   const { stockCounts } = getRuntimeTables();
 
-  return runInRuntimeTransaction(async (tx) => {
-    const locked = await tx
-      .select({
-        id: stockCounts.id,
-        status: stockCounts.status,
-        countNumber: stockCounts.countNumber,
-      })
-      .from(stockCounts)
-      .where(eq(stockCounts.id, countId))
-      .limit(1);
-    if (locked.length === 0) {
-      return { ok: false as const, status: 404, code: 'NOT_FOUND', error: 'Stock count session not found' };
-    }
-    const sc = locked[0];
+  try {
+    return await runInRuntimeTransaction(async (tx) => {
+      const locked = await tx
+        .select({
+          id: stockCounts.id,
+          shopId: stockCounts.shopId,
+          status: stockCounts.status,
+          countNumber: stockCounts.countNumber,
+        })
+        .from(stockCounts)
+        .where(eq(stockCounts.id, countId))
+        .limit(1);
+      if (locked.length === 0) {
+        return { ok: false as const, status: 404, code: 'NOT_FOUND', error: 'Stock count session not found' };
+      }
+      const sc = locked[0];
+      if (actor.shopId && Number(sc.shopId) !== actor.shopId) {
+        if (actor.role === 'seller') {
+          await writeAuditLog({
+            shopId: actor.shopId,
+            userId: actor.id,
+            userRole: actor.role,
+            action: 'CROSS_SHOP_ACCESS_DENIED',
+            actionResult: 'denied',
+            entityType: 'stock_count',
+            entityId: countId,
+            newValues: { recordShopId: sc.shopId, actorShopId: actor.shopId },
+            ipAddress,
+          }).catch(() => {});
+        }
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'CROSS_SHOP_ACCESS_DENIED',
+          error: 'Access denied: Stock count belongs to another shop.',
+        };
+      }
+      await assertShopActiveForWrite(tx, Number(sc.shopId), actor);
     if (sc.status === 'completed') {
       return {
         ok: false as const,
@@ -541,6 +721,7 @@ export async function cancelStockCount(
 
     await writeAuditLog(
       {
+        shopId: Number(sc.shopId),
         userId: actor.id,
         userRole: actor.role,
         action: 'STOCK_COUNT_CANCELLED',
@@ -554,11 +735,17 @@ export async function cancelStockCount(
     );
 
     return { ok: true as const, status: 200 as const, stockCount: updated };
-  });
+    });
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.status, code: err.code, error: err.message };
+    }
+    throw err;
+  }
 }
 
 export async function completeStockCount(
-  actor: { id: number; role: string },
+  actor: { id: number; role: string; shopId?: number | null },
   countId: number,
   input: {
     acknowledgeConcurrentChanges: boolean;
@@ -582,6 +769,7 @@ export async function completeStockCount(
     const locked = await tx
       .select({
         id: stockCounts.id,
+        shopId: stockCounts.shopId,
         countNumber: stockCounts.countNumber,
         status: stockCounts.status,
         notes: stockCounts.notes,
@@ -594,6 +782,30 @@ export async function completeStockCount(
       return { ok: false as const, status: 404, code: 'NOT_FOUND', error: 'Stock count session not found' };
     }
     const sc = locked[0];
+
+    if (actor.shopId && Number(sc.shopId) !== actor.shopId) {
+      if (actor.role === 'seller') {
+        await writeAuditLog({
+          shopId: actor.shopId,
+          userId: actor.id,
+          userRole: actor.role,
+          action: 'CROSS_SHOP_ACCESS_DENIED',
+          actionResult: 'denied',
+          entityType: 'stock_count',
+          entityId: countId,
+          newValues: { recordShopId: sc.shopId, actorShopId: actor.shopId },
+          ipAddress,
+        }).catch(() => {});
+      }
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'CROSS_SHOP_ACCESS_DENIED',
+        error: 'Access denied: Stock count belongs to another shop.',
+      };
+    }
+
+    await assertShopActiveForWrite(tx, Number(sc.shopId), actor);
 
     if (sc.status === 'completed') {
       if (input.idempotencyKey && sc.idempotencyKey === input.idempotencyKey) {
@@ -707,6 +919,7 @@ export async function completeStockCount(
         stockCountDiscrepancyNoteRequired: shopSettings.stockCountDiscrepancyNoteRequired,
       })
       .from(shopSettings)
+      .where(eq(shopSettings.shopId, Number(sc.shopId)))
       .limit(1);
     const discrepancyNoteRequired = settingsRow?.stockCountDiscrepancyNoteRequired ?? true;
 
@@ -847,6 +1060,7 @@ export async function completeStockCount(
         const [createdBatch] = await tx
           .insert(inventoryBatches)
           .values({
+            shopId: Number(sc.shopId),
             batchNumber: targetBatchNumber,
             productId: it.productId,
             receivedDate: now,
@@ -882,6 +1096,7 @@ export async function completeStockCount(
       const [movement] = await tx
         .insert(inventoryMovements)
         .values({
+          shopId: Number(sc.shopId),
           productId: it.productId,
           batchId: targetBatchId,
           batchNumberSnapshot: targetBatchNumber,
@@ -900,6 +1115,7 @@ export async function completeStockCount(
         .returning();
 
       await postInventoryAdjustmentJournalInTx(tx, {
+        shopId: Number(sc.shopId),
         movementId: movement.id,
         productName: lockedProd.product.name,
         sku: lockedProd.product.sku,
@@ -944,12 +1160,14 @@ export async function completeStockCount(
 
     await writeAuditLog(
       {
+        shopId: Number(sc.shopId),
         userId: actor.id,
         userRole: actor.role,
         action: 'STOCK_COUNT_COMPLETED',
         entityType: 'stock_count',
         entityId: countId,
         newValues: {
+          shopId: Number(sc.shopId),
           countNumber: sc.countNumber,
           adjustmentsApplied,
           acknowledgedConcurrentChanges: input.acknowledgeConcurrentChanges,
@@ -1002,6 +1220,9 @@ export async function completeStockCount(
   } catch (err) {
     if (err instanceof StockCountAbortError) {
       return err.payload;
+    }
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.status, code: err.code, error: err.message };
     }
     throw err;
   }

@@ -17,6 +17,8 @@ export type FirebaseVerificationResult =
         | 'EMAIL_NOT_VERIFIED'
         | 'FORBIDDEN'
         | 'ACCOUNT_INACTIVE'
+        | 'SHOP_NOT_ASSIGNED'
+        | 'ASSIGNED_SHOP_INACTIVE'
         | 'PASSWORD_CHANGE_REQUIRED';
       message: string;
     };
@@ -145,7 +147,7 @@ export async function verifyFirebaseGoogleIdentity(params: {
     };
   }
 
-  if (!matchedUser.isActive) {
+  if (!matchedUser.isActive || matchedUser.archivedAt) {
     return {
       ok: false,
       status: 403,
@@ -154,7 +156,57 @@ export async function verifyFirebaseGoogleIdentity(params: {
     };
   }
 
-  const publicUser = sanitizePublicUser(matchedUser);
+  let assignedShopCode: string | null = null;
+  let assignedShopName: string | null = null;
+  let assignedShopStatus: string | null = null;
+
+  if (matchedUser.role !== 'owner') {
+    if (!matchedUser.assignedShopId) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'SHOP_NOT_ASSIGNED',
+        message: 'No shop is assigned to this shopkeeper account. Contact the owner.',
+      };
+    }
+    const { shops } = getRuntimeTables();
+    const [shopRow] = await db
+      .select({
+        code: shops.code,
+        name: shops.name,
+        status: shops.status,
+      })
+      .from(shops)
+      .where(eq(shops.id, matchedUser.assignedShopId))
+      .limit(1);
+
+    if (!shopRow) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'SHOP_NOT_ASSIGNED',
+        message: 'Assigned shop was not found. Contact the owner.',
+      };
+    }
+    if (shopRow.status !== 'active') {
+      return {
+        ok: false,
+        status: 403,
+        code: 'ASSIGNED_SHOP_INACTIVE',
+        message: `Your assigned shop (${shopRow.name}) is currently ${shopRow.status}. Contact the owner.`,
+      };
+    }
+    assignedShopCode = shopRow.code;
+    assignedShopName = shopRow.name;
+    assignedShopStatus = shopRow.status;
+  }
+
+  const publicUser = sanitizePublicUser({
+    ...matchedUser,
+    assignedShopCode,
+    assignedShopName,
+    assignedShopStatus,
+  });
   const authUser: AuthenticatedUser = {
     ...publicUser,
     uid: matchedUser.uid,

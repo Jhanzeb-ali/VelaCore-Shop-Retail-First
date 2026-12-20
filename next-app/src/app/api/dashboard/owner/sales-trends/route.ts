@@ -6,6 +6,7 @@ import {
   handleApiError,
   jsonOk,
   parseQueryWithSchema,
+  resolveRouteShopScope,
 } from '../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -26,7 +27,12 @@ export async function GET(req: NextRequest) {
     });
     if (!parsed.ok) return parsed.response;
 
-    const result = await getOwnerSalesTrends(parsed.data);
+    const scope = await resolveRouteShopScope(req, auth.auth);
+    const result = await getOwnerSalesTrends({
+      ...parsed.data,
+      shopId: scope.shopId,
+      shopIds: scope.shopIds,
+    });
     return jsonOk(result as unknown as Record<string, unknown>);
   } catch (error) {
     return handleApiError('Next.js GET /api/dashboard/owner/sales-trends error:', error, {

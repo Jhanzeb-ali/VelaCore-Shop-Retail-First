@@ -1,4 +1,4 @@
-import { and, asc, eq, ne, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, eq, inArray, ne, or, sql, type SQL } from 'drizzle-orm';
 import {
   getRuntimeDb,
   getRuntimeTables,
@@ -7,28 +7,26 @@ import {
 import { ciLike, isUniqueConstraintError } from '../../db/dialect.ts';
 import { writeAuditLog } from '../security.ts';
 import { normalizeCategoryName, slugifyCategoryName } from '../lib/validations/catalog.ts';
+import { assertShopActiveForWrite, ShopAccessError } from './shop-scope.service.ts';
 
 export async function listCategories(params: {
   q?: string;
   status: 'active' | 'archived' | 'all';
   role: 'owner' | 'seller';
+  shopId?: number | null;
+  shopIds?: number[] | null;
 }) {
-  if (params.role !== 'owner' && params.status !== 'active') {
-    return {
-      ok: false as const,
-      status: 403,
-      code: 'FORBIDDEN',
-      error: 'Sellers can only view active categories',
-    };
-  }
-
   const db = getRuntimeDb();
-  const { categories, products } = getRuntimeTables();
+  const { categories, products, shops } = getRuntimeTables();
 
   const conditions: SQL[] = [];
-  if (params.role !== 'owner') {
-    conditions.push(eq(categories.status, 'active'));
-  } else if (params.status !== 'all') {
+  if (params.shopId && params.shopId > 0) {
+    conditions.push(eq(categories.shopId, params.shopId));
+  } else if (params.shopIds && params.shopIds.length > 0) {
+    conditions.push(inArray(categories.shopId, params.shopIds));
+  }
+
+  if (params.status !== 'all') {
     conditions.push(eq(categories.status, params.status));
   }
 
@@ -40,6 +38,9 @@ export async function listCategories(params: {
   const rows = await db
     .select({
       id: categories.id,
+      shopId: categories.shopId,
+      shopCode: shops.code,
+      shopName: shops.name,
       name: categories.name,
       slug: categories.slug,
       description: categories.description,
@@ -51,21 +52,30 @@ export async function listCategories(params: {
       activeProductCount: sql<number>`CAST(COALESCE(SUM(CASE WHEN ${products.status} = 'active' THEN 1 ELSE 0 END), 0) AS INTEGER)`,
     })
     .from(categories)
+    .leftJoin(shops, eq(categories.shopId, shops.id))
     .leftJoin(products, eq(products.categoryId, categories.id))
     .where(conditions.length > 0 ? and(...conditions) : undefined)
-    .groupBy(categories.id)
-    .orderBy(asc(categories.name));
+    .groupBy(categories.id, shops.code, shops.name)
+    .orderBy(asc(categories.name), asc(categories.id));
 
   return { ok: true as const, categories: rows };
 }
 
-export async function getCategoryById(id: number, role: 'owner' | 'seller') {
+export async function getCategoryById(
+  id: number,
+  role: 'owner' | 'seller',
+  shopId?: number | null,
+  actor?: { id: number; role: string; ipAddress?: string | null }
+) {
   const db = getRuntimeDb();
-  const { categories, products } = getRuntimeTables();
+  const { categories, products, shops } = getRuntimeTables();
 
   const rows = await db
     .select({
       id: categories.id,
+      shopId: categories.shopId,
+      shopCode: shops.code,
+      shopName: shops.name,
       name: categories.name,
       slug: categories.slug,
       description: categories.description,
@@ -77,22 +87,61 @@ export async function getCategoryById(id: number, role: 'owner' | 'seller') {
       activeProductCount: sql<number>`CAST(COALESCE(SUM(CASE WHEN ${products.status} = 'active' THEN 1 ELSE 0 END), 0) AS INTEGER)`,
     })
     .from(categories)
+    .leftJoin(shops, eq(categories.shopId, shops.id))
     .leftJoin(products, eq(products.categoryId, categories.id))
     .where(eq(categories.id, id))
-    .groupBy(categories.id)
+    .groupBy(categories.id, shops.code, shops.name)
     .limit(1);
 
   if (rows.length === 0) return null;
   const cat = rows[0];
-  if (role !== 'owner' && cat.status !== 'active') return null;
+  if (shopId && cat.shopId !== shopId) {
+    if (actor?.role === 'seller') {
+      await writeAuditLog({
+        shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'category',
+        entityId: id,
+        newValues: { requestedId: id, recordShopId: cat.shopId, actorShopId: shopId },
+        ipAddress: actor.ipAddress ?? null,
+      }).catch(() => {});
+    }
+    throw new ShopAccessError(
+      403,
+      'CROSS_SHOP_ACCESS_DENIED',
+      'Access denied: Category belongs to another shop.'
+    );
+  }
+  if (role !== 'owner' && cat.status !== 'active' && !shopId) return null;
   return cat;
 }
 
 export async function createCategory(
-  actor: { id: number; role: string },
-  input: { name: string; description?: string | null },
+  actor: { id: number; role: string; shopId?: number | null },
+  input: { name: string; description?: string | null; shopId?: number | null },
   ipAddress?: string | null
 ) {
+  if (actor.role === 'seller' && (!actor.shopId || actor.shopId <= 0)) {
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'SHOP_NOT_ASSIGNED',
+      error: 'No active shop is assigned to this shopkeeper account.',
+    };
+  }
+  const targetShopId = actor.role === 'seller' ? actor.shopId : (input.shopId ?? actor.shopId ?? null);
+  if (!targetShopId || targetShopId <= 0) {
+    return {
+      ok: false as const,
+      status: 400,
+      code: 'SHOP_REQUIRED_FOR_WRITE',
+      error: 'A specific active shop must be selected to create a category',
+    };
+  }
+
   const db = getRuntimeDb();
   const { categories } = getRuntimeTables();
 
@@ -103,7 +152,7 @@ export async function createCategory(
   const existing = await db
     .select({ id: categories.id })
     .from(categories)
-    .where(eq(categories.normalizedName, normalizedName))
+    .where(and(eq(categories.shopId, targetShopId), eq(categories.normalizedName, normalizedName)))
     .limit(1);
 
   if (existing.length > 0) {
@@ -111,15 +160,17 @@ export async function createCategory(
       ok: false as const,
       status: 409,
       code: 'DUPLICATE_CATEGORY',
-      error: 'A category with this name already exists',
+      error: 'A category with this name already exists in this shop',
     };
   }
 
   try {
     const created = await runInRuntimeTransaction(async (tx) => {
+      await assertShopActiveForWrite(tx, targetShopId, actor);
       const [row] = await tx
         .insert(categories)
         .values({
+          shopId: targetShopId,
           name: cleanName,
           normalizedName,
           slug: baseSlug,
@@ -131,6 +182,7 @@ export async function createCategory(
 
       await writeAuditLog(
         {
+          shopId: targetShopId,
           userId: actor.id,
           userRole: actor.role,
           action: 'CATEGORY_CREATED',
@@ -147,12 +199,15 @@ export async function createCategory(
 
     return { ok: true as const, category: { ...created, productCount: 0, activeProductCount: 0 } };
   } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
     if (isUniqueConstraintError(err)) {
       return {
         ok: false as const,
         status: 409,
         code: 'DUPLICATE_CATEGORY',
-        error: 'A category with this name already exists',
+        error: 'A category with this name already exists in this shop',
       };
     }
     throw err;
@@ -160,7 +215,7 @@ export async function createCategory(
 }
 
 export async function updateCategory(
-  actor: { id: number; role: string },
+  actor: { id: number; role: string; shopId?: number | null },
   id: number,
   input: {
     name?: string;
@@ -170,6 +225,14 @@ export async function updateCategory(
   },
   ipAddress?: string | null
 ) {
+  if (actor.role === 'seller' && (!actor.shopId || actor.shopId <= 0)) {
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'SHOP_NOT_ASSIGNED',
+      error: 'No active shop is assigned to this shopkeeper account.',
+    };
+  }
   const db = getRuntimeDb();
   const { categories } = getRuntimeTables();
 
@@ -179,6 +242,28 @@ export async function updateCategory(
   }
   const existing = existingRows[0];
 
+  if (actor.shopId && existing.shopId !== actor.shopId) {
+    if (actor.role === 'seller') {
+      await writeAuditLog({
+        shopId: actor.shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'category',
+        entityId: id,
+        newValues: { recordShopId: existing.shopId, actorShopId: actor.shopId },
+        ipAddress,
+      }).catch(() => {});
+    }
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'CROSS_SHOP_ACCESS_DENIED',
+      error: 'Access denied: Category belongs to another shop.',
+    };
+  }
+
   const nextName = input.name ? input.name.trim().replace(/\s+/g, ' ') : existing.name;
   const nextNormalizedName = normalizeCategoryName(nextName);
   const nextSlug = input.name ? slugifyCategoryName(nextName) : existing.slug;
@@ -187,14 +272,20 @@ export async function updateCategory(
     const duplicate = await db
       .select({ id: categories.id })
       .from(categories)
-      .where(and(eq(categories.normalizedName, nextNormalizedName), ne(categories.id, id)))
+      .where(
+        and(
+          eq(categories.shopId, existing.shopId),
+          eq(categories.normalizedName, nextNormalizedName),
+          ne(categories.id, id)
+        )
+      )
       .limit(1);
     if (duplicate.length > 0) {
       return {
         ok: false as const,
         status: 409,
         code: 'DUPLICATE_CATEGORY',
-        error: 'Another category with this name already exists',
+        error: 'Another category with this name already exists in this shop',
       };
     }
   }
@@ -209,6 +300,7 @@ export async function updateCategory(
 
   try {
     const updated = await runInRuntimeTransaction(async (tx) => {
+      await assertShopActiveForWrite(tx, existing.shopId, actor);
       const [row] = await tx
         .update(categories)
         .set({
@@ -235,6 +327,7 @@ export async function updateCategory(
 
       await writeAuditLog(
         {
+          shopId: existing.shopId,
           userId: actor.id,
           userRole: actor.role,
           action,
@@ -253,12 +346,15 @@ export async function updateCategory(
     const detail = await getCategoryById(id, 'owner');
     return { ok: true as const, category: detail ?? { ...updated, productCount: 0, activeProductCount: 0 } };
   } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
     if (isUniqueConstraintError(err)) {
       return {
         ok: false as const,
         status: 409,
         code: 'DUPLICATE_CATEGORY',
-        error: 'Another category with this name already exists',
+        error: 'Another category with this name already exists in this shop',
       };
     }
     throw err;
@@ -266,11 +362,19 @@ export async function updateCategory(
 }
 
 export async function setCategoryStatus(
-  actor: { id: number; role: string },
+  actor: { id: number; role: string; shopId?: number | null },
   id: number,
   targetStatus: 'active' | 'archived',
   ipAddress?: string | null
 ) {
+  if (actor.role === 'seller' && (!actor.shopId || actor.shopId <= 0)) {
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'SHOP_NOT_ASSIGNED',
+      error: 'No active shop is assigned to this shopkeeper account.',
+    };
+  }
   const db = getRuntimeDb();
   const { categories } = getRuntimeTables();
 
@@ -280,34 +384,112 @@ export async function setCategoryStatus(
   }
   const existing = existingRows[0];
 
-  const updated = await runInRuntimeTransaction(async (tx) => {
-    const [row] = await tx
-      .update(categories)
-      .set({
-        status: targetStatus,
-        isActive: targetStatus === 'active',
-        updatedAt: new Date(),
-      })
-      .where(eq(categories.id, id))
-      .returning();
+  if (actor.shopId && existing.shopId !== actor.shopId) {
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'CROSS_SHOP_ACCESS_DENIED',
+      error: 'Access denied: Category belongs to another shop.',
+    };
+  }
 
-    await writeAuditLog(
-      {
-        userId: actor.id,
-        userRole: actor.role,
-        action: targetStatus === 'archived' ? 'CATEGORY_ARCHIVED' : 'CATEGORY_RESTORED',
-        entityType: 'category',
-        entityId: id,
-        previousValues: { status: existing.status, isActive: existing.isActive },
-        newValues: { status: row.status, isActive: row.isActive },
-        ipAddress,
-      },
-      tx
-    );
+  let updated;
+  try {
+    updated = await runInRuntimeTransaction(async (tx) => {
+      await assertShopActiveForWrite(tx, existing.shopId, actor);
+      const [row] = await tx
+        .update(categories)
+        .set({
+          status: targetStatus,
+          isActive: targetStatus === 'active',
+          updatedAt: new Date(),
+        })
+        .where(eq(categories.id, id))
+        .returning();
 
-    return row;
-  });
+      await writeAuditLog(
+        {
+          shopId: existing.shopId,
+          userId: actor.id,
+          userRole: actor.role,
+          action: targetStatus === 'archived' ? 'CATEGORY_ARCHIVED' : 'CATEGORY_RESTORED',
+          entityType: 'category',
+          entityId: id,
+          previousValues: { status: existing.status, isActive: existing.isActive },
+          newValues: { status: row.status, isActive: row.isActive },
+          ipAddress,
+        },
+        tx
+      );
+
+      return row;
+    });
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
+    throw err;
+  }
 
   const detail = await getCategoryById(id, 'owner');
   return { ok: true as const, category: detail ?? { ...updated, productCount: 0, activeProductCount: 0 } };
+}
+
+export async function deleteCategorySafe(
+  actor: { id: number; role: string },
+  id: number,
+  ipAddress?: string | null
+) {
+  if (actor.role !== 'owner') {
+    return { ok: false as const, status: 403, code: 'FORBIDDEN', error: 'Only the owner can delete categories.' };
+  }
+
+  const db = getRuntimeDb();
+  const { categories, products } = getRuntimeTables();
+
+  const [existing] = await db.select().from(categories).where(eq(categories.id, id)).limit(1);
+  if (!existing) {
+    return { ok: false as const, status: 404, code: 'NOT_FOUND', error: 'Category not found' };
+  }
+
+  const [linkedProd] = await db
+    .select({ id: products.id })
+    .from(products)
+    .where(eq(products.categoryId, id))
+    .limit(1);
+  if (linkedProd) {
+    return {
+      ok: false as const,
+      status: 409,
+      code: 'CATEGORY_IN_USE',
+      error: 'Cannot delete category while products are assigned to it. Archive it instead.',
+    };
+  }
+
+  try {
+    await runInRuntimeTransaction(async (tx) => {
+      await assertShopActiveForWrite(tx, existing.shopId, actor);
+      await tx.delete(categories).where(eq(categories.id, id));
+      await writeAuditLog(
+        {
+          shopId: existing.shopId,
+          userId: actor.id,
+          userRole: actor.role,
+          action: 'CATEGORY_DELETED',
+          entityType: 'category',
+          entityId: id,
+          previousValues: existing,
+          ipAddress,
+        },
+        tx
+      );
+    });
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
+    throw err;
+  }
+
+  return { ok: true as const };
 }

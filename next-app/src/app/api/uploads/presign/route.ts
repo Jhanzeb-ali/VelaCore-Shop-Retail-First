@@ -1,16 +1,19 @@
 import type { NextRequest } from 'next/server';
+import { getRuntimeDb } from '@velacore/db/runtime.ts';
 import { hasPermission } from '@velacore/server/lib/auth/permissions.ts';
 import { presignUploadSchema } from '@velacore/server/lib/validations/catalog.ts';
 import {
   createDirectR2UploadGrant,
   getUploadPolicyForPurpose,
 } from '@velacore/server/services/image.service.ts';
+import { assertShopActiveForWrite } from '@velacore/server/services/shop-scope.service.ts';
 import {
   apiError,
   authenticateRequest,
   handleApiError,
   jsonOk,
-  parseJsonWithSchema,
+  parseRawJson,
+  resolveRouteShopScope,
 } from '../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -19,15 +22,20 @@ export const maxDuration = 30;
 
 export async function POST(req: NextRequest) {
   try {
-    const auth = await authenticateRequest(req, {
-      ownerOnly: true,
-    });
+    const auth = await authenticateRequest(req);
     if (!auth.ok) return auth.response;
 
-    const parsed = await parseJsonWithSchema(req, presignUploadSchema, {
-      fallbackMessage: 'Invalid presign upload request',
-    });
-    if (!parsed.ok) return parsed.response;
+    const rawRes = await parseRawJson(req);
+    if (!rawRes.ok) return rawRes.response;
+
+    const parsed = presignUploadSchema.safeParse(rawRes.data);
+    if (!parsed.success) {
+      return apiError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid presign upload request'
+      );
+    }
 
     const policy = getUploadPolicyForPurpose(parsed.data.purpose);
     if (!hasPermission(auth.auth.user.role, policy.permission)) {
@@ -38,8 +46,21 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const scope = await resolveRouteShopScope(req, auth.auth, {
+      body: (rawRes.data && typeof rawRes.data === 'object' ? rawRes.data : null) as Record<
+        string,
+        unknown
+      > | null,
+      requireSingleShopForWrite: true,
+    });
+    if (scope.mode !== 'single') {
+      return apiError(400, 'SHOP_REQUIRED_FOR_WRITE', 'Please select a specific shop before uploading.');
+    }
+    await assertShopActiveForWrite(getRuntimeDb(), scope.shopId, auth.auth.user);
+
     const result = await createDirectR2UploadGrant({
       actorId: auth.auth.user.id,
+      shopId: scope.shopId,
       purpose: parsed.data.purpose,
       fileName: parsed.data.fileName,
       declaredMimeType: parsed.data.mimeType,
@@ -52,6 +73,7 @@ export async function POST(req: NextRequest) {
 
     return jsonOk({
       success: true,
+      shopId: result.shopId,
       storageKey: result.storageKey,
       fileName: result.fileName,
       purpose: result.purpose,

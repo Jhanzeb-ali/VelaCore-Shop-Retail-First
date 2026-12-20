@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, lte, ne, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, lte, ne, or, sql, type SQL } from 'drizzle-orm';
 import {
   getRuntimeDb,
   getRuntimeTables,
@@ -15,6 +15,7 @@ import { writeAuditLog } from '../security.ts';
 import { diffKarachiDays, todayKarachiYmd } from '../format.ts';
 import { normalizeBarcode, normalizeSku } from '../lib/validations/catalog.ts';
 import { deleteAssetIfUnreferenced, isValidStorageKey } from './image.service.ts';
+import { assertShopActiveForWrite, ShopAccessError } from './shop-scope.service.ts';
 import {
   ensureLegacyStockBatches,
   getEffectiveBatchStatus,
@@ -23,8 +24,8 @@ import {
 } from './batch.service.ts';
 
 export function sanitizeProductForRole<
-  T extends {
-    purchasePricePaisa: number;
+  T extends Record<string, unknown> & {
+    purchasePricePaisa?: number;
     weightedAverageCostPaisa?: number | null;
     inventoryValuationPaisa?: number | null;
   },
@@ -47,22 +48,22 @@ export async function listProducts(params: {
   page: number;
   pageSize: number;
   role: 'owner' | 'seller';
+  shopId?: number | null;
+  shopIds?: number[] | null;
+  posOnly?: boolean;
 }) {
-  if (params.role !== 'owner' && params.status !== 'active') {
-    return {
-      ok: false as const,
-      status: 403,
-      code: 'FORBIDDEN',
-      error: 'Sellers can only view active products',
-    };
-  }
-
   const db = getRuntimeDb();
-  const { categories, inventoryBalances, products, suppliers } = getRuntimeTables();
+  const { categories, inventoryBalances, products, shops, suppliers } = getRuntimeTables();
 
   const conditions: SQL[] = [];
 
-  if (params.role !== 'owner') {
+  if (params.shopId && params.shopId > 0) {
+    conditions.push(eq(products.shopId, params.shopId));
+  } else if (params.shopIds && params.shopIds.length > 0) {
+    conditions.push(inArray(products.shopId, params.shopIds));
+  }
+
+  if (params.posOnly) {
     conditions.push(eq(products.status, 'active'));
   } else if (params.status !== 'all') {
     conditions.push(eq(products.status, params.status));
@@ -105,6 +106,9 @@ export async function listProducts(params: {
     db
       .select({
         id: products.id,
+        shopId: products.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         sku: products.sku,
         barcode: products.barcode,
         name: products.name,
@@ -133,6 +137,7 @@ export async function listProducts(params: {
         updatedAt: products.updatedAt,
       })
       .from(products)
+      .leftJoin(shops, eq(products.shopId, shops.id))
       .leftJoin(categories, eq(products.categoryId, categories.id))
       .leftJoin(inventoryBalances, eq(products.id, inventoryBalances.productId))
       .leftJoin(suppliers, eq(products.preferredSupplierId, suppliers.id))
@@ -158,6 +163,9 @@ export async function listProducts(params: {
       const saleableQty = bd ? bd.saleableQty : Math.max(0, onHandQty);
       const wac = Number(p.weightedAverageCostPaisa ?? p.purchasePricePaisa ?? 0);
       const valuation = Number(BigInt(Math.max(0, onHandQty)) * BigInt(Math.max(0, wac)));
+      const stockState: 'out' | 'low' | 'in' =
+        saleableQty <= 0 ? 'out' : saleableQty <= p.minStockLevel ? 'low' : 'in';
+
       const base = {
         ...p,
         openingStockInitialized: toBool(p.openingStockInitialized),
@@ -167,18 +175,23 @@ export async function listProducts(params: {
         quarantinedQty: bd?.quarantinedQty || 0,
         activeBatchCount: bd?.activeBatchCount || 0,
         nearestExpiryDate: bd?.nearestExpiryDate || null,
-        currentQty: params.role === 'owner' ? onHandQty : saleableQty,
+        currentQty: params.posOnly ? saleableQty : onHandQty,
+        stockState,
+        isSoldOut: saleableQty <= 0,
         weightedAverageCostPaisa: wac,
         inventoryValuationPaisa: valuation,
       };
       if (params.role !== 'owner') {
         const sanitized = sanitizeProductForRole(base, params.role);
-        const {
-          preferredSupplierId: _psId,
-          preferredSupplierName: _psName,
-          ...sellerSafe
-        } = sanitized;
-        return sellerSafe;
+        if (params.posOnly) {
+          const {
+            preferredSupplierId: _psId,
+            preferredSupplierName: _psName,
+            ...sellerSafe
+          } = sanitized;
+          return sellerSafe;
+        }
+        return sanitized;
       }
       return base;
     }),
@@ -191,7 +204,12 @@ export async function listProducts(params: {
   };
 }
 
-export async function getProductDetail(id: number, role: 'owner' | 'seller') {
+export async function getProductDetail(
+  id: number,
+  role: 'owner' | 'seller',
+  shopId?: number | null,
+  actor?: { id: number; role: string; ipAddress?: string | null }
+) {
   const db = getRuntimeDb();
   const {
     categories,
@@ -200,6 +218,7 @@ export async function getProductDetail(id: number, role: 'owner' | 'seller') {
     inventoryMovements,
     productPriceHistory,
     products,
+    shops,
     stockPurchases,
     suppliers,
     users,
@@ -210,6 +229,9 @@ export async function getProductDetail(id: number, role: 'owner' | 'seller') {
   const rows = await db
     .select({
       id: products.id,
+      shopId: products.shopId,
+      shopCode: shops.code,
+      shopName: shops.name,
       sku: products.sku,
       barcode: products.barcode,
       name: products.name,
@@ -238,6 +260,7 @@ export async function getProductDetail(id: number, role: 'owner' | 'seller') {
       updatedAt: products.updatedAt,
     })
     .from(products)
+    .leftJoin(shops, eq(products.shopId, shops.id))
     .leftJoin(categories, eq(products.categoryId, categories.id))
     .leftJoin(inventoryBalances, eq(products.id, inventoryBalances.productId))
     .leftJoin(suppliers, eq(products.preferredSupplierId, suppliers.id))
@@ -245,9 +268,29 @@ export async function getProductDetail(id: number, role: 'owner' | 'seller') {
     .limit(1);
 
   if (rows.length === 0) return null;
-  if (role !== 'owner' && rows[0].status !== 'active') return null;
 
   const raw = rows[0];
+  if (shopId && raw.shopId !== shopId) {
+    if (actor?.role === 'seller') {
+      await writeAuditLog({
+        shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'product',
+        entityId: id,
+        newValues: { recordShopId: raw.shopId, actorShopId: shopId },
+        ipAddress: actor.ipAddress ?? null,
+      }).catch(() => {});
+    }
+    throw new ShopAccessError(
+      403,
+      'CROSS_SHOP_ACCESS_DENIED',
+      'Access denied: Product belongs to another shop.'
+    );
+  }
+
   const breakdownMap = await getProductStockBreakdownMap(db, [id]);
   const bd = breakdownMap.get(id);
   const onHandQty = Number(raw.currentQty ?? 0);
@@ -255,31 +298,24 @@ export async function getProductDetail(id: number, role: 'owner' | 'seller') {
 
   const wac = Number(raw.weightedAverageCostPaisa ?? raw.purchasePricePaisa ?? 0);
   const valuation = Number(BigInt(Math.max(0, onHandQty)) * BigInt(Math.max(0, wac)));
-  const productBase = sanitizeProductForRole(
-    {
-      ...raw,
-      openingStockInitialized: toBool(raw.openingStockInitialized),
-      onHandQty,
-      saleableQty,
-      expiredOnHandQty: bd?.expiredOnHandQty || 0,
-      quarantinedQty: bd?.quarantinedQty || 0,
-      activeBatchCount: bd?.activeBatchCount || 0,
-      nearestExpiryDate: bd?.nearestExpiryDate || null,
-      currentQty: role === 'owner' ? onHandQty : saleableQty,
-      weightedAverageCostPaisa: wac,
-      inventoryValuationPaisa: valuation,
-    },
-    role
-  );
+  const stockState: 'out' | 'low' | 'in' =
+    saleableQty <= 0 ? 'out' : saleableQty <= raw.minStockLevel ? 'low' : 'in';
 
-  if (role !== 'owner') {
-    const {
-      preferredSupplierId: _psId,
-      preferredSupplierName: _psName,
-      ...sellerSafeProduct
-    } = productBase;
-    return { product: sellerSafeProduct, priceHistory: [], stockHistory: [], batches: [] };
-  }
+  const productBase = {
+    ...raw,
+    openingStockInitialized: toBool(raw.openingStockInitialized),
+    onHandQty,
+    saleableQty,
+    expiredOnHandQty: bd?.expiredOnHandQty || 0,
+    quarantinedQty: bd?.quarantinedQty || 0,
+    activeBatchCount: bd?.activeBatchCount || 0,
+    nearestExpiryDate: bd?.nearestExpiryDate || null,
+    currentQty: onHandQty,
+    stockState,
+    isSoldOut: saleableQty <= 0,
+    weightedAverageCostPaisa: wac,
+    inventoryValuationPaisa: valuation,
+  };
 
   const todayYmd = todayKarachiYmd();
   const [priceHistory, stockHistory, batchRows] = await Promise.all([
@@ -355,34 +391,62 @@ export async function getProductDetail(id: number, role: 'owner' | 'seller') {
       ),
   ]);
 
-  const batches = batchRows.map((b) =>
-    sanitizeBatchForRole(
-      {
-        ...b,
-        effectiveStatus: getEffectiveBatchStatus(b.status, b.remainingQuantity, b.expiryDate, todayYmd),
-        daysUntilExpiry: b.expiryDate ? diffKarachiDays(todayYmd, b.expiryDate) : null,
-        remainingCostValuePaisa: Number(
-          BigInt(Math.max(0, b.remainingQuantity)) * BigInt(Math.max(0, b.unitCostSnapshotPaisa))
-        ),
-      },
-      role
-    )
-  );
+  const batches = batchRows.map((b) => ({
+    ...b,
+    effectiveStatus: getEffectiveBatchStatus(b.status, b.remainingQuantity, b.expiryDate, todayYmd),
+    daysUntilExpiry: b.expiryDate ? diffKarachiDays(todayYmd, b.expiryDate) : null,
+    remainingCostValuePaisa: Number(
+      BigInt(Math.max(0, b.remainingQuantity)) * BigInt(Math.max(0, b.unitCostSnapshotPaisa))
+    ),
+  }));
 
+  if (role !== 'owner') {
+    return {
+      product: sanitizeProductForRole(productBase, role),
+      priceHistory: [],
+      stockHistory,
+      batches: batches.map((b) => sanitizeBatchForRole(b, role)),
+    };
+  }
   return { product: productBase, priceHistory, stockHistory, batches };
 }
 
-export async function getProductPriceHistory(productId: number) {
+export async function getProductPriceHistory(
+  productId: number,
+  shopId?: number | null,
+  actor?: { id: number; role: string; ipAddress?: string | null }
+) {
   const db = getRuntimeDb();
   const { productPriceHistory, products, users } = getRuntimeTables();
 
   const existing = await db
-    .select({ id: products.id, name: products.name, sku: products.sku })
+    .select({ id: products.id, shopId: products.shopId, name: products.name, sku: products.sku })
     .from(products)
     .where(eq(products.id, productId))
     .limit(1);
 
   if (existing.length === 0) return null;
+
+  if (shopId && existing[0].shopId !== shopId) {
+    if (actor?.role === 'seller') {
+      await writeAuditLog({
+        shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'product',
+        entityId: productId,
+        newValues: { recordShopId: existing[0].shopId, actorShopId: shopId },
+        ipAddress: actor.ipAddress ?? null,
+      }).catch(() => {});
+    }
+    throw new ShopAccessError(
+      403,
+      'CROSS_SHOP_ACCESS_DENIED',
+      'Access denied: Product belongs to another shop.'
+    );
+  }
 
   const priceHistory = await db
     .select({
@@ -410,8 +474,9 @@ export async function getProductPriceHistory(productId: number) {
 }
 
 export async function createProduct(
-  actor: { id: number; role: string },
+  actor: { id: number; role: string; shopId?: number | null },
   input: {
+    shopId?: number | null;
     sku: string;
     barcode?: string | null;
     name: string;
@@ -436,6 +501,24 @@ export async function createProduct(
   },
   ipAddress?: string | null
 ) {
+  if (actor.role === 'seller' && (!actor.shopId || actor.shopId <= 0)) {
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'SHOP_NOT_ASSIGNED',
+      error: 'No active shop is assigned to this shopkeeper account.',
+    };
+  }
+  const targetShopId = actor.role === 'seller' ? actor.shopId : (input.shopId ?? actor.shopId ?? null);
+  if (!targetShopId || targetShopId <= 0) {
+    return {
+      ok: false as const,
+      status: 400,
+      code: 'SHOP_REQUIRED_FOR_WRITE',
+      error: 'A specific active shop must be selected to create a product',
+    };
+  }
+
   const db = getRuntimeDb();
   const {
     categories,
@@ -454,7 +537,12 @@ export async function createProduct(
 
   if (input.categoryId !== null && input.categoryId !== undefined) {
     const cat = await db
-      .select({ id: categories.id, status: categories.status, isActive: categories.isActive })
+      .select({
+        id: categories.id,
+        shopId: categories.shopId,
+        status: categories.status,
+        isActive: categories.isActive,
+      })
       .from(categories)
       .where(eq(categories.id, input.categoryId))
       .limit(1);
@@ -465,6 +553,14 @@ export async function createProduct(
         status: 400,
         code: 'INVALID_CATEGORY',
         error: 'Selected category does not exist',
+      };
+    }
+    if (cat[0].shopId !== targetShopId) {
+      return {
+        ok: false as const,
+        status: 400,
+        code: 'CROSS_SHOP_REFERENCE',
+        error: 'Selected category belongs to a different shop',
       };
     }
     if (cat[0].status !== 'active' || !cat[0].isActive) {
@@ -479,7 +575,7 @@ export async function createProduct(
 
   if (input.preferredSupplierId !== null && input.preferredSupplierId !== undefined) {
     const sup = await db
-      .select({ id: suppliers.id, status: suppliers.status })
+      .select({ id: suppliers.id, shopId: suppliers.shopId, status: suppliers.status })
       .from(suppliers)
       .where(eq(suppliers.id, input.preferredSupplierId))
       .limit(1);
@@ -489,6 +585,14 @@ export async function createProduct(
         status: 400,
         code: 'INVALID_SUPPLIER',
         error: 'Selected preferred supplier does not exist',
+      };
+    }
+    if (sup[0].shopId !== targetShopId) {
+      return {
+        ok: false as const,
+        status: 400,
+        code: 'CROSS_SHOP_REFERENCE',
+        error: 'Selected preferred supplier belongs to a different shop',
       };
     }
     if (sup[0].status !== 'active') {
@@ -531,7 +635,7 @@ export async function createProduct(
       };
     }
     const asset = await db
-      .select({ storageKey: uploadedAssets.storageKey })
+      .select({ storageKey: uploadedAssets.storageKey, shopId: uploadedAssets.shopId })
       .from(uploadedAssets)
       .where(eq(uploadedAssets.storageKey, input.imageStorageKey))
       .limit(1);
@@ -543,6 +647,14 @@ export async function createProduct(
         error: 'Uploaded product image record was not found. Please upload again.',
       };
     }
+    if (asset[0].shopId !== null && asset[0].shopId !== targetShopId) {
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'CROSS_SHOP_ASSET_FORBIDDEN',
+        error: 'Uploaded image belongs to another shop',
+      };
+    }
     validatedImageKey = asset[0].storageKey;
     validatedImageUrl = `/api/images/${asset[0].storageKey}`;
   }
@@ -550,14 +662,14 @@ export async function createProduct(
   const dupSku = await db
     .select({ id: products.id })
     .from(products)
-    .where(eq(products.normalizedSku, normalizedSku))
+    .where(and(eq(products.shopId, targetShopId), eq(products.normalizedSku, normalizedSku)))
     .limit(1);
   if (dupSku.length > 0) {
     return {
       ok: false as const,
       status: 409,
       code: 'DUPLICATE_SKU',
-      error: 'A product with this SKU already exists',
+      error: 'A product with this SKU already exists in this shop',
     };
   }
 
@@ -565,23 +677,25 @@ export async function createProduct(
     const dupBarcode = await db
       .select({ id: products.id })
       .from(products)
-      .where(eq(products.normalizedBarcode, normalizedBarcode))
+      .where(and(eq(products.shopId, targetShopId), eq(products.normalizedBarcode, normalizedBarcode)))
       .limit(1);
     if (dupBarcode.length > 0) {
       return {
         ok: false as const,
         status: 409,
         code: 'DUPLICATE_BARCODE',
-        error: 'A product with this barcode already exists',
+        error: 'A product with this barcode already exists in this shop',
       };
     }
   }
 
   try {
     const created = await runInRuntimeTransaction(async (tx) => {
+      await assertShopActiveForWrite(tx, targetShopId, actor);
       const [prod] = await tx
         .insert(products)
         .values({
+          shopId: targetShopId,
           sku,
           normalizedSku,
           barcode,
@@ -607,6 +721,7 @@ export async function createProduct(
         .returning();
 
       await tx.insert(inventoryBalances).values({
+        shopId: targetShopId,
         productId: prod.id,
         quantityOnHand: input.openingQty,
         weightedAverageCostPaisa: input.purchasePricePkr,
@@ -618,6 +733,7 @@ export async function createProduct(
         const [openingBatch] = await tx
           .insert(inventoryBatches)
           .values({
+            shopId: targetShopId,
             batchNumber: batchNum,
             productId: prod.id,
             manufacturingDate: input.openingManufacturingDate || null,
@@ -635,6 +751,7 @@ export async function createProduct(
 
         const totalCostPaisa = Number(BigInt(input.openingQty) * BigInt(input.purchasePricePkr));
         await tx.insert(inventoryMovements).values({
+          shopId: targetShopId,
           productId: prod.id,
           batchId: openingBatch.id,
           batchNumberSnapshot: openingBatch.batchNumber,
@@ -653,6 +770,7 @@ export async function createProduct(
 
       await writeAuditLog(
         {
+          shopId: targetShopId,
           userId: actor.id,
           userRole: actor.role,
           action: 'PRODUCT_CREATED',
@@ -669,12 +787,15 @@ export async function createProduct(
 
     return { ok: true as const, product: created };
   } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
     if (isUniqueConstraintError(err)) {
       return {
         ok: false as const,
         status: 409,
         code: 'DUPLICATE_PRODUCT',
-        error: 'A product with this SKU or barcode already exists',
+        error: 'A product with this SKU or barcode already exists in this shop',
       };
     }
     throw err;
@@ -682,7 +803,7 @@ export async function createProduct(
 }
 
 export async function updateProduct(
-  actor: { id: number; role: string },
+  actor: { id: number; role: string; shopId?: number | null },
   id: number,
   input: {
     sku?: string;
@@ -706,6 +827,14 @@ export async function updateProduct(
   },
   ipAddress?: string | null
 ) {
+  if (actor.role === 'seller' && (!actor.shopId || actor.shopId <= 0)) {
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'SHOP_NOT_ASSIGNED',
+      error: 'No active shop is assigned to this shopkeeper account.',
+    };
+  }
   const db = getRuntimeDb();
   const {
     categories,
@@ -721,13 +850,40 @@ export async function updateProduct(
   }
   const existing = existingRows[0];
 
+  if (actor.shopId && existing.shopId !== actor.shopId) {
+    if (actor.role === 'seller') {
+      await writeAuditLog({
+        shopId: actor.shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'product',
+        entityId: id,
+        newValues: { recordShopId: existing.shopId, actorShopId: actor.shopId },
+        ipAddress,
+      }).catch(() => {});
+    }
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'CROSS_SHOP_ACCESS_DENIED',
+      error: 'Access denied: Product belongs to another shop.',
+    };
+  }
+
   if (
     input.categoryId !== undefined &&
     input.categoryId !== null &&
     input.categoryId !== existing.categoryId
   ) {
     const cat = await db
-      .select({ id: categories.id, status: categories.status, isActive: categories.isActive })
+      .select({
+        id: categories.id,
+        shopId: categories.shopId,
+        status: categories.status,
+        isActive: categories.isActive,
+      })
       .from(categories)
       .where(eq(categories.id, input.categoryId))
       .limit(1);
@@ -738,6 +894,14 @@ export async function updateProduct(
         status: 400,
         code: 'INVALID_CATEGORY',
         error: 'Selected category does not exist',
+      };
+    }
+    if (cat[0].shopId !== existing.shopId) {
+      return {
+        ok: false as const,
+        status: 400,
+        code: 'CROSS_SHOP_REFERENCE',
+        error: 'Selected category belongs to a different shop',
       };
     }
     if (cat[0].status !== 'active' || !cat[0].isActive) {
@@ -752,7 +916,7 @@ export async function updateProduct(
 
   if (input.preferredSupplierId !== undefined && input.preferredSupplierId !== null) {
     const sup = await db
-      .select({ id: suppliers.id, status: suppliers.status })
+      .select({ id: suppliers.id, shopId: suppliers.shopId, status: suppliers.status })
       .from(suppliers)
       .where(eq(suppliers.id, input.preferredSupplierId))
       .limit(1);
@@ -762,6 +926,14 @@ export async function updateProduct(
         status: 400,
         code: 'INVALID_SUPPLIER',
         error: 'Selected preferred supplier does not exist',
+      };
+    }
+    if (sup[0].shopId !== existing.shopId) {
+      return {
+        ok: false as const,
+        status: 400,
+        code: 'CROSS_SHOP_REFERENCE',
+        error: 'Selected preferred supplier belongs to a different shop',
       };
     }
     if (sup[0].status !== 'active') {
@@ -780,14 +952,20 @@ export async function updateProduct(
     const dupSku = await db
       .select({ id: products.id })
       .from(products)
-      .where(and(eq(products.normalizedSku, nextNormalizedSku), ne(products.id, id)))
+      .where(
+        and(
+          eq(products.shopId, existing.shopId),
+          eq(products.normalizedSku, nextNormalizedSku),
+          ne(products.id, id)
+        )
+      )
       .limit(1);
     if (dupSku.length > 0) {
       return {
         ok: false as const,
         status: 409,
         code: 'DUPLICATE_SKU',
-        error: 'SKU already belongs to another product',
+        error: 'SKU already belongs to another product in this shop',
       };
     }
   }
@@ -803,14 +981,20 @@ export async function updateProduct(
     const dupBarcode = await db
       .select({ id: products.id })
       .from(products)
-      .where(and(eq(products.normalizedBarcode, nextNormalizedBarcode), ne(products.id, id)))
+      .where(
+        and(
+          eq(products.shopId, existing.shopId),
+          eq(products.normalizedBarcode, nextNormalizedBarcode),
+          ne(products.id, id)
+        )
+      )
       .limit(1);
     if (dupBarcode.length > 0) {
       return {
         ok: false as const,
         status: 409,
         code: 'DUPLICATE_BARCODE',
-        error: 'Barcode already belongs to another product',
+        error: 'Barcode already belongs to another product in this shop',
       };
     }
   }
@@ -836,7 +1020,7 @@ export async function updateProduct(
         };
       }
       const asset = await db
-        .select({ storageKey: uploadedAssets.storageKey })
+        .select({ storageKey: uploadedAssets.storageKey, shopId: uploadedAssets.shopId })
         .from(uploadedAssets)
         .where(eq(uploadedAssets.storageKey, input.imageStorageKey))
         .limit(1);
@@ -846,6 +1030,14 @@ export async function updateProduct(
           status: 400,
           code: 'IMAGE_NOT_FOUND',
           error: 'Uploaded product image record was not found. Please upload again.',
+        };
+      }
+      if (asset[0].shopId !== null && asset[0].shopId !== existing.shopId) {
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'CROSS_SHOP_ASSET_FORBIDDEN',
+          error: 'Uploaded image belongs to another shop',
         };
       }
       nextImageKey = asset[0].storageKey;
@@ -870,6 +1062,7 @@ export async function updateProduct(
 
   try {
     const updated = await runInRuntimeTransaction(async (tx) => {
+      await assertShopActiveForWrite(tx, existing.shopId, actor);
       const [prod] = await tx
         .update(products)
         .set({
@@ -906,10 +1099,13 @@ export async function updateProduct(
         .where(eq(products.id, id))
         .returning();
 
-      const reason = input.priceChangeReason?.trim() || 'Updated by owner';
+      const reason =
+        input.priceChangeReason?.trim() ||
+        (actor.role === 'seller' ? 'Updated by shopkeeper' : 'Updated by owner');
 
       if (purchaseChanged) {
         await tx.insert(productPriceHistory).values({
+          shopId: existing.shopId,
           productId: id,
           priceType: 'purchase',
           previousPricePaisa: existing.purchasePricePaisa,
@@ -924,6 +1120,7 @@ export async function updateProduct(
 
         await writeAuditLog(
           {
+            shopId: existing.shopId,
             userId: actor.id,
             userRole: actor.role,
             action: 'PRODUCT_PURCHASE_PRICE_CHANGED',
@@ -939,6 +1136,7 @@ export async function updateProduct(
 
       if (sellingChanged) {
         await tx.insert(productPriceHistory).values({
+          shopId: existing.shopId,
           productId: id,
           priceType: 'selling',
           previousPricePaisa: existing.sellingPricePaisa,
@@ -953,6 +1151,7 @@ export async function updateProduct(
 
         await writeAuditLog(
           {
+            shopId: existing.shopId,
             userId: actor.id,
             userRole: actor.role,
             action: 'PRODUCT_SELLING_PRICE_CHANGED',
@@ -969,6 +1168,7 @@ export async function updateProduct(
       if (imageChanged) {
         await writeAuditLog(
           {
+            shopId: existing.shopId,
             userId: actor.id,
             userRole: actor.role,
             action: nextImageKey ? 'PRODUCT_IMAGE_REPLACED' : 'PRODUCT_IMAGE_REMOVED',
@@ -984,6 +1184,7 @@ export async function updateProduct(
 
       await writeAuditLog(
         {
+          shopId: existing.shopId,
           userId: actor.id,
           userRole: actor.role,
           action: 'PRODUCT_UPDATED',
@@ -1005,12 +1206,15 @@ export async function updateProduct(
 
     return { ok: true as const, product: updated };
   } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
     if (isUniqueConstraintError(err)) {
       return {
         ok: false as const,
         status: 409,
         code: 'DUPLICATE_PRODUCT',
-        error: 'SKU or barcode already belongs to another product',
+        error: 'SKU or barcode already belongs to another product in this shop',
       };
     }
     throw err;
@@ -1018,11 +1222,19 @@ export async function updateProduct(
 }
 
 export async function setProductStatus(
-  actor: { id: number; role: string },
+  actor: { id: number; role: string; shopId?: number | null },
   id: number,
   targetStatus: 'active' | 'archived',
   ipAddress?: string | null
 ) {
+  if (actor.role === 'seller' && (!actor.shopId || actor.shopId <= 0)) {
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'SHOP_NOT_ASSIGNED',
+      error: 'No active shop is assigned to this shopkeeper account.',
+    };
+  }
   const db = getRuntimeDb();
   const { products } = getRuntimeTables();
 
@@ -1032,38 +1244,78 @@ export async function setProductStatus(
   }
   const existing = existingRows[0];
 
-  const updated = await runInRuntimeTransaction(async (tx) => {
-    const [prod] = await tx
-      .update(products)
-      .set({ status: targetStatus, updatedAt: new Date() })
-      .where(eq(products.id, id))
-      .returning();
-
-    await writeAuditLog(
-      {
+  if (actor.shopId && existing.shopId !== actor.shopId) {
+    if (actor.role === 'seller') {
+      await writeAuditLog({
+        shopId: actor.shopId,
         userId: actor.id,
         userRole: actor.role,
-        action: targetStatus === 'archived' ? 'PRODUCT_ARCHIVED' : 'PRODUCT_RESTORED',
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
         entityType: 'product',
         entityId: id,
-        previousValues: { status: existing.status },
-        newValues: { status: prod.status },
+        newValues: { recordShopId: existing.shopId, actorShopId: actor.shopId },
         ipAddress,
-      },
-      tx
-    );
+      }).catch(() => {});
+    }
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'CROSS_SHOP_ACCESS_DENIED',
+      error: 'Access denied: Product belongs to another shop.',
+    };
+  }
 
-    return prod;
-  });
+  let updated;
+  try {
+    updated = await runInRuntimeTransaction(async (tx) => {
+      await assertShopActiveForWrite(tx, existing.shopId, actor);
+      const [prod] = await tx
+        .update(products)
+        .set({ status: targetStatus, updatedAt: new Date() })
+        .where(eq(products.id, id))
+        .returning();
+
+      await writeAuditLog(
+        {
+          shopId: existing.shopId,
+          userId: actor.id,
+          userRole: actor.role,
+          action: targetStatus === 'archived' ? 'PRODUCT_ARCHIVED' : 'PRODUCT_RESTORED',
+          entityType: 'product',
+          entityId: id,
+          previousValues: { status: existing.status },
+          newValues: { status: prod.status },
+          ipAddress,
+        },
+        tx
+      );
+
+      return prod;
+    });
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
+    throw err;
+  }
 
   return { ok: true as const, product: updated };
 }
 
 export async function removeProductImage(
-  actor: { id: number; role: string },
+  actor: { id: number; role: string; shopId?: number | null },
   id: number,
   ipAddress?: string | null
 ) {
+  if (actor.role === 'seller' && (!actor.shopId || actor.shopId <= 0)) {
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'SHOP_NOT_ASSIGNED',
+      error: 'No active shop is assigned to this shopkeeper account.',
+    };
+  }
   const db = getRuntimeDb();
   const { products } = getRuntimeTables();
 
@@ -1072,39 +1324,153 @@ export async function removeProductImage(
     return { ok: false as const, status: 404, code: 'NOT_FOUND', error: 'Product not found' };
   }
   const existing = existingRows[0];
-  const previousKey = existing.imageStorageKey;
 
-  const updated = await runInRuntimeTransaction(async (tx) => {
-    const [prod] = await tx
-      .update(products)
-      .set({
-        imageUrl: null,
-        imageStorageKey: null,
-        updatedAt: new Date(),
-      })
-      .where(eq(products.id, id))
-      .returning();
-
-    await writeAuditLog(
-      {
+  if (actor.shopId && existing.shopId !== actor.shopId) {
+    if (actor.role === 'seller') {
+      await writeAuditLog({
+        shopId: actor.shopId,
         userId: actor.id,
         userRole: actor.role,
-        action: 'PRODUCT_IMAGE_REMOVED',
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
         entityType: 'product',
         entityId: id,
-        previousValues: { imageStorageKey: previousKey },
-        newValues: { imageStorageKey: null },
+        newValues: { recordShopId: existing.shopId, actorShopId: actor.shopId },
         ipAddress,
-      },
-      tx
-    );
+      }).catch(() => {});
+    }
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'CROSS_SHOP_ACCESS_DENIED',
+      error: 'Access denied: Product belongs to another shop.',
+    };
+  }
 
-    return prod;
-  });
+  const previousKey = existing.imageStorageKey;
+
+  let updated;
+  try {
+    updated = await runInRuntimeTransaction(async (tx) => {
+      await assertShopActiveForWrite(tx, existing.shopId, actor);
+      const [prod] = await tx
+        .update(products)
+        .set({
+          imageUrl: null,
+          imageStorageKey: null,
+          updatedAt: new Date(),
+        })
+        .where(eq(products.id, id))
+        .returning();
+
+      await writeAuditLog(
+        {
+          shopId: existing.shopId,
+          userId: actor.id,
+          userRole: actor.role,
+          action: 'PRODUCT_IMAGE_REMOVED',
+          entityType: 'product',
+          entityId: id,
+          previousValues: { imageStorageKey: previousKey },
+          newValues: { imageStorageKey: null },
+          ipAddress,
+        },
+        tx
+      );
+
+      return prod;
+    });
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
+    throw err;
+  }
 
   if (previousKey) {
     await deleteAssetIfUnreferenced(previousKey);
   }
 
   return { ok: true as const, product: updated };
+}
+
+export async function deleteProductSafe(
+  actor: { id: number; role: string },
+  id: number,
+  ipAddress?: string | null
+) {
+  if (actor.role !== 'owner') {
+    return { ok: false as const, status: 403, code: 'FORBIDDEN', error: 'Only the owner can delete products.' };
+  }
+
+  const db = getRuntimeDb();
+  const {
+    inventoryBalances,
+    inventoryBatches,
+    inventoryMovements,
+    orderItems,
+    productAlertStates,
+    productPriceHistory,
+    products,
+    returnItems,
+    stockCountItems,
+    stockPurchaseItems,
+  } = getRuntimeTables();
+
+  const [existing] = await db.select().from(products).where(eq(products.id, id)).limit(1);
+  if (!existing) {
+    return { ok: false as const, status: 404, code: 'NOT_FOUND', error: 'Product not found' };
+  }
+
+  const [[linkedOrder], [linkedPurchase], [linkedReturn], [linkedCount]] = await Promise.all([
+    db.select({ id: orderItems.id }).from(orderItems).where(eq(orderItems.productId, id)).limit(1),
+    db.select({ id: stockPurchaseItems.id }).from(stockPurchaseItems).where(eq(stockPurchaseItems.productId, id)).limit(1),
+    db.select({ id: returnItems.id }).from(returnItems).where(eq(returnItems.productId, id)).limit(1),
+    db.select({ id: stockCountItems.id }).from(stockCountItems).where(eq(stockCountItems.productId, id)).limit(1),
+  ]);
+
+  if (linkedOrder || linkedPurchase || linkedReturn || linkedCount) {
+    return {
+      ok: false as const,
+      status: 409,
+      code: 'PRODUCT_IN_USE',
+      error: 'Cannot delete a product with sales, purchase, return, or stock-count history. Archive it instead.',
+    };
+  }
+
+  try {
+    await runInRuntimeTransaction(async (tx) => {
+      await assertShopActiveForWrite(tx, existing.shopId, actor);
+      await tx.delete(productAlertStates).where(eq(productAlertStates.productId, id));
+      await tx.delete(inventoryMovements).where(eq(inventoryMovements.productId, id));
+      await tx.delete(inventoryBatches).where(eq(inventoryBatches.productId, id));
+      await tx.delete(inventoryBalances).where(eq(inventoryBalances.productId, id));
+      await tx.delete(productPriceHistory).where(eq(productPriceHistory.productId, id));
+      await tx.delete(products).where(eq(products.id, id));
+      await writeAuditLog(
+        {
+          shopId: existing.shopId,
+          userId: actor.id,
+          userRole: actor.role,
+          action: 'PRODUCT_DELETED',
+          entityType: 'product',
+          entityId: id,
+          previousValues: existing,
+          ipAddress,
+        },
+        tx
+      );
+    });
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
+    throw err;
+  }
+
+  if (existing.imageStorageKey) {
+    await deleteAssetIfUnreferenced(existing.imageStorageKey);
+  }
+
+  return { ok: true as const };
 }

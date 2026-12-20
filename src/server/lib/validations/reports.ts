@@ -71,6 +71,7 @@ export const reportFilterSchema = z
     end: z.string().trim().optional(),
     viewMode: z.enum(['transaction_date', 'original_order']).default('transaction_date'),
     granularity: z.enum(['daily', 'weekly', 'monthly']).default('daily'),
+    shopId: z.coerce.number().int().positive().optional(),
     sellerId: z.coerce.number().int().positive().optional(),
     productId: z.coerce.number().int().positive().optional(),
     categoryId: z.coerce.number().int().positive().optional(),

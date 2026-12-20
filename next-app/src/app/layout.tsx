@@ -4,13 +4,13 @@ import { VelaCoreProviders } from '../components/VelaCoreProviders.tsx';
 import './globals.css';
 
 export const metadata: Metadata = {
-  title: 'VelaCore — Retail POS & Shop Management',
+  title: 'VelaCore — Multi-Shop Retail POS & Management',
   description:
-    'VelaCore single-shop retail POS, inventory, stock purchases, seller-authorized returns, and financial management system.',
+    'VelaCore owner-controlled multi-shop retail POS, branch inventory, stock purchases, shopkeeper returns, and consolidated financial management.',
   openGraph: {
-    title: 'VelaCore — Retail POS & Shop Management',
+    title: 'VelaCore — Multi-Shop Retail POS & Management',
     description:
-      'Professional single-shop retail POS, inventory, sales, returns, and financial ledger.',
+      'Owner-controlled multi-shop retail POS, branch inventory, sales, returns, and consolidated financial ledger.',
     type: 'website',
   },
   twitter: {

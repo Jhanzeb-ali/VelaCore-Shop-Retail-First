@@ -36,7 +36,11 @@ export async function PATCH(
     if (!parsed.ok) return parsed.response;
 
     const result = await markNotificationAsRead(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
+      {
+        id: auth.auth.user.id,
+        role: auth.auth.user.role,
+        assignedShopId: auth.auth.user.assignedShopId ?? null,
+      },
       id,
       parsed.data.isRead
     );

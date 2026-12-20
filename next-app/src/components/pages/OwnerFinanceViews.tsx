@@ -6,6 +6,7 @@ import { CustomersPage } from '@velacore/pages/CustomersPage.tsx';
 import { CustomerReportsPage } from '@velacore/pages/CustomerReportsPage.tsx';
 import { CustomerDetailPage } from '@velacore/pages/CustomerDetailPage.tsx';
 import { SellersPage } from '@velacore/pages/SellersPage.tsx';
+import { ShopsPage } from '@velacore/pages/ShopsPage.tsx';
 import { ExpensesPage } from '@velacore/pages/ExpensesPage.tsx';
 import { AccountingOverviewPage } from '@velacore/pages/AccountingOverviewPage.tsx';
 import {
@@ -54,6 +55,11 @@ export function CustomerReportsView() {
 export function CustomerDetailView({ customerId }: { customerId: number }) {
   const onNavigate = useNav();
   return <CustomerDetailPage customerId={customerId} onNavigate={onNavigate} />;
+}
+
+export function ShopsView() {
+  const onNavigate = useNav();
+  return <ShopsPage onNavigate={onNavigate} />;
 }
 
 export function SellersView() {

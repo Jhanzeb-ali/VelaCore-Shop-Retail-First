@@ -1,5 +1,5 @@
 import type { NextRequest } from 'next/server';
-import { desc, eq, gte, inArray, ne, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, ne, or, sql, type AnyColumn, type SQL } from 'drizzle-orm';
 import { getRuntimeDb, getRuntimeTables } from '@velacore/db/runtime.ts';
 import {
   getDateRangeBounds,
@@ -9,11 +9,18 @@ import {
   authenticateRequest,
   handleApiError,
   jsonOk,
+  resolveRouteShopScope,
 } from '../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 30;
+
+function scopeCond(col: AnyColumn, shopId: number | null, shopIds: number[] | null): SQL | undefined {
+  if (shopId) return eq(col, shopId);
+  if (shopIds && shopIds.length > 0) return inArray(col, shopIds);
+  return undefined;
+}
 
 export async function GET(req: NextRequest) {
   try {
@@ -22,6 +29,8 @@ export async function GET(req: NextRequest) {
       ownerOnly: true,
     });
     if (!auth.ok) return auth.response;
+
+    const scope = await resolveRouteShopScope(req, auth.auth);
 
     const db = getRuntimeDb();
     const {
@@ -40,6 +49,13 @@ export async function GET(req: NextRequest) {
     const weekBounds = getDateRangeBounds('current_week');
     const monthBounds = getDateRangeBounds('current_month');
     const chartStart = getDateRangeBounds('last30days').start;
+
+    const ordShop = scopeCond(orders.shopId, scope.shopId, scope.shopIds);
+    const retShop = scopeCond(returns.shopId, scope.shopId, scope.shopIds);
+    const payShop = scopeCond(payments.shopId, scope.shopId, scope.shopIds);
+    const prodShop = scopeCond(products.shopId, scope.shopId, scope.shopIds);
+    const catShop = scopeCond(categories.shopId, scope.shopId, scope.shopIds);
+    const userShop = scopeCond(users.assignedShopId, scope.shopId, scope.shopIds);
 
     const [
       allOrders,
@@ -67,7 +83,7 @@ export async function GET(req: NextRequest) {
         .from(orders)
         .innerJoin(customers, eq(orders.customerId, customers.id))
         .innerJoin(users, eq(orders.sellerId, users.id))
-        .where(ne(orders.orderStatus, 'cancelled'))
+        .where(ordShop ? and(ne(orders.orderStatus, 'cancelled'), ordShop) : ne(orders.orderStatus, 'cancelled'))
         .orderBy(desc(orders.createdAt)),
       db
         .select({
@@ -78,7 +94,8 @@ export async function GET(req: NextRequest) {
           flaggedForReview: returns.flaggedForReview,
           createdAt: returns.createdAt,
         })
-        .from(returns),
+        .from(returns)
+        .where(retShop),
       db
         .select({
           id: payments.id,
@@ -88,7 +105,7 @@ export async function GET(req: NextRequest) {
           createdAt: payments.createdAt,
         })
         .from(payments)
-        .where(gte(payments.createdAt, chartStart)),
+        .where(payShop ? and(gte(payments.createdAt, chartStart), payShop) : gte(payments.createdAt, chartStart)),
       db
         .select({
           id: products.id,
@@ -101,7 +118,8 @@ export async function GET(req: NextRequest) {
           status: products.status,
         })
         .from(products)
-        .leftJoin(inventoryBalances, eq(products.id, inventoryBalances.productId)),
+        .leftJoin(inventoryBalances, eq(products.id, inventoryBalances.productId))
+        .where(prodShop),
       db
         .select({
           id: users.id,
@@ -110,8 +128,9 @@ export async function GET(req: NextRequest) {
           role: users.role,
           isActive: users.isActive,
         })
-        .from(users),
-      db.select().from(categories),
+        .from(users)
+        .where(userShop ? or(userShop, eq(users.role, 'owner')) : undefined),
+      db.select().from(categories).where(catShop),
     ]);
 
     const inRange = (d: Date, b: { start: Date; end: Date }) => d >= b.start && d <= b.end;
@@ -244,25 +263,27 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    const sellerPerf = allUsers.map((u) => {
-      const sOrders = allOrders.filter((o) => o.sellerId === u.id);
-      const sReturns = allReturns.filter((r) => r.sellerId === u.id);
-      const grossPaisa = sOrders.reduce((s, o) => s + o.grandTotalPaisa, 0);
-      const returnsPaisa = sReturns.reduce((s, r) => s + r.totalRefundPaisa, 0);
-      return {
-        sellerId: u.id,
-        fullName: u.fullName,
-        username: u.username,
-        role: u.role,
-        isActive: u.isActive,
-        orderCount: sOrders.length,
-        returnCount: sReturns.length,
-        flaggedReturnsCount: sReturns.filter((r) => r.flaggedForReview).length,
-        grossSalesPaisa: grossPaisa,
-        returnsProcessedPaisa: returnsPaisa,
-        netContributionPaisa: grossPaisa - returnsPaisa,
-      };
-    });
+    const sellerPerf = allUsers
+      .map((u) => {
+        const sOrders = allOrders.filter((o) => o.sellerId === u.id);
+        const sReturns = allReturns.filter((r) => r.sellerId === u.id);
+        const grossPaisa = sOrders.reduce((s, o) => s + o.grandTotalPaisa, 0);
+        const returnsPaisa = sReturns.reduce((s, r) => s + r.totalRefundPaisa, 0);
+        return {
+          sellerId: u.id,
+          fullName: u.fullName,
+          username: u.username,
+          role: u.role,
+          isActive: u.isActive,
+          orderCount: sOrders.length,
+          returnCount: sReturns.length,
+          flaggedReturnsCount: sReturns.filter((r) => r.flaggedForReview).length,
+          grossSalesPaisa: grossPaisa,
+          returnsProcessedPaisa: returnsPaisa,
+          netContributionPaisa: grossPaisa - returnsPaisa,
+        };
+      })
+      .filter((u) => u.role !== 'owner' || u.orderCount > 0 || u.returnCount > 0);
 
     return jsonOk({
       cards: {

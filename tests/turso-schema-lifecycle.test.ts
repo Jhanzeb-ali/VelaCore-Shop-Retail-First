@@ -39,9 +39,11 @@ import {
   runWithTursoExecution,
 } from '../src/db/runtime.ts';
 import {
+  SQLITE_BUSINESS_TABLE_NAMES,
   chartOfAccounts,
   expenseCategories,
   expenses,
+  shops,
   users,
 } from '../src/db/sqlite-schema.ts';
 import { acquireLockLease, releaseLockLease } from '../src/server/lib/turso/primitives.ts';
@@ -207,7 +209,7 @@ describe('VelaCore Phase F1 — Schema Lifecycle, Startup Readiness & Accounting
       const fullInspect = await inspectTursoCompleteSchema(conn.client);
       assert.equal(fullInspect.allReady, true);
       assert.equal(fullInspect.totalFoundationTables, 4);
-      assert.equal(fullInspect.totalBusinessTables, 48);
+      assert.equal(fullInspect.totalBusinessTables, SQLITE_BUSINESS_TABLE_NAMES.length);
 
       // Insert live data and re-run migration -> must be a clean no-op and preserve data
       const [owner] = await conn.completeDb
@@ -508,6 +510,15 @@ describe('VelaCore Phase F1 — Schema Lifecycle, Startup Readiness & Accounting
         .where(eq(chartOfAccounts.code, '1000'));
 
       // Insert an unlinked legacy expense to verify fallback linking still works
+      await conn1.completeDb.insert(shops).values({
+        id: 1,
+        code: 'SHP001',
+        name: 'Primary Shop',
+        normalizedName: 'primary shop',
+        address: 'Karachi',
+        status: 'active',
+        isPrimary: true,
+      });
       const [u] = await conn1.completeDb
         .insert(users)
         .values({ username: 'acct_u', fullName: 'Acct User', role: 'owner' })
@@ -515,6 +526,7 @@ describe('VelaCore Phase F1 — Schema Lifecycle, Startup Readiness & Accounting
       const [unlinkedExp] = await conn1.completeDb
         .insert(expenses)
         .values({
+          shopId: 1,
           expenseNumber: 'EXP-LEGACY-1',
           category: 'Shop Rent',
           description: 'Legacy unlinked rent',

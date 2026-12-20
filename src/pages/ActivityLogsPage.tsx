@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Search } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi } from '../lib/format.ts';
+import { useAuth } from '../context/AuthContext.tsx';
 import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface AuditRow {
@@ -19,6 +20,8 @@ interface AuditRow {
 }
 
 export const ActivityLogsPage: React.FC = () => {
+  const { user } = useAuth();
+  const isOwner = user?.role === 'owner';
   const [logs, setLogs] = useState<AuditRow[]>([]);
   const [entityType, setEntityType] = useState('all');
   const [search, setSearch] = useState('');
@@ -68,13 +71,21 @@ export const ActivityLogsPage: React.FC = () => {
           <option value="all">All Entities</option>
           <option value="order">Sales Orders</option>
           <option value="return">Customer Returns</option>
-          <option value="product">Products & Pricing</option>
-          <option value="stock_purchase">Stock Purchases</option>
-          <option value="user">Users & Sellers</option>
-          <option value="session">Login / Logout</option>
-          <option value="expense">Expenses</option>
-          <option value="shop_settings">Settings</option>
-          <option value="backup">Backups</option>
+          <option value="payment">Payments</option>
+          <option value="customer">Customers</option>
+          <option value="product">Products</option>
+          <option value="stock_count">Stock Counts</option>
+          <option value="inventory_movement">Inventory Movements</option>
+          {isOwner && (
+            <>
+              <option value="stock_purchase">Stock Purchases</option>
+              <option value="user">Users &amp; Shopkeepers</option>
+              <option value="session">Login / Logout</option>
+              <option value="expense">Expenses</option>
+              <option value="shop_settings">Settings</option>
+              <option value="backup">Backups</option>
+            </>
+          )}
         </select>
       </div>
 
@@ -107,7 +118,13 @@ export const ActivityLogsPage: React.FC = () => {
                     </td>
                     <td className="px-4 py-3 text-xs">
                       <div className="font-medium text-slate-900">{l.userName || 'System'}</div>
-                      <div className="text-slate-400 capitalize">{l.userRole}</div>
+                      <div className="text-slate-400 capitalize">
+                        {l.userRole === 'seller'
+                          ? 'Shopkeeper'
+                          : l.userRole === 'owner'
+                          ? 'Owner'
+                          : l.userRole}
+                      </div>
                     </td>
                     <td className="px-4 py-3 font-mono text-xs font-semibold text-slate-800">
                       {l.action}

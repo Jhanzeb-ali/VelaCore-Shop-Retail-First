@@ -1,5 +1,5 @@
 import type { NextRequest } from 'next/server';
-import { and, desc, eq, gte, lte, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, lte, sql, type AnyColumn, type SQL } from 'drizzle-orm';
 import { toDateValue } from '@velacore/db/dialect.ts';
 import { getRuntimeDb, getRuntimeTables } from '@velacore/db/runtime.ts';
 import { getDateRangeBounds } from '@velacore/server/format.ts';
@@ -18,11 +18,18 @@ import {
   binaryResponse,
   getClientIp,
   handleApiError,
+  resolveRouteShopScope,
 } from '../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 45;
+
+function scopeCond(col: AnyColumn, shopId: number | null, shopIds: number[] | null): SQL | undefined {
+  if (shopId) return eq(col, shopId);
+  if (shopIds && shopIds.length > 0) return inArray(col, shopIds);
+  return undefined;
+}
 
 function toCsv(headers: string[], rows: unknown[][]): string {
   const lines = [headers.map(sanitizeCsvCell).join(',')];
@@ -44,6 +51,7 @@ export async function GET(
     });
     if (!auth.ok) return auth.response;
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
     const { type } = await params;
     const sp = req.nextUrl.searchParams;
 
@@ -81,8 +89,14 @@ export async function GET(
       users,
     } = getRuntimeTables();
 
+    const prodShop = scopeCond(products.shopId, scope.shopId, scope.shopIds);
+    const movShop = scopeCond(inventoryMovements.shopId, scope.shopId, scope.shopIds);
+    const ordShop = scopeCond(orders.shopId, scope.shopId, scope.shopIds);
+    const retShop = scopeCond(returns.shopId, scope.shopId, scope.shopIds);
+    const expShop = scopeCond(expenses.shopId, scope.shopId, scope.shopIds);
+
     if (type === 'products') {
-      const rows = await db.select().from(products);
+      const rows = await db.select().from(products).where(prodShop);
       csv = toCsv(
         ['ID', 'SKU', 'Barcode', 'Name', 'Brand', 'Unit', 'Purchase (PKR)', 'Selling (PKR)', 'Qty', 'Min Stock', 'Status'],
         rows.map((p) => [
@@ -114,6 +128,7 @@ export async function GET(
         })
         .from(inventoryMovements)
         .innerJoin(products, eq(inventoryMovements.productId, products.id))
+        .where(movShop)
         .orderBy(desc(inventoryMovements.createdAt));
 
       csv = toCsv(
@@ -148,6 +163,7 @@ export async function GET(
         .from(orders)
         .innerJoin(customers, eq(orders.customerId, customers.id))
         .innerJoin(users, eq(orders.sellerId, users.id))
+        .where(ordShop)
         .orderBy(desc(orders.createdAt));
 
       csv = toCsv(
@@ -186,6 +202,7 @@ export async function GET(
         .from(returns)
         .innerJoin(users, eq(returns.sellerId, users.id))
         .innerJoin(customers, eq(returns.customerId, customers.id))
+        .where(retShop)
         .orderBy(desc(returns.createdAt));
 
       csv = toCsv(
@@ -225,12 +242,14 @@ export async function GET(
       const custStatus = statusParam === 'active' || statusParam === 'inactive' ? statusParam : 'all';
       const effectiveBalance = type === 'customer_balances' && balanceParam === 'all' ? 'has_balance' : balanceParam;
       const resData = await listCustomersWithStats(
-        { id: auth.auth.user.id, role: 'owner' },
+        { id: auth.auth.user.id, role: 'owner', shopId: scope.shopId },
         {
           q,
           status: custStatus,
           city: cityParam,
           balanceStatus: effectiveBalance,
+          shopId: scope.shopId,
+          shopIds: scope.shopIds,
           page: 1,
           pageSize: 200,
         }
@@ -281,6 +300,7 @@ export async function GET(
       auditCrmExport = true;
       const bounds = getDateRangeBounds(preset, startParam, endParam);
       const conditions = [gte(orders.soldAt, bounds.start), lte(orders.soldAt, bounds.end)];
+      if (ordShop) conditions.push(ordShop);
       if (customerIdParam && Number.isInteger(customerIdParam)) {
         conditions.push(eq(orders.customerId, customerIdParam));
       }
@@ -357,6 +377,7 @@ export async function GET(
       auditCrmExport = true;
       const bounds = getDateRangeBounds(preset, startParam, endParam);
       const conditions = [gte(returns.createdAt, bounds.start), lte(returns.createdAt, bounds.end)];
+      if (retShop) conditions.push(retShop);
       if (customerIdParam && Number.isInteger(customerIdParam)) {
         conditions.push(eq(returns.customerId, customerIdParam));
       }
@@ -428,6 +449,8 @@ export async function GET(
         status: supStatus,
         city: cityParam,
         balanceStatus: effectiveBalance,
+        shopId: scope.shopId,
+        shopIds: scope.shopIds,
         page: 1,
         pageSize: 200,
       });
@@ -484,6 +507,8 @@ export async function GET(
           statusParam === 'active' || statusParam === 'inactive' || statusParam === 'archived'
             ? statusParam
             : 'all',
+        shopId: scope.shopId,
+        shopIds: scope.shopIds,
       });
       csv = toCsv(
         [
@@ -526,6 +551,8 @@ export async function GET(
           statusParam === 'active' || statusParam === 'inactive' || statusParam === 'archived'
             ? statusParam
             : 'all',
+        shopId: scope.shopId,
+        shopIds: scope.shopIds,
       });
       csv = toCsv(
         [
@@ -557,6 +584,8 @@ export async function GET(
         page: 1,
         pageSize: 500,
         role: 'owner',
+        shopId: scope.shopId,
+        shopIds: scope.shopIds,
       });
       csv = toCsv(
         [
@@ -604,6 +633,8 @@ export async function GET(
         status: 'non_depleted',
         page: 1,
         pageSize: 500,
+        shopId: scope.shopId,
+        shopIds: scope.shopIds,
       });
       csv = toCsv(
         [
@@ -637,7 +668,13 @@ export async function GET(
       const urgRaw = sp.get('urgency') ?? 'all';
       const urgency =
         urgRaw === 'out_of_stock' || urgRaw === 'low_stock' || urgRaw === 'below_target' ? urgRaw : 'all';
-      const reRes = await getReorderSuggestions({ q, urgency });
+      const reRes = await getReorderSuggestions({
+        q,
+        urgency,
+        role: auth.auth.user.role,
+        shopId: scope.shopId,
+        shopIds: scope.shopIds,
+      });
       csv = toCsv(
         [
           'SKU',
@@ -668,12 +705,22 @@ export async function GET(
           s.suggestedOrderQty,
           s.urgency,
           s.preferredSupplierName || '',
-          (s.referenceUnitCostPaisa / 100).toFixed(2),
-          (s.estimatedLineCostPaisa / 100).toFixed(2),
+          'referenceUnitCostPaisa' in s
+            ? (Number(s.referenceUnitCostPaisa || 0) / 100).toFixed(2)
+            : '0.00',
+          'estimatedLineCostPaisa' in s
+            ? (Number(s.estimatedLineCostPaisa || 0) / 100).toFixed(2)
+            : '0.00',
         ])
       );
     } else if (type === 'stock_counts') {
-      const scRes = await listStockCounts({ status: statusParam || 'all', page: 1, pageSize: 200 });
+      const scRes = await listStockCounts({
+        status: statusParam || 'all',
+        page: 1,
+        pageSize: 200,
+        shopId: scope.shopId,
+        shopIds: scope.shopIds,
+      });
       csv = toCsv(
         [
           'Count Number',
@@ -706,7 +753,7 @@ export async function GET(
       const rows = await db
         .select()
         .from(expenses)
-        .where(eq(expenses.status, 'posted'))
+        .where(expShop ? and(eq(expenses.status, 'posted'), expShop) : eq(expenses.status, 'posted'))
         .orderBy(desc(expenses.expenseDate));
       csv = toCsv(
         ['Expense ID', 'Category', 'Description', 'Amount (PKR)', 'Paid (PKR)', 'Paid Status', 'Payment Method', 'Date'],
@@ -729,6 +776,7 @@ export async function GET(
 
     if (auditCrmExport) {
       await writeAuditLog({
+        shopId: scope.shopId ?? null,
         userId: auth.auth.user.id,
         userRole: auth.auth.user.role,
         action: 'CRM_EXPORT_GENERATED',

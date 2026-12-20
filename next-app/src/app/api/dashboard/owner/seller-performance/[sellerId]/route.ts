@@ -8,6 +8,7 @@ import {
   jsonOk,
   parsePositiveIntId,
   parseQueryWithSchema,
+  resolveRouteShopScope,
 } from '../../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -39,7 +40,12 @@ export async function GET(
     });
     if (!parsed.ok) return parsed.response;
 
-    const result = await getOwnerSellerDetailAnalytics(sellerId, parsed.data);
+    const scope = await resolveRouteShopScope(req, auth.auth);
+    const result = await getOwnerSellerDetailAnalytics(sellerId, {
+      ...parsed.data,
+      shopId: scope.shopId,
+      shopIds: scope.shopIds,
+    });
     if (!result) {
       return apiError(404, 'NOT_FOUND', 'Seller account not found', 'legacy', {
         omitCodeInLegacy: true,

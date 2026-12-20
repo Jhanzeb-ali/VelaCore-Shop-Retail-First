@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Download, Search, ShoppingBag } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatPKR } from '../lib/format.ts';
+import { useAuth } from '../context/AuthContext.tsx';
 import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface ReorderSuggestion {
@@ -24,10 +25,10 @@ interface ReorderSuggestion {
   preferredSupplierId: number | null;
   preferredSupplierName: string | null;
   preferredSupplierPhone: string | null;
-  lastPurchasePricePaisa: number | null;
-  lastPurchaseNumber: string | null;
-  referenceUnitCostPaisa: number;
-  estimatedLineCostPaisa: number;
+  lastPurchasePricePaisa?: number | null;
+  lastPurchaseNumber?: string | null;
+  referenceUnitCostPaisa?: number;
+  estimatedLineCostPaisa?: number;
   sellingPricePaisa: number;
 }
 
@@ -38,7 +39,7 @@ interface ReorderResponse {
     lowStockCount: number;
     belowTargetCount: number;
     totalSuggestedUnits: number;
-    estimatedOrderCostPaisa: number;
+    estimatedOrderCostPaisa?: number;
   };
   suggestions: ReorderSuggestion[];
 }
@@ -56,6 +57,10 @@ interface SupplierOption {
 export const ReorderSuggestionsPage: React.FC<{ onNavigate: (path: string) => void }> = ({
   onNavigate,
 }) => {
+  const { user } = useAuth();
+  const isOwner = user?.role === 'owner';
+  const base = isOwner ? '/owner' : '/seller';
+
   const [data, setData] = useState<ReorderResponse | null>(null);
   const [categories, setCategories] = useState<CategoryOption[]>([]);
   const [suppliers, setSuppliers] = useState<SupplierOption[]>([]);
@@ -137,7 +142,7 @@ export const ReorderSuggestionsPage: React.FC<{ onNavigate: (path: string) => vo
       params.set('supplierId', supplierId);
     }
     params.set('items', itemTokens.join(','));
-    onNavigate(`/owner/purchases/new?${params.toString()}`);
+    onNavigate(`${base}/purchases/new?${params.toString()}`);
   };
 
   const s = data?.summary;
@@ -159,19 +164,21 @@ export const ReorderSuggestionsPage: React.FC<{ onNavigate: (path: string) => vo
             <ShoppingBag className="h-3.5 w-3.5" />
             Draft Purchase ({selectedItems.length} selected)
           </button>
-          <button
-            type="button"
-            onClick={() => apiDownload('/api/exports/reorder_suggestions', 'velacore-reorder-suggestions.csv')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
-          >
-            <Download className="h-3.5 w-3.5" />
-            Export CSV
-          </button>
+          {isOwner && (
+            <button
+              type="button"
+              onClick={() => apiDownload('/api/exports/reorder_suggestions', 'velacore-reorder-suggestions.csv')}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Export CSV
+            </button>
+          )}
         </div>
       </div>
 
       {s && (
-        <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+        <div className={`grid grid-cols-2 ${isOwner ? 'md:grid-cols-5' : 'md:grid-cols-4'} gap-3`}>
           <div className="rounded-xl border border-slate-200 bg-white p-3.5">
             <div className="text-xs text-slate-500">Items Needing Reorder</div>
             <div className="mt-1 font-mono text-lg font-semibold text-slate-900">{s.totalItemsNeedingReorder}</div>
@@ -190,12 +197,14 @@ export const ReorderSuggestionsPage: React.FC<{ onNavigate: (path: string) => vo
               {s.totalSuggestedUnits.toLocaleString('en-PK')}
             </div>
           </div>
-          <div className="rounded-xl border border-slate-200 bg-white p-3.5">
-            <div className="text-xs text-slate-500">Est. Reorder Cost</div>
-            <div className="mt-1 font-mono text-lg font-semibold text-blue-700">
-              {formatPKR(s.estimatedOrderCostPaisa)}
+          {isOwner && s.estimatedOrderCostPaisa !== undefined && (
+            <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+              <div className="text-xs text-slate-500">Est. Reorder Cost</div>
+              <div className="mt-1 font-mono text-lg font-semibold text-blue-700">
+                {formatPKR(s.estimatedOrderCostPaisa)}
+              </div>
             </div>
-          </div>
+          )}
         </div>
       )}
 
@@ -279,26 +288,26 @@ export const ReorderSuggestionsPage: React.FC<{ onNavigate: (path: string) => vo
                 <th className="px-4 py-3">Product</th>
                 <th className="px-4 py-3">Urgency</th>
                 <th className="px-4 py-3 text-right">Saleable / Min / Target</th>
-                <th className="px-4 py-3">Preferred / Last Supplier</th>
-                <th className="px-4 py-3 text-right">Ref. Unit Cost</th>
+                <th className="px-4 py-3">{isOwner ? 'Preferred / Last Supplier' : 'Preferred Supplier'}</th>
+                {isOwner && <th className="px-4 py-3 text-right">Ref. Unit Cost</th>}
                 <th className="px-4 py-3 text-center">Order Qty</th>
-                <th className="px-4 py-3 text-right">Est. Total</th>
+                {isOwner && <th className="px-4 py-3 text-right">Est. Total</th>}
                 <th className="px-4 py-3 text-right">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
-                <TableRowsSkeleton columns={9} rows={6} />
+                <TableRowsSkeleton columns={isOwner ? 9 : 7} rows={6} />
               ) : !data || data.suggestions.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="px-5 py-10 text-center text-slate-500">
+                  <td colSpan={isOwner ? 9 : 7} className="px-5 py-10 text-center text-slate-500">
                     All active products meet their configured stock thresholds.
                   </td>
                 </tr>
               ) : (
                 data.suggestions.map((row) => {
                   const orderQty = qtyOverrides[row.productId] ?? row.suggestedOrderQty;
-                  const estCost = orderQty * row.referenceUnitCostPaisa;
+                  const estCost = orderQty * (row.referenceUnitCostPaisa ?? 0);
                   return (
                     <tr key={row.productId} className="hover:bg-slate-50">
                       <td className="px-4 py-3">
@@ -317,7 +326,7 @@ export const ReorderSuggestionsPage: React.FC<{ onNavigate: (path: string) => vo
                       <td className="px-4 py-3">
                         <button
                           type="button"
-                          onClick={() => onNavigate(`/owner/products/${row.productId}`)}
+                          onClick={() => onNavigate(`${base}/products/${row.productId}`)}
                           className="font-medium text-slate-900 hover:text-blue-700 text-left"
                         >
                           {row.name}
@@ -355,15 +364,17 @@ export const ReorderSuggestionsPage: React.FC<{ onNavigate: (path: string) => vo
                       </td>
                       <td className="px-4 py-3 text-xs text-slate-600">
                         <div>{row.preferredSupplierName || 'No preferred supplier'}</div>
-                        {row.lastPurchaseNumber && (
+                        {isOwner && row.lastPurchaseNumber && (
                           <div className="font-mono text-[11px] text-slate-400">
                             Last: {row.lastPurchaseNumber}
                           </div>
                         )}
                       </td>
-                      <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-slate-700">
-                        {formatPKR(row.referenceUnitCostPaisa)}
-                      </td>
+                      {isOwner && (
+                        <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-slate-700">
+                          {formatPKR(row.referenceUnitCostPaisa ?? 0)}
+                        </td>
+                      )}
                       <td className="px-4 py-3 text-center">
                         <input
                           type="number"
@@ -379,9 +390,11 @@ export const ReorderSuggestionsPage: React.FC<{ onNavigate: (path: string) => vo
                           className="w-20 rounded-lg border border-slate-300 px-2 py-1 text-center font-mono text-xs tabular-nums"
                         />
                       </td>
-                      <td className="px-4 py-3 text-right font-mono text-xs font-semibold tabular-nums text-slate-900">
-                        {formatPKR(estCost)}
-                      </td>
+                      {isOwner && (
+                        <td className="px-4 py-3 text-right font-mono text-xs font-semibold tabular-nums text-slate-900">
+                          {formatPKR(estCost)}
+                        </td>
+                      )}
                       <td className="px-4 py-3 text-right whitespace-nowrap">
                         <button
                           type="button"

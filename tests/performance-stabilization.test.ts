@@ -40,6 +40,7 @@ import {
   returnItems,
   returns,
   sessions,
+  shops,
   stockCounts,
   stockPurchases,
   suppliers,
@@ -241,19 +242,32 @@ describe('VelaCore Production Performance Stabilization & Finalization', () => {
       await runWithTursoExecution({ client: conn.client, db: conn.completeDb }, async () => {
         await ensureAccountingDefaults();
 
+        const [shop] = await conn.completeDb
+          .insert(shops)
+          .values({
+            id: 1,
+            code: 'SHP001',
+            name: 'Primary Shop',
+            normalizedName: 'primary shop',
+            address: 'Karachi',
+            status: 'active',
+            isPrimary: true,
+          })
+          .returning();
+
         const [owner, seller] = await conn.completeDb
           .insert(users)
           .values([
             { username: 'dash_owner', fullName: 'Dash Owner', role: 'owner' },
-            { username: 'dash_seller', fullName: 'Dash Seller', role: 'seller' },
+            { username: 'dash_seller', fullName: 'Dash Seller', role: 'seller', assignedShopId: shop.id },
           ])
           .returning();
 
         const [catA, catB] = await conn.completeDb
           .insert(categories)
           .values([
-            { name: 'Electronics', normalizedName: 'electronics', slug: 'electronics' },
-            { name: 'Groceries', normalizedName: 'groceries', slug: 'groceries' },
+            { shopId: shop.id, name: 'Electronics', normalizedName: 'electronics', slug: 'electronics' },
+            { shopId: shop.id, name: 'Groceries', normalizedName: 'groceries', slug: 'groceries' },
           ])
           .returning();
 
@@ -261,6 +275,7 @@ describe('VelaCore Production Performance Stabilization & Finalization', () => {
           .insert(products)
           .values([
             {
+              shopId: shop.id,
               sku: 'SKU-A',
               name: 'Headphones',
               categoryId: catA.id,
@@ -271,6 +286,7 @@ describe('VelaCore Production Performance Stabilization & Finalization', () => {
               targetStockLevel: 25,
             },
             {
+              shopId: shop.id,
               sku: 'SKU-B',
               name: 'Coffee Beans',
               categoryId: catB.id,
@@ -281,22 +297,24 @@ describe('VelaCore Production Performance Stabilization & Finalization', () => {
               targetStockLevel: 15,
             },
             {
+              shopId: shop.id,
               sku: 'SKU-OUT',
               name: 'Out Item',
               categoryId: catB.id,
+              purchasePricePricePaisa: undefined,
               purchasePricePaisa: 20_00,
               sellingPricePaisa: 40_00,
               currentQty: 0,
               minStockLevel: 3,
               targetStockLevel: 10,
             },
-          ])
+          ].map(({ purchasePricePricePaisa: _ignore, ...row }) => row))
           .returning();
 
         await conn.completeDb.insert(inventoryBalances).values([
-          { productId: prodA.id, quantityOnHand: 20, weightedAverageCostPaisa: 100_00 },
-          { productId: prodB.id, quantityOnHand: 3, weightedAverageCostPaisa: 50_00 },
-          { productId: prodOut.id, quantityOnHand: 0, weightedAverageCostPaisa: 20_00 },
+          { shopId: shop.id, productId: prodA.id, quantityOnHand: 20, weightedAverageCostPaisa: 100_00 },
+          { shopId: shop.id, productId: prodB.id, quantityOnHand: 3, weightedAverageCostPaisa: 50_00 },
+          { shopId: shop.id, productId: prodOut.id, quantityOnHand: 0, weightedAverageCostPaisa: 20_00 },
         ]);
 
         const todayYmd = todayKarachiYmd();
@@ -305,6 +323,7 @@ describe('VelaCore Production Performance Stabilization & Finalization', () => {
 
         await conn.completeDb.insert(inventoryBatches).values([
           {
+            shopId: shop.id,
             batchNumber: 'B-A-ACT',
             productId: prodA.id,
             initialQuantity: 20,
@@ -314,6 +333,7 @@ describe('VelaCore Production Performance Stabilization & Finalization', () => {
             status: 'active',
           },
           {
+            shopId: shop.id,
             batchNumber: 'B-A-EXP',
             productId: prodA.id,
             initialQuantity: 5,
@@ -323,6 +343,7 @@ describe('VelaCore Production Performance Stabilization & Finalization', () => {
             status: 'active',
           },
           {
+            shopId: shop.id,
             batchNumber: 'B-B-QUAR',
             productId: prodB.id,
             initialQuantity: 3,
@@ -334,7 +355,7 @@ describe('VelaCore Production Performance Stabilization & Finalization', () => {
 
         const [cust] = await conn.completeDb
           .insert(customers)
-          .values({ name: 'Walk-in Buyer', status: 'active' })
+          .values({ shopId: shop.id, name: 'Walk-in Buyer', status: 'active' })
           .returning();
 
         const now = new Date();
@@ -344,6 +365,7 @@ describe('VelaCore Production Performance Stabilization & Finalization', () => {
         const [ord1] = await conn.completeDb
           .insert(orders)
           .values({
+            shopId: shop.id,
             orderNumber: 'ORD-1',
             invoiceNumber: 'INV-1',
             customerId: cust.id,
@@ -384,6 +406,7 @@ describe('VelaCore Production Performance Stabilization & Finalization', () => {
         const [ordPrev] = await conn.completeDb
           .insert(orders)
           .values({
+            shopId: shop.id,
             orderNumber: 'ORD-PREV',
             invoiceNumber: 'INV-PREV',
             customerId: cust.id,
@@ -416,6 +439,7 @@ describe('VelaCore Production Performance Stabilization & Finalization', () => {
 
         await conn.completeDb.insert(payments).values([
           {
+            shopId: shop.id,
             paymentNumber: 'PAY-1',
             referenceType: 'order',
             referenceId: ord1.id,
@@ -430,6 +454,7 @@ describe('VelaCore Production Performance Stabilization & Finalization', () => {
             receivedAt: now,
           },
           {
+            shopId: shop.id,
             paymentNumber: 'PAY-PREV',
             referenceType: 'order',
             referenceId: ordPrev.id,
@@ -448,6 +473,7 @@ describe('VelaCore Production Performance Stabilization & Finalization', () => {
         const [ret1] = await conn.completeDb
           .insert(returns)
           .values({
+            shopId: shop.id,
             returnNumber: 'RET-1',
             orderId: ord1.id,
             invoiceNumber: ord1.invoiceNumber,
@@ -477,6 +503,7 @@ describe('VelaCore Production Performance Stabilization & Finalization', () => {
         });
 
         await conn.completeDb.insert(stockCounts).values({
+          shopId: shop.id,
           countNumber: 'SC-1',
           status: 'in_progress',
           startedBy: owner.id,
@@ -527,9 +554,9 @@ describe('VelaCore Production Performance Stabilization & Finalization', () => {
           assert.equal(summaryAll.kpis.expiringSoonBatchesCount, 1);
           assert.equal(summaryAll.kpis.quarantinedUnitsCount, 3);
           assert.equal(summaryAll.kpis.pendingStockCountsCount, 1);
-          assert.ok(summaryAll.alerts.some((a) => a.id === 'expired-batches'));
-          assert.ok(summaryAll.alerts.some((a) => a.id === 'outstanding-balances'));
-          assert.ok(summaryAll.alerts.some((a) => a.id === 'pending-refunds'));
+          assert.ok(summaryAll.alerts.some((a) => a.id.startsWith('expired-batches')));
+          assert.ok(summaryAll.alerts.some((a) => a.id.startsWith('outstanding-balances')));
+          assert.ok(summaryAll.alerts.some((a) => a.id.startsWith('pending-refunds')));
 
           // Category + seller filtered summary still keeps shop-wide alerts & filtered KPIs
           spy.reset();
@@ -548,7 +575,7 @@ describe('VelaCore Production Performance Stabilization & Finalization', () => {
           assert.equal(summaryFiltered.kpis.activeProductsCount, 1);
           assert.equal(summaryFiltered.kpis.quarantinedUnitsCount, 0);
           // Alert still reports shop-wide quarantined batch from catB
-          assert.ok(summaryFiltered.alerts.some((a) => a.id === 'quarantined-stock'));
+          assert.ok(summaryFiltered.alerts.some((a) => a.id.startsWith('quarantined-stock')));
         } finally {
           spy.restore();
         }
@@ -569,22 +596,35 @@ describe('VelaCore Production Performance Stabilization & Finalization', () => {
       await runWithTursoExecution({ client: conn.client, db: conn.completeDb }, async () => {
         await ensureAccountingDefaults();
 
+        const [shop] = await conn.completeDb
+          .insert(shops)
+          .values({
+            id: 1,
+            code: 'SHP001',
+            name: 'Primary Shop',
+            normalizedName: 'primary shop',
+            address: 'Karachi',
+            status: 'active',
+            isPrimary: true,
+          })
+          .returning();
+
         const [owner] = await conn.completeDb
           .insert(users)
           .values({ username: 'acct_owner', fullName: 'Acct Owner', role: 'owner' })
           .returning();
         const [cust] = await conn.completeDb
           .insert(customers)
-          .values({ name: 'Credit Customer', phone: '03001112222', status: 'active' })
+          .values({ shopId: shop.id, name: 'Credit Customer', phone: '03001112222', status: 'active' })
           .returning();
         const [sup] = await conn.completeDb
           .insert(suppliers)
-          .values({ name: 'Acme Distributors', status: 'active' })
+          .values({ shopId: shop.id, name: 'Acme Distributors', status: 'active' })
           .returning();
 
         // 1. Capital opening + account transfer
         await recordCashBankMovement(
-          { id: owner.id, role: owner.role },
+          { id: owner.id, role: owner.role, shopId: shop.id },
           {
             movementType: 'opening_balance',
             accountCode: '1000',
@@ -595,7 +635,7 @@ describe('VelaCore Production Performance Stabilization & Finalization', () => {
           }
         );
         await recordCashBankMovement(
-          { id: owner.id, role: owner.role },
+          { id: owner.id, role: owner.role, shopId: shop.id },
           {
             movementType: 'account_transfer',
             accountCode: '1000',
@@ -611,6 +651,7 @@ describe('VelaCore Production Performance Stabilization & Finalization', () => {
         const [ord] = await conn.completeDb
           .insert(orders)
           .values({
+            shopId: shop.id,
             orderNumber: 'ORD-A1',
             invoiceNumber: 'INV-A1',
             customerId: cust.id,
@@ -627,6 +668,7 @@ describe('VelaCore Production Performance Stabilization & Finalization', () => {
 
         const [pay1] = await conn.completeDb.insert(payments).values([
           {
+            shopId: shop.id,
             paymentNumber: 'PAY-A1',
             referenceType: 'order',
             referenceId: ord.id,
@@ -640,6 +682,7 @@ describe('VelaCore Production Performance Stabilization & Finalization', () => {
             userId: owner.id,
           },
           {
+            shopId: shop.id,
             paymentNumber: 'PAY-RF1',
             referenceType: 'return',
             referenceId: 1,
@@ -657,6 +700,7 @@ describe('VelaCore Production Performance Stabilization & Finalization', () => {
         // Post order sale + payment journals inside tx
         await runInRuntimeTransaction(async (tx) => {
           await postOrderSaleJournalInTx(tx, {
+            shopId: shop.id,
             orderId: ord.id,
             orderNumber: ord.orderNumber,
             invoiceNumber: ord.invoiceNumber,
@@ -669,6 +713,7 @@ describe('VelaCore Production Performance Stabilization & Finalization', () => {
             createdBy: owner.id,
           });
           await postOrderPaymentJournalInTx(tx, {
+            shopId: shop.id,
             paymentId: pay1.id,
             paymentNumber: pay1.paymentNumber,
             orderId: ord.id,
@@ -686,6 +731,7 @@ describe('VelaCore Production Performance Stabilization & Finalization', () => {
         const [pur] = await conn.completeDb
           .insert(stockPurchases)
           .values({
+            shopId: shop.id,
             purchaseNumber: 'PUR-1',
             supplierId: sup.id,
             supplierName: sup.name,
@@ -702,6 +748,7 @@ describe('VelaCore Production Performance Stabilization & Finalization', () => {
 
         await conn.completeDb.insert(purchasePayments).values([
           {
+            shopId: shop.id,
             paymentNumber: 'PP-1',
             purchaseId: pur.id,
             amountPaisa: 450_00,
@@ -710,6 +757,7 @@ describe('VelaCore Production Performance Stabilization & Finalization', () => {
             recordedBy: owner.id,
           },
           {
+            shopId: shop.id,
             paymentNumber: 'PP-REV',
             purchaseId: pur.id,
             amountPaisa: -100_00,
@@ -721,6 +769,7 @@ describe('VelaCore Production Performance Stabilization & Finalization', () => {
 
         // 4. Unpaid posted expense
         await conn.completeDb.insert(expenses).values({
+          shopId: shop.id,
           expenseNumber: 'EXP-U1',
           category: 'Shop Rent',
           description: 'Monthly Rent',

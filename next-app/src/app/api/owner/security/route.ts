@@ -22,73 +22,100 @@ export async function GET(req: NextRequest) {
     if (!auth.ok) return auth.response;
 
     const db = getRuntimeDb();
-    const { auditLogs, shopSettings, users } = getRuntimeTables();
-    const [sessionsList, [settingsRow], recentSecurityLogs, userActivityRows, lockedUsersRow] =
-      await Promise.all([
-        listActiveSessionsForSecurity(auth.auth.sessionTokenHash),
-        db.select().from(shopSettings).limit(1),
-        db
-          .select({
-            id: auditLogs.id,
-            action: auditLogs.action,
-            entityType: auditLogs.entityType,
-            entityId: auditLogs.entityId,
-            ipAddress: auditLogs.ipAddress,
-            newValues: auditLogs.newValues,
-            createdAt: auditLogs.createdAt,
-            userName: users.fullName,
-            userRole: auditLogs.userRole,
-          })
-          .from(auditLogs)
-          .leftJoin(users, eq(auditLogs.userId, users.id))
-          .where(
-            inArray(auditLogs.action, [
-              'LOGIN',
-              'LOGIN_FAILED',
-              'LOGOUT',
-              'LOGOUT_ALL',
-              'SESSION_REVOKED',
-              'PASSWORD_CHANGED',
-              'SELLER_CREATED',
-              'SELLER_UPDATED',
-              'SELLER_PASSWORD_RESET',
-              'SETTINGS_UPDATED',
-              'BACKUP_CREATED',
-              'BACKUP_VERIFIED',
-              'BACKUP_DELETED',
-              'BACKUP_ISOLATED_RESTORE_VERIFIED',
-              'BACKUP_LIVE_RESTORE_BLOCKED_SAFEGUARD',
-              'STORAGE_ORPHANS_CLEANED',
-              'STORAGE_MIGRATED_TO_R2',
-            ])
-          )
-          .orderBy(desc(auditLogs.createdAt), desc(auditLogs.id))
-          .limit(40),
-        db
-          .select({
-            id: users.id,
-            username: users.username,
-            fullName: users.fullName,
-            role: users.role,
-            isActive: users.isActive,
-            mustChangePassword: users.mustChangePassword,
-            failedLoginAttempts: users.failedLoginAttempts,
-            lockedUntil: users.lockedUntil,
-            lastLoginAt: users.lastLoginAt,
-          })
-          .from(users)
-          .orderBy(desc(users.lastLoginAt), users.id),
-        db
-          .select({ count: sqlCountAllInt() })
-          .from(users)
-          .where(and(isNotNull(users.lockedUntil), gt(users.lockedUntil, new Date()))),
-      ]);
+    const { auditLogs, platformSettings, shops, users } = getRuntimeTables();
+    const [
+      sessionsList,
+      [platformRow],
+      recentSecurityLogs,
+      userActivityRows,
+      lockedUsersRow,
+    ] = await Promise.all([
+      listActiveSessionsForSecurity(auth.auth.sessionTokenHash),
+      db.select().from(platformSettings).limit(1),
+      db
+        .select({
+          id: auditLogs.id,
+          shopId: auditLogs.shopId,
+          shopName: shops.name,
+          action: auditLogs.action,
+          actionResult: auditLogs.actionResult,
+          entityType: auditLogs.entityType,
+          entityId: auditLogs.entityId,
+          ipAddress: auditLogs.ipAddress,
+          newValues: auditLogs.newValues,
+          createdAt: auditLogs.createdAt,
+          userName: users.fullName,
+          userRole: auditLogs.userRole,
+        })
+        .from(auditLogs)
+        .leftJoin(users, eq(auditLogs.userId, users.id))
+        .leftJoin(shops, eq(auditLogs.shopId, shops.id))
+        .where(
+          inArray(auditLogs.action, [
+            'LOGIN',
+            'LOGIN_FAILED',
+            'LOGOUT',
+            'LOGOUT_ALL',
+            'SESSION_REVOKED',
+            'PASSWORD_CHANGED',
+            'SELLER_CREATED',
+            'SELLER_UPDATED',
+            'SELLER_DEACTIVATED',
+            'SELLER_REACTIVATED',
+            'SELLER_ARCHIVED',
+            'SELLER_SHOP_REASSIGNED',
+            'SELLER_PASSWORD_RESET',
+            'SHOP_CREATED',
+            'SHOP_UPDATED',
+            'SHOP_ACTIVATED',
+            'SHOP_DEACTIVATED',
+            'SHOP_ARCHIVED',
+            'SHOP_DELETED',
+            'OWNER_ACTION_CONFIRMED',
+            'OWNER_REAUTH_FAILED',
+            'OWNER_REAUTH_TOKEN_REJECTED',
+            'CROSS_SHOP_ACCESS_DENIED',
+            'SETTINGS_UPDATED',
+            'BACKUP_CREATED',
+            'BACKUP_VERIFIED',
+            'BACKUP_DELETED',
+            'BACKUP_ISOLATED_RESTORE_VERIFIED',
+            'BACKUP_LIVE_RESTORE_BLOCKED_SAFEGUARD',
+            'STORAGE_ORPHANS_CLEANED',
+            'STORAGE_MIGRATED_TO_R2',
+          ])
+        )
+        .orderBy(desc(auditLogs.createdAt), desc(auditLogs.id))
+        .limit(50),
+      db
+        .select({
+          id: users.id,
+          username: users.username,
+          fullName: users.fullName,
+          role: users.role,
+          assignedShopId: users.assignedShopId,
+          assignedShopName: shops.name,
+          assignedShopCode: shops.code,
+          isActive: users.isActive,
+          mustChangePassword: users.mustChangePassword,
+          failedLoginAttempts: users.failedLoginAttempts,
+          lockedUntil: users.lockedUntil,
+          lastLoginAt: users.lastLoginAt,
+        })
+        .from(users)
+        .leftJoin(shops, eq(users.assignedShopId, shops.id))
+        .orderBy(desc(users.lastLoginAt), users.id),
+      db
+        .select({ count: sqlCountAllInt() })
+        .from(users)
+        .where(and(isNotNull(users.lockedUntil), gt(users.lockedUntil, new Date()))),
+    ]);
 
     return jsonOk({
       success: true,
       policy: {
-        sessionTimeoutMinutes: settingsRow?.sessionTimeoutMinutes ?? 720,
-        maxLoginAttempts: settingsRow?.maxLoginAttempts ?? 5,
+        sessionTimeoutMinutes: platformRow?.sessionTimeoutMinutes ?? 720,
+        maxLoginAttempts: platformRow?.maxLoginAttempts ?? 5,
         csrfProtectionEnabled: true,
         httpOnlyCookiesEnforced: true,
         passwordHashingAlgorithm: 'Argon2id',

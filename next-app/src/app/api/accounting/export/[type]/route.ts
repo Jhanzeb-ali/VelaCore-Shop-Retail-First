@@ -15,6 +15,7 @@ import {
   authenticateRequest,
   binaryResponse,
   handleApiError,
+  resolveRouteShopScope,
 } from '../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -43,6 +44,7 @@ export async function GET(
     });
     if (!auth.ok) return auth.response;
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
     const { type } = await params;
     const sp = req.nextUrl.searchParams;
     const preset = String(sp.get('preset') || 'this_month');
@@ -53,7 +55,13 @@ export async function GET(
     const filename = `velacore-${type}-${new Date().toISOString().slice(0, 10)}.csv`;
 
     if (type === 'profit_loss') {
-      const pnl = await getFinancialProfitAndLoss({ preset, start, end });
+      const pnl = await getFinancialProfitAndLoss({
+        preset,
+        start,
+        end,
+        shopId: scope.shopId,
+        shopIds: scope.shopIds,
+      });
       const s = pnl.statement;
       csv = toCsv(
         ['Line Item', 'Amount (PKR)', 'Period'],
@@ -80,7 +88,13 @@ export async function GET(
         ]
       );
     } else if (type === 'cash_flow') {
-      const cf = await getCashFlowReport({ preset, start, end });
+      const cf = await getCashFlowReport({
+        preset,
+        start,
+        end,
+        shopId: scope.shopId,
+        shopIds: scope.shopIds,
+      });
       const s = cf.summary;
       csv = toCsv(
         ['Cash Flow Line', 'Amount (PKR)', 'Period'],
@@ -120,7 +134,11 @@ export async function GET(
           { omitCodeInLegacy: true }
         );
       }
-      const expRes = await listExpenses(parsedExp.data);
+      const expRes = await listExpenses({
+        ...parsedExp.data,
+        shopId: scope.shopId,
+        shopIds: scope.shopIds,
+      });
       csv = toCsv(
         [
           'Expense #',
@@ -160,6 +178,8 @@ export async function GET(
         status: 'all',
         page: 1,
         pageSize: 200,
+        shopId: scope.shopId,
+        shopIds: scope.shopIds,
       });
       const rows: unknown[][] = [];
       for (const je of jeRes.entries) {
@@ -183,7 +203,10 @@ export async function GET(
         rows
       );
     } else if (type === 'receivables') {
-      const rec = await getCustomerReceivablesReport();
+      const rec = await getCustomerReceivablesReport({
+        shopId: scope.shopId,
+        shopIds: scope.shopIds,
+      });
       csv = toCsv(
         ['Invoice #', 'Order #', 'Customer', 'Phone', 'Seller', 'Net Order (PKR)', 'Paid (PKR)', 'Balance Due (PKR)', 'Age Days', 'Bucket'],
         rec.orders.map((o) => [
@@ -200,7 +223,10 @@ export async function GET(
         ])
       );
     } else if (type === 'payables') {
-      const pay = await getSupplierPayablesReport();
+      const pay = await getSupplierPayablesReport({
+        shopId: scope.shopId,
+        shopIds: scope.shopIds,
+      });
       csv = toCsv(
         ['Purchase #', 'Supplier', 'Supplier Invoice', 'Purchase Date', 'Age Days', 'Total (PKR)', 'Paid (PKR)', 'Payable Due (PKR)', 'Status'],
         pay.unpaidPurchases.map((p) => [

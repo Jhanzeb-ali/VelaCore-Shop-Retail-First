@@ -114,7 +114,7 @@ export const LoginPage: React.FC<{ onSuccess: (role: 'owner' | 'seller') => void
           )}
           <div>
             <div className="font-display text-base font-bold text-slate-900">VelaCore</div>
-            <div className="text-xs text-slate-500">Single-Shop Retail POS & Ledger</div>
+            <div className="text-xs text-slate-500">Multi-Shop Retail POS & Ledger</div>
           </div>
         </div>
         <PWAInstallButton />
@@ -335,7 +335,7 @@ export const LoginPage: React.FC<{ onSuccess: (role: 'owner' | 'seller') => void
                 Sign in to {shopName}
               </h1>
               <p className="mt-1 text-sm text-slate-500">
-                {loginWelcomeSubtitle || 'Enter your Owner or Seller credentials assigned by the shop.'}
+                {loginWelcomeSubtitle || 'Enter your Owner or Shopkeeper credentials to continue.'}
               </p>
 
               {error && (

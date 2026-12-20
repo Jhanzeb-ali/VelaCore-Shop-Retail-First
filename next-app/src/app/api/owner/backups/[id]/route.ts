@@ -7,6 +7,7 @@ import {
   handleApiError,
   jsonOk,
   parsePositiveIntId,
+  requireOwnerActionReauth,
 } from '../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -28,6 +29,13 @@ export async function DELETE(
     if (!id) {
       return apiError(400, 'VALIDATION_ERROR', 'Invalid backup ID');
     }
+
+    const reauth = await requireOwnerActionReauth(req, auth.auth, {
+      actionType: 'delete',
+      entityType: 'database_backup',
+      entityId: id,
+    });
+    if (!reauth.ok) return reauth.response;
 
     const result = await deleteBackupById({
       backupId: id,

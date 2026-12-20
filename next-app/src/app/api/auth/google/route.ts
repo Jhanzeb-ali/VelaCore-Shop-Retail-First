@@ -87,17 +87,19 @@ export async function POST(req: NextRequest) {
 
     const session = await createSessionRecord({
       userId: verified.user.id,
+      activeShopId: verified.user.role === 'seller' ? verified.user.assignedShopId : null,
       userAgent: getUserAgent(req),
       ipAddress,
     });
 
     await writeAuditLog({
+      shopId: verified.user.assignedShopId ?? null,
       userId: verified.user.id,
       userRole: verified.user.role,
       action: 'LOGIN',
       entityType: 'user',
       entityId: verified.user.id,
-      newValues: { method: 'google' },
+      newValues: { method: 'google', assignedShopId: verified.user.assignedShopId ?? null },
       ipAddress,
     });
 

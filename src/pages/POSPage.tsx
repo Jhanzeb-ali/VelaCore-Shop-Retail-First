@@ -14,6 +14,7 @@ import {
 import { apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatPKR, makeIdempotencyKey } from '../lib/format.ts';
 import { useAuth } from '../context/AuthContext.tsx';
+import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
 import {
   SalesInvoicePrint,
   type PrintableOrder,
@@ -94,6 +95,13 @@ export const POSPage: React.FC<{
 }> = ({ initialQuery = '', onNavigate }) => {
   const { user, settings } = useAuth();
   const isOwner = user?.role === 'owner';
+  const {
+    overrideShopId,
+    setOverrideShopId,
+    effectiveShopId,
+    shopHeaders,
+    needsSelection,
+  } = useTargetWriteShop();
   const sellerMaxDiscountPercent = settings?.sellerMaxDiscountPercent ?? 0;
   const canApplyDiscounts = isOwner || sellerMaxDiscountPercent > 0;
   const canOverridePrice = isOwner || Boolean(settings?.allowSellerPriceOverride);
@@ -152,22 +160,27 @@ export const POSPage: React.FC<{
 
   const loadData = async () => {
     setLoading(true);
+    setError(null);
     try {
+      const fetchOpts = shopHeaders ? { headers: shopHeaders } : undefined;
       const [prodRes, catRes, custRes] = await Promise.all([
-        apiFetch<{ products: PosProduct[] }>('/api/pos/products'),
-        apiFetch<{ categories: PosCategory[] }>('/api/pos/categories'),
-        apiFetch<{ customers: PosCustomer[] }>('/api/customers?status=active&pageSize=200'),
+        apiFetch<{ products: PosProduct[] }>('/api/pos/products', fetchOpts),
+        apiFetch<{ categories: PosCategory[] }>('/api/pos/categories', fetchOpts),
+        apiFetch<{ customers: PosCustomer[] }>('/api/customers?status=active&pageSize=200', fetchOpts),
       ]);
       setProducts(prodRes.products);
       setCategories(catRes.categories);
       setCustomers(custRes.customers);
-      if (!selectedCustomerId) {
+      const validExisting = custRes.customers.some((c) => c.id === Number(selectedCustomerId));
+      if (!selectedCustomerId || !validExisting) {
         const allowDefaultWalkIn =
           (settings?.customerSelectionOptional ?? true) &&
           (settings?.defaultWalkInCustomerEnabled ?? true);
         if (allowDefaultWalkIn) {
           const walkIn = custRes.customers.find((c) => c.isWalkIn) || custRes.customers[0];
-          if (walkIn) setSelectedCustomerId(walkIn.id);
+          setSelectedCustomerId(walkIn ? walkIn.id : '');
+        } else {
+          setSelectedCustomerId('');
         }
       }
     } catch (err: unknown) {
@@ -178,8 +191,11 @@ export const POSPage: React.FC<{
   };
 
   useEffect(() => {
-    loadData();
-  }, []);
+    setCart([]);
+    setProductBatchesById({});
+    void loadData();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveShopId]);
 
   useEffect(() => {
     const id = Number(selectedCustomerId);
@@ -198,7 +214,7 @@ export const POSPage: React.FC<{
         lastPurchaseDate: string | null;
       };
       notes: Array<{ id: number; noteType: string; note: string; createdAt: string }>;
-    }>(`/api/customers/${id}`)
+    }>(`/api/customers/${id}`, shopHeaders ? { headers: shopHeaders } : undefined)
       .then((res) => {
         if (cancelled) return;
         setCustomerPreview({
@@ -217,7 +233,7 @@ export const POSPage: React.FC<{
     return () => {
       cancelled = true;
     };
-  }, [selectedCustomerId, customers]);
+  }, [selectedCustomerId, customers, effectiveShopId]);
 
   useEffect(() => {
     const methods = settings?.paymentMethods;
@@ -271,7 +287,10 @@ export const POSPage: React.FC<{
 
   const loadOwnerBatchesForProduct = (productId: number) => {
     if (!isOwner) return;
-    apiFetch<{ batches: PosBatchOption[] }>(`/api/pos/products/${productId}/batches`)
+    apiFetch<{ batches: PosBatchOption[] }>(
+      `/api/pos/products/${productId}/batches`,
+      shopHeaders ? { headers: shopHeaders } : undefined
+    )
       .then((res) => {
         setProductBatchesById((prev) => ({ ...prev, [productId]: res.batches || [] }));
       })
@@ -281,7 +300,7 @@ export const POSPage: React.FC<{
   const addToCart = (product: PosProduct) => {
     setError(null);
     if (product.availableQty <= 0) {
-      setError(`"${product.name}" is out of stock.`);
+      setError(`"${product.name}" is Sold Out in this branch.`);
       return;
     }
     if (isOwner) {
@@ -415,11 +434,16 @@ export const POSPage: React.FC<{
 
   const handleCreateCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (needsSelection) {
+      setError('Select an active branch above before adding a customer.');
+      return;
+    }
     setError(null);
     setCreatingCustomer(true);
     try {
       const res = await apiFetch<{ customer: PosCustomer }>('/api/customers', {
         method: 'POST',
+        ...(shopHeaders ? { headers: shopHeaders } : {}),
         body: JSON.stringify({
           name: newCustName,
           phone: newCustPhone.trim() || null,
@@ -449,6 +473,10 @@ export const POSPage: React.FC<{
 
   const openCheckoutReview = () => {
     setError(null);
+    if (needsSelection) {
+      setError('Select an active shop branch above before completing a sale.');
+      return;
+    }
     if (cart.length === 0) {
       setError('Add at least one product to the cart before completing the sale.');
       return;
@@ -478,7 +506,7 @@ export const POSPage: React.FC<{
         setError(
           sellerMaxDiscountPercent === 0
             ? 'Discounts require Shop Owner authorization.'
-            : `Discount exceeds your ${sellerMaxDiscountPercent}% seller allowance.`
+            : `Discount exceeds your ${sellerMaxDiscountPercent}% Shopkeeper allowance.`
         );
         return;
       }
@@ -487,6 +515,10 @@ export const POSPage: React.FC<{
   };
 
   const handleConfirmCheckout = async () => {
+    if (needsSelection) {
+      setError('Select an active shop branch above before completing a sale.');
+      return;
+    }
     setError(null);
     setSubmitting(true);
     try {
@@ -509,6 +541,7 @@ export const POSPage: React.FC<{
         items: PrintableOrderItem[];
       }>('/api/pos/checkout', {
         method: 'POST',
+        ...(shopHeaders ? { headers: shopHeaders } : {}),
         body: JSON.stringify({
           idempotencyKey,
           customerId: selectedCustomerId ? Number(selectedCustomerId) : undefined,
@@ -572,6 +605,14 @@ export const POSPage: React.FC<{
 
   return (
     <div className="space-y-4">
+      <div className="no-print">
+        <TargetShopBanner
+          label="POS Branch"
+          compact
+          overrideShopId={overrideShopId}
+          setOverrideShopId={setOverrideShopId}
+        />
+      </div>
       {error && (
         <div className="no-print rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 flex items-center justify-between">
           <span>{error}</span>
@@ -718,7 +759,7 @@ export const POSPage: React.FC<{
                           }`}
                         >
                           {outOfStock
-                            ? 'Out of stock'
+                            ? 'SOLD OUT'
                             : `${p.availableQty} ${p.unit}${inCartLine ? ` (${inCartLine.quantity} in cart)` : ''}`}
                         </span>
                       </div>
@@ -807,10 +848,14 @@ export const POSPage: React.FC<{
                     {selectedCustomerObj.customerCode || `#${selectedCustomerObj.id}`}
                     {selectedCustomerObj.city ? ` · ${selectedCustomerObj.city}` : ''}
                   </div>
-                  {isOwner && onNavigate && (
+                  {onNavigate && (
                     <button
                       type="button"
-                      onClick={() => onNavigate(`/owner/customers/${selectedCustomerObj.id}`)}
+                      onClick={() =>
+                        onNavigate(
+                          `${isOwner ? '/owner' : '/seller'}/customers/${selectedCustomerObj.id}`
+                        )
+                      }
                       className="text-blue-700 hover:underline shrink-0 font-medium"
                     >
                       View Profile
@@ -1170,11 +1215,13 @@ export const POSPage: React.FC<{
 
           <button
             type="button"
-            disabled={submitting || cart.length === 0}
+            disabled={submitting || cart.length === 0 || needsSelection}
             onClick={openCheckoutReview}
             className="w-full rounded-lg bg-blue-700 py-3 text-sm font-semibold text-white hover:bg-blue-800 disabled:opacity-50 transition-colors"
           >
-            {submitting
+            {needsSelection
+              ? 'Select Branch Above to Bill'
+              : submitting
               ? 'Completing Sale...'
               : `Review & Confirm Sale (${formatPKR(grandTotalPaisa)})`}
           </button>

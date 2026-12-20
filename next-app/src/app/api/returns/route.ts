@@ -13,8 +13,9 @@ import {
   getClientIp,
   handleApiError,
   jsonOk,
-  parseJsonWithSchema,
   parseQueryWithSchema,
+  parseRawJson,
+  resolveRouteShopScope,
 } from '../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -28,6 +29,8 @@ export async function GET(req: NextRequest) {
     });
     if (!auth.ok) return auth.response;
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
+
     const parsed = parseQueryWithSchema(req, listReturnsQuerySchema, {
       style: 'orders',
       fallbackMessage: 'Invalid return filter query',
@@ -35,8 +38,16 @@ export async function GET(req: NextRequest) {
     if (!parsed.ok) return parsed.response;
 
     const result = await listReturns(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
-      parsed.data
+      {
+        id: auth.auth.user.id,
+        role: auth.auth.user.role,
+        shopId: scope.mode === 'single' ? scope.shopId : null,
+      },
+      {
+        ...parsed.data,
+        shopId: scope.mode === 'single' ? scope.shopId : null,
+        shopIds: scope.mode === 'all' ? scope.shopIds : null,
+      }
     );
 
     return jsonOk({
@@ -60,15 +71,36 @@ export async function POST(req: NextRequest) {
     });
     if (!auth.ok) return auth.response;
 
-    const parsed = await parseJsonWithSchema(req, createReturnSchema, {
-      style: 'orders',
-      fallbackMessage: 'Invalid return payload',
+    const rawRes = await parseRawJson(req);
+    if (!rawRes.ok) return rawRes.response;
+
+    const parsed = createReturnSchema.safeParse(rawRes.data);
+    if (!parsed.success) {
+      return apiError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid return payload',
+        'orders'
+      );
+    }
+
+    const scope = await resolveRouteShopScope(req, auth.auth, {
+      body: (rawRes.data && typeof rawRes.data === 'object' ? rawRes.data : null) as Record<
+        string,
+        unknown
+      > | null,
     });
-    if (!parsed.ok) return parsed.response;
 
     const result = await createReturn(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
-      parsed.data,
+      {
+        id: auth.auth.user.id,
+        role: auth.auth.user.role,
+        shopId: scope.mode === 'single' ? scope.shopId : null,
+      },
+      {
+        ...parsed.data,
+        shopId: scope.mode === 'single' ? scope.shopId : null,
+      },
       getClientIp(req)
     );
     if (!result.ok) {

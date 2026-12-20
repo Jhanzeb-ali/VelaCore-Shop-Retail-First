@@ -8,6 +8,7 @@ import {
   jsonOk,
   parsePositiveIntId,
   parseQueryWithSchema,
+  resolveRouteShopScope,
 } from '../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -20,7 +21,6 @@ export async function GET(
   try {
     const auth = await authenticateRequest(req, {
       checkCsrf: false,
-      ownerOnly: true,
       permission: 'inventory:manage',
     });
     if (!auth.ok) return auth.response;
@@ -31,16 +31,29 @@ export async function GET(
       return apiError(400, 'VALIDATION_ERROR', 'Invalid product ID');
     }
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
+
     const parsed = parseQueryWithSchema(req, listMovementsQuerySchema, {
       extra: { productId },
       fallbackMessage: 'Invalid query',
     });
     if (!parsed.ok) return parsed.response;
 
-    const result = await listInventoryMovements(parsed.data);
+    const result = await listInventoryMovements({
+      ...parsed.data,
+      shopId: scope.mode === 'single' ? scope.shopId : null,
+      shopIds: scope.mode === 'all' ? scope.shopIds : null,
+    });
+    const movements =
+      auth.auth.user.role === 'owner'
+        ? result.movements
+        : result.movements.map(
+            ({ unitCostSnapshotPaisa: _u, totalCostPaisa: _t, ...rest }) => rest
+          );
+
     return jsonOk({
       success: true,
-      movements: result.movements,
+      movements,
       pagination: result.pagination,
     });
   } catch (error) {

@@ -7,8 +7,10 @@ import {
   getClientIp,
   handleApiError,
   jsonOk,
-  parseJsonWithSchema,
   parsePositiveIntId,
+  parseRawJson,
+  requireOwnerActionReauth,
+  resolveRouteShopScope,
 } from '../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -31,14 +33,37 @@ export async function POST(
       return apiError(400, 'VALIDATION_ERROR', 'Invalid purchase ID');
     }
 
-    const parsed = await parseJsonWithSchema(req, cancelPurchaseSchema, {
-      allowEmpty: true,
-      fallbackMessage: 'Invalid cancel payload',
+    const rawRes = await parseRawJson(req, { allowEmpty: true });
+    if (!rawRes.ok) return rawRes.response;
+
+    const parsed = cancelPurchaseSchema.safeParse(rawRes.data ?? {});
+    if (!parsed.success) {
+      return apiError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid cancel payload'
+      );
+    }
+
+    const reauth = await requireOwnerActionReauth(req, auth.auth, {
+      actionType: 'void',
+      entityType: 'stock_purchase',
+      entityId: id,
+      body: (rawRes.data && typeof rawRes.data === 'object' ? rawRes.data : null) as Record<
+        string,
+        unknown
+      > | null,
     });
-    if (!parsed.ok) return parsed.response;
+    if (!reauth.ok) return reauth.response;
+
+    const scope = await resolveRouteShopScope(req, auth.auth);
 
     const result = await cancelPurchase(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
+      {
+        id: auth.auth.user.id,
+        role: auth.auth.user.role,
+        shopId: scope.mode === 'single' ? scope.shopId : null,
+      },
       id,
       parsed.data.reason,
       getClientIp(req)

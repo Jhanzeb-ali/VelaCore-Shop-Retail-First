@@ -1,7 +1,8 @@
+import { asc, desc, eq, ne } from 'drizzle-orm';
 import ExcelJS from 'exceljs';
 import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFImage, type PDFPage } from 'pdf-lib';
 import { getRuntimeDb, getRuntimeTables } from '../../db/runtime.ts';
-import { formatDateTimeKarachiAscii, getKarachiDateParts } from '../format.ts';
+import { ensureShopDefaults, formatDateTimeKarachiAscii, getKarachiDateParts } from '../format.ts';
 import { loadAssetBufferForPdf } from './image.service.ts';
 import {
   MAX_EXPORT_ROWS,
@@ -45,6 +46,11 @@ export interface ExportSheetSpec {
   rows: Record<string, unknown>[];
   summaryPairs?: Array<{ label: string; value: string }>;
   notes?: string[];
+}
+
+export interface ExportScopeOptions {
+  shopId?: number | null;
+  shopIds?: number[] | null;
 }
 
 export interface PreparedExportDataset {
@@ -114,8 +120,11 @@ async function tryEmbedShopLogo(
   return null;
 }
 
-function summarizeFilters(filters: ReportFilterInput): string {
+function summarizeFilters(filters: ReportFilterInput, scopeOptions?: ExportScopeOptions): string {
   const parts: string[] = [`Preset: ${filters.preset}`];
+  const effShopId = scopeOptions?.shopId ?? filters.shopId ?? null;
+  if (effShopId) parts.push(`ShopID: ${effShopId}`);
+  else if (scopeOptions?.shopIds && scopeOptions.shopIds.length > 0) parts.push(`Shops: ${scopeOptions.shopIds.length} active`);
   if (filters.viewMode && filters.viewMode !== 'transaction_date') parts.push(`View: ${filters.viewMode}`);
   if (filters.sellerId) parts.push(`SellerID: ${filters.sellerId}`);
   if (filters.categoryId) parts.push(`CategoryID: ${filters.categoryId}`);
@@ -179,7 +188,8 @@ function formatCellForExcel(val: unknown, col: ExportColumn): { value: string | 
 async function buildSingleSheetSpec(
   reportType: Exclude<ExportType, 'sales_workbook' | 'inventory_workbook' | 'accounting_workbook' | 'tax'>,
   filters: ReportFilterInput,
-  sellerScopeId: number | null
+  sellerScopeId: number | null,
+  scopeOptions?: ExportScopeOptions
 ): Promise<{
   title: string;
   rangeLabel: string;
@@ -187,8 +197,22 @@ async function buildSingleSheetSpec(
   summaryCards: Array<{ label: string; value: string }>;
   sheets: ExportSheetSpec[];
 }> {
+  const effectiveShopId = scopeOptions?.shopId ?? filters.shopId ?? null;
+  const effectiveShopIds = effectiveShopId ? null : (scopeOptions?.shopIds ?? null);
+  const reportScope = {
+    shopId: effectiveShopId,
+    shopIds: effectiveShopIds,
+    sellerScopeId,
+    paginationDisabled: true,
+  };
+  const ownerReportScope = {
+    shopId: effectiveShopId,
+    shopIds: effectiveShopIds,
+    paginationDisabled: true,
+  };
+
   if (reportType === 'sales') {
-    const data = await getSalesReportData(filters, { sellerScopeId, paginationDisabled: true });
+    const data = await getSalesReportData(filters, reportScope);
     const summaryCards = [
       { label: 'Gross Sales', value: formatPkrAscii(data.summary.grossSalesPaisa) },
       { label: 'Returns', value: formatPkrAscii(data.summary.returnsPaisa) },
@@ -209,9 +233,10 @@ async function buildSingleSheetSpec(
           columns: [
             { header: 'Order #', key: 'orderNumber', width: 20 },
             { header: 'Invoice #', key: 'invoiceNumber', width: 20 },
+            { header: 'Branch', key: 'shopName', width: 20 },
             { header: 'Date (PKT)', key: 'soldAt', width: 22, type: 'datetime' },
             { header: 'Customer', key: 'customerName', width: 24 },
-            { header: 'Seller', key: 'sellerName', width: 20 },
+            { header: 'Shopkeeper', key: 'sellerName', width: 20 },
             { header: 'Payment Method', key: 'paymentMethodSummary', width: 16 },
             { header: 'Pay Status', key: 'paymentStatus', width: 12 },
             { header: 'Return Status', key: 'returnStatus', width: 13 },
@@ -241,7 +266,7 @@ async function buildSingleSheetSpec(
   }
 
   if (reportType === 'returns') {
-    const data = await getReturnsReportData(filters, { sellerScopeId, paginationDisabled: true });
+    const data = await getReturnsReportData(filters, reportScope);
     const summaryCards = [
       { label: 'Returns Count', value: String(data.summary.returnCount) },
       { label: 'Units Returned', value: String(data.summary.totalUnitsReturned) },
@@ -251,9 +276,10 @@ async function buildSingleSheetSpec(
     const cols: ExportColumn[] = [
       { header: 'Return #', key: 'returnNumber', width: 20 },
       { header: 'Invoice #', key: 'invoiceNumber', width: 20 },
+      { header: 'Branch', key: 'shopName', width: 20 },
       { header: 'Date (PKT)', key: 'createdAt', width: 22, type: 'datetime' },
       { header: 'Customer', key: 'customerName', width: 22 },
-      { header: 'Orig Seller', key: 'originalSellerName', width: 18 },
+      { header: 'Orig Shopkeeper', key: 'originalSellerName', width: 18 },
       { header: 'Processed By', key: 'processedByName', width: 18 },
       { header: 'Reason', key: 'reason', width: 18 },
       { header: 'Refund Status', key: 'refundStatus', width: 14 },
@@ -287,7 +313,7 @@ async function buildSingleSheetSpec(
   }
 
   if (reportType === 'refunds') {
-    const data = await getRefundsReportData(filters, { sellerScopeId, paginationDisabled: true });
+    const data = await getRefundsReportData(filters, reportScope);
     const summaryCards = [
       { label: 'Refund Payouts', value: String(data.summary.refundCount) },
       { label: 'Total Disbursed', value: formatPkrAscii(data.summary.totalRefundsPaidPaisa) },
@@ -309,6 +335,7 @@ async function buildSingleSheetSpec(
             { header: 'Refund #', key: 'refundNumber', width: 20 },
             { header: 'Return #', key: 'returnNumber', width: 20 },
             { header: 'Invoice #', key: 'invoiceNumber', width: 20 },
+            { header: 'Branch', key: 'shopName', width: 20 },
             { header: 'Refund Date (PKT)', key: 'refundedAt', width: 22, type: 'datetime' },
             { header: 'Customer', key: 'customerName', width: 22 },
             { header: 'Method', key: 'refundMethod', width: 16 },
@@ -324,7 +351,10 @@ async function buildSingleSheetSpec(
   }
 
   if (reportType === 'profit-loss') {
-    const data = await getProfitLossReportData(filters);
+    const data = await getProfitLossReportData(filters, {
+      shopId: effectiveShopId,
+      shopIds: effectiveShopIds,
+    });
     const s = data.statement;
     const summaryCards = [
       { label: 'Net Revenue', value: formatPkrAscii(s.netSalesRevenuePaisa) },
@@ -383,7 +413,7 @@ async function buildSingleSheetSpec(
   }
 
   if (reportType === 'inventory') {
-    const data = await getInventoryStockReportData(filters, { paginationDisabled: true });
+    const data = await getInventoryStockReportData(filters, ownerReportScope);
     const summaryCards = [
       { label: 'Active Products', value: String(data.summary.activeProducts) },
       { label: 'Total / Saleable Units', value: `${data.summary.totalUnits} / ${data.summary.saleableUnits}` },
@@ -402,6 +432,7 @@ async function buildSingleSheetSpec(
           summaryPairs: summaryCards,
           notes: data.meta.notes,
           columns: [
+            { header: 'Branch', key: 'shopName', width: 20 },
             { header: 'SKU', key: 'sku', width: 16 },
             { header: 'Product Name', key: 'name', width: 28 },
             { header: 'Category', key: 'categoryName', width: 18 },
@@ -436,7 +467,7 @@ async function buildSingleSheetSpec(
   }
 
   if (reportType === 'inventory-movements') {
-    const data = await getInventoryMovementsReportData(filters, { paginationDisabled: true });
+    const data = await getInventoryMovementsReportData(filters, ownerReportScope);
     const summaryCards = [
       { label: 'Movements', value: String(data.summary.movementCount) },
       { label: 'Units In', value: `+${data.summary.unitsIn}` },
@@ -455,6 +486,7 @@ async function buildSingleSheetSpec(
           summaryPairs: summaryCards,
           notes: data.meta.notes,
           columns: [
+            { header: 'Branch', key: 'shopName', width: 20 },
             { header: 'Date (PKT)', key: 'createdAt', width: 22, type: 'datetime' },
             { header: 'SKU', key: 'sku', width: 16 },
             { header: 'Product', key: 'productName', width: 26 },
@@ -475,12 +507,16 @@ async function buildSingleSheetSpec(
   }
 
   if (reportType === 'expiry') {
-    const data = await getExpiryReportData(filters, { paginationDisabled: true });
+    const data = await getExpiryReportData(filters, ownerReportScope);
+    const expiredCostPaisa =
+      'expiredCostPaisa' in data.summary ? data.summary.expiredCostPaisa : 0;
+    const within30DaysCostPaisa =
+      'within30DaysCostPaisa' in data.summary ? data.summary.within30DaysCostPaisa : 0;
     const summaryCards = [
       { label: 'Expired Batches / Units', value: `${data.summary.expiredBatches} / ${data.summary.expiredUnits}` },
-      { label: 'Expired Cost', value: formatPkrAscii(data.summary.expiredCostPaisa) },
+      { label: 'Expired Cost', value: formatPkrAscii(expiredCostPaisa) },
       { label: 'Expiring <= 30d Units', value: String(data.summary.within30DaysUnits) },
-      { label: 'Expiring <= 30d Cost', value: formatPkrAscii(data.summary.within30DaysCostPaisa) },
+      { label: 'Expiring <= 30d Cost', value: formatPkrAscii(within30DaysCostPaisa) },
     ];
     return {
       title: 'Batch & Expiry Monitoring Report',
@@ -494,6 +530,7 @@ async function buildSingleSheetSpec(
           summaryPairs: summaryCards,
           notes: data.meta.notes,
           columns: [
+            { header: 'Branch', key: 'shopName', width: 20 },
             { header: 'Batch #', key: 'batchNumber', width: 18 },
             { header: 'SKU', key: 'productSku', width: 15 },
             { header: 'Product', key: 'productName', width: 26 },
@@ -513,7 +550,7 @@ async function buildSingleSheetSpec(
   }
 
   if (reportType === 'products') {
-    const data = await getProductPerformanceReportData(filters, { sellerScopeId, paginationDisabled: true });
+    const data = await getProductPerformanceReportData(filters, reportScope);
     const summaryCards = [
       { label: 'Products Evaluated', value: String(data.summary.totalProducts) },
       { label: 'Zero-Sale Products', value: String(data.summary.zeroSaleProducts) },
@@ -526,6 +563,7 @@ async function buildSingleSheetSpec(
       },
     ];
     const cols: ExportColumn[] = [
+      { header: 'Branch', key: 'shopName', width: 20 },
       { header: 'SKU', key: 'sku', width: 16 },
       { header: 'Product Name', key: 'name', width: 28 },
       { header: 'Category', key: 'categoryName', width: 18 },
@@ -565,7 +603,10 @@ async function buildSingleSheetSpec(
   }
 
   if (reportType === 'categories') {
-    const data = await getCategoryPerformanceReportData(filters);
+    const data = await getCategoryPerformanceReportData(filters, {
+      shopId: effectiveShopId,
+      shopIds: effectiveShopIds,
+    });
     const summaryCards = [
       { label: 'Categories', value: String(data.summary.categoryCount) },
       { label: 'Gross Revenue', value: formatPkrAscii(data.summary.totalGrossRevenuePaisa) },
@@ -604,7 +645,10 @@ async function buildSingleSheetSpec(
   }
 
   if (reportType === 'sellers') {
-    const data = await getSellerPerformanceReportData(filters);
+    const data = await getSellerPerformanceReportData(filters, {
+      shopId: effectiveShopId,
+      shopIds: effectiveShopIds,
+    });
     const summaryCards = [
       { label: 'Staff Evaluated', value: String(data.summary.staffCount) },
       { label: 'Total Orders', value: String(data.summary.totalOrders) },
@@ -612,17 +656,18 @@ async function buildSingleSheetSpec(
       { label: 'Net Sales (Orig)', value: formatPkrAscii(data.summary.totalNetSalesPaisa) },
     ];
     return {
-      title: 'Seller Performance Report',
+      title: 'Shopkeeper Performance Report',
       rangeLabel: `${data.meta.range.startYmd} to ${data.meta.range.endYmd} (PKT)`,
       notes: data.meta.notes,
       summaryCards,
       sheets: [
         {
-          name: 'Seller Performance',
-          title: 'Seller Performance',
+          name: 'Shopkeeper Performance',
+          title: 'Shopkeeper Performance',
           summaryPairs: summaryCards,
           notes: data.meta.notes,
           columns: [
+            { header: 'Branch', key: 'shopName', width: 20 },
             { header: 'Staff Name', key: 'fullName', width: 22 },
             { header: 'Username', key: 'username', width: 16 },
             { header: 'Role', key: 'role', width: 10 },
@@ -644,7 +689,7 @@ async function buildSingleSheetSpec(
   }
 
   if (reportType === 'customers') {
-    const data = await getCustomerReportData(filters, { sellerScopeId, paginationDisabled: true });
+    const data = await getCustomerReportData(filters, reportScope);
     const summaryCards = [
       { label: 'Total Customers', value: String(data.summary.totalCustomers) },
       { label: 'Buying in Period', value: String(data.summary.periodBuyingCustomers) },
@@ -663,6 +708,7 @@ async function buildSingleSheetSpec(
           summaryPairs: summaryCards,
           notes: data.meta.notes,
           columns: [
+            { header: 'Branch', key: 'shopName', width: 20 },
             { header: 'Code', key: 'customerCode', width: 15 },
             { header: 'Customer Name', key: 'name', width: 24 },
             { header: 'Phone', key: 'phone', width: 16 },
@@ -683,7 +729,7 @@ async function buildSingleSheetSpec(
   }
 
   if (reportType === 'suppliers') {
-    const data = await getSupplierReportData(filters, { paginationDisabled: true });
+    const data = await getSupplierReportData(filters, ownerReportScope);
     const summaryCards = [
       { label: 'Suppliers', value: String(data.summary.totalSuppliers) },
       { label: 'Received Bills', value: String(data.summary.periodReceivedCount) },
@@ -702,6 +748,7 @@ async function buildSingleSheetSpec(
           summaryPairs: summaryCards,
           notes: data.meta.notes,
           columns: [
+            { header: 'Branch', key: 'shopName', width: 20 },
             { header: 'Code', key: 'supplierCode', width: 15 },
             { header: 'Supplier Name', key: 'name', width: 24 },
             { header: 'Contact Person', key: 'contactPerson', width: 18 },
@@ -721,7 +768,7 @@ async function buildSingleSheetSpec(
   }
 
   if (reportType === 'purchases') {
-    const data = await getPurchaseReportData(filters, { paginationDisabled: true });
+    const data = await getPurchaseReportData(filters, ownerReportScope);
     const summaryCards = [
       { label: 'Purchase Orders', value: String(data.summary.purchaseCount) },
       { label: 'Units Received', value: String(data.summary.totalUnitsReceived) },
@@ -741,6 +788,7 @@ async function buildSingleSheetSpec(
           notes: data.meta.notes,
           columns: [
             { header: 'Purchase #', key: 'purchaseNumber', width: 20 },
+            { header: 'Branch', key: 'shopName', width: 20 },
             { header: 'Supplier', key: 'supplierName', width: 24 },
             { header: 'Supplier Inv #', key: 'supplierInvoiceNumber', width: 16 },
             { header: 'Date (PKT)', key: 'purchaseDate', width: 22, type: 'datetime' },
@@ -758,7 +806,7 @@ async function buildSingleSheetSpec(
   }
 
   if (reportType === 'expenses') {
-    const data = await getExpenseReportData(filters, { paginationDisabled: true });
+    const data = await getExpenseReportData(filters, ownerReportScope);
     const summaryCards = [
       { label: 'Posted Expenses', value: String(data.summary.postedCount) },
       { label: 'Posted Total', value: formatPkrAscii(data.summary.postedTotalPaisa) },
@@ -778,6 +826,7 @@ async function buildSingleSheetSpec(
           notes: data.meta.notes,
           columns: [
             { header: 'Expense #', key: 'expenseNumber', width: 20 },
+            { header: 'Branch', key: 'shopName', width: 20 },
             { header: 'Date (PKT)', key: 'expenseDate', width: 22, type: 'datetime' },
             { header: 'Category', key: 'categoryName', width: 20 },
             { header: 'Account', key: 'accountCode', width: 10 },
@@ -806,7 +855,7 @@ async function buildSingleSheetSpec(
   }
 
   if (reportType === 'payments') {
-    const data = await getPaymentCashReportData(filters, { paginationDisabled: true });
+    const data = await getPaymentCashReportData(filters, ownerReportScope);
     const summaryCards = [
       { label: 'Total Book Cash/Bank', value: formatPkrAscii(data.totalCashPositionPaisa) },
       { label: 'Period Cash Inflows', value: formatPkrAscii(data.cashFlowSummary.totalCashInflowsPaisa) },
@@ -826,6 +875,7 @@ async function buildSingleSheetSpec(
           notes: data.meta.notes,
           columns: [
             { header: 'Reference #', key: 'refNumber', width: 20 },
+            { header: 'Branch', key: 'shopName', width: 20 },
             { header: 'Date (PKT)', key: 'occurredAt', width: 22, type: 'datetime' },
             { header: 'Stream', key: 'stream', width: 26 },
             { header: 'Direction', key: 'direction', width: 12 },
@@ -853,7 +903,7 @@ async function buildSingleSheetSpec(
   }
 
   if (reportType === 'receivables') {
-    const data = await getReceivablesAgingReportData(filters, { paginationDisabled: true });
+    const data = await getReceivablesAgingReportData(filters, ownerReportScope);
     const summaryCards = [
       { label: 'Total Receivables', value: formatPkrAscii(data.summary.totalReceivablesPaisa) },
       { label: 'Unpaid Orders', value: String(data.summary.unpaidOrdersCount) },
@@ -874,10 +924,11 @@ async function buildSingleSheetSpec(
           columns: [
             { header: 'Invoice #', key: 'invoiceNumber', width: 20 },
             { header: 'Order #', key: 'orderNumber', width: 20 },
+            { header: 'Branch', key: 'shopName', width: 20 },
             { header: 'Sale Date (PKT)', key: 'soldAt', width: 22, type: 'datetime' },
             { header: 'Customer', key: 'customerName', width: 22 },
             { header: 'Phone', key: 'customerPhone', width: 16 },
-            { header: 'Seller', key: 'sellerName', width: 18 },
+            { header: 'Shopkeeper', key: 'sellerName', width: 18 },
             { header: 'Age (Days)', key: 'ageDays', width: 11, align: 'right', type: 'integer' },
             { header: 'Bucket', key: 'agingBucket', width: 11 },
             { header: 'Net Order (PKR)', key: 'netOrderTotalPaisa', width: 16, align: 'right', type: 'currency_paisa' },
@@ -891,7 +942,7 @@ async function buildSingleSheetSpec(
   }
 
   // payables
-  const data = await getPayablesAgingReportData(filters, { paginationDisabled: true });
+  const data = await getPayablesAgingReportData(filters, ownerReportScope);
   const summaryCards = [
     { label: 'Total Payables', value: formatPkrAscii(data.summary.totalPayablesPaisa) },
     { label: 'Unpaid Bills', value: String(data.summary.unpaidPurchasesCount) },
@@ -911,6 +962,7 @@ async function buildSingleSheetSpec(
         notes: data.meta.notes,
         columns: [
           { header: 'Purchase #', key: 'purchaseNumber', width: 20 },
+          { header: 'Branch', key: 'shopName', width: 20 },
           { header: 'Supplier', key: 'supplierName', width: 24 },
           { header: 'Supplier Inv #', key: 'supplierInvoiceNumber', width: 16 },
           { header: 'Purchase Date (PKT)', key: 'purchaseDate', width: 22, type: 'datetime' },
@@ -930,19 +982,29 @@ async function buildSingleSheetSpec(
 export async function prepareExportDataset(
   reportType: Exclude<ExportType, 'tax'>,
   filters: ReportFilterInput,
-  sellerScopeId: number | null
+  sellerScopeId: number | null,
+  scopeOptions?: ExportScopeOptions
 ): Promise<PreparedExportDataset> {
-  const scopeLabel = sellerScopeId ? 'Seller Counter Scoped (No Cost/Margin)' : 'Shop Owner Full Scope';
-  const appliedFiltersSummary = summarizeFilters(filters);
+  const effectiveShopId = scopeOptions?.shopId ?? filters.shopId ?? null;
+  const effectiveShopIds = effectiveShopId ? null : (scopeOptions?.shopIds ?? null);
+  const scopeLabel = sellerScopeId
+    ? `Shopkeeper Counter Scoped (Branch #${effectiveShopId ?? 'Assigned'}, No Cost/Margin)`
+    : effectiveShopId
+      ? `Owner Scope (Branch #${effectiveShopId})`
+      : 'Owner Full Scope (All Shops Combined)';
+  const appliedFiltersSummary = summarizeFilters(filters, {
+    shopId: effectiveShopId,
+    shopIds: effectiveShopIds,
+  });
 
   if (reportType === 'sales_workbook') {
     const [salesSpec, returnsSpec, refundsSpec, productsSpec, categoriesSpec, sellersSpec] = await Promise.all([
-      buildSingleSheetSpec('sales', filters, null),
-      buildSingleSheetSpec('returns', filters, null),
-      buildSingleSheetSpec('refunds', filters, null),
-      buildSingleSheetSpec('products', filters, null),
-      buildSingleSheetSpec('categories', filters, null),
-      buildSingleSheetSpec('sellers', filters, null),
+      buildSingleSheetSpec('sales', filters, null, scopeOptions),
+      buildSingleSheetSpec('returns', filters, null, scopeOptions),
+      buildSingleSheetSpec('refunds', filters, null, scopeOptions),
+      buildSingleSheetSpec('products', filters, null, scopeOptions),
+      buildSingleSheetSpec('categories', filters, null, scopeOptions),
+      buildSingleSheetSpec('sellers', filters, null, scopeOptions),
     ]);
     const sheets = [
       salesSpec.sheets[0],
@@ -977,9 +1039,9 @@ export async function prepareExportDataset(
 
   if (reportType === 'inventory_workbook') {
     const [invSpec, movSpec, expSpec] = await Promise.all([
-      buildSingleSheetSpec('inventory', filters, null),
-      buildSingleSheetSpec('inventory-movements', filters, null),
-      buildSingleSheetSpec('expiry', filters, null),
+      buildSingleSheetSpec('inventory', filters, null, scopeOptions),
+      buildSingleSheetSpec('inventory-movements', filters, null, scopeOptions),
+      buildSingleSheetSpec('expiry', filters, null, scopeOptions),
     ]);
     const sheets = [invSpec.sheets[0], invSpec.sheets[1], movSpec.sheets[0], expSpec.sheets[0]];
     let totalRows = 0;
@@ -1006,11 +1068,11 @@ export async function prepareExportDataset(
 
   if (reportType === 'accounting_workbook') {
     const [plSpec, expSpec, paySpec, recSpec, apSpec] = await Promise.all([
-      buildSingleSheetSpec('profit-loss', filters, null),
-      buildSingleSheetSpec('expenses', filters, null),
-      buildSingleSheetSpec('payments', filters, null),
-      buildSingleSheetSpec('receivables', filters, null),
-      buildSingleSheetSpec('payables', filters, null),
+      buildSingleSheetSpec('profit-loss', filters, null, scopeOptions),
+      buildSingleSheetSpec('expenses', filters, null, scopeOptions),
+      buildSingleSheetSpec('payments', filters, null, scopeOptions),
+      buildSingleSheetSpec('receivables', filters, null, scopeOptions),
+      buildSingleSheetSpec('payables', filters, null, scopeOptions),
     ]);
     const sheets = [
       plSpec.sheets[0],
@@ -1043,7 +1105,7 @@ export async function prepareExportDataset(
     };
   }
 
-  const single = await buildSingleSheetSpec(reportType, filters, sellerScopeId);
+  const single = await buildSingleSheetSpec(reportType, filters, sellerScopeId, scopeOptions);
   let totalRows = 0;
   let truncated = false;
   for (const sh of single.sheets) {
@@ -1386,10 +1448,12 @@ export async function renderPdfBuffer(
 }
 
 export async function generateReportExport(params: {
-  actor: { id: number; role: string; fullName: string };
+  actor: { id: number; role: string; fullName: string; assignedShopId?: number | null };
   reportType: ExportType;
   format: 'csv' | 'xlsx' | 'pdf';
   filters: ReportFilterInput;
+  shopId?: number | null;
+  shopIds?: number[] | null;
   paperOrientation?: 'landscape' | 'portrait';
   ipAddress?: string | null;
 }): Promise<
@@ -1418,22 +1482,64 @@ export async function generateReportExport(params: {
       ok: false,
       status: 403,
       code: 'FORBIDDEN',
-      error: 'Sellers are not permitted to export owner-only financial, supplier, or store-wide reports.',
+      error: 'Shopkeepers are not permitted to export owner-only financial, supplier, or store-wide reports.',
     };
   }
 
   const sellerScopeId = isOwner ? null : params.actor.id;
-  const dataset = await prepareExportDataset(params.reportType, params.filters, sellerScopeId);
+  const effectiveShopId = isOwner
+    ? (params.shopId ?? params.filters.shopId ?? null)
+    : (params.actor.assignedShopId ?? params.shopId ?? params.filters.shopId ?? null);
+  const effectiveShopIds = isOwner && !effectiveShopId ? (params.shopIds ?? null) : null;
+
+  const dataset = await prepareExportDataset(params.reportType, params.filters, sellerScopeId, {
+    shopId: effectiveShopId,
+    shopIds: effectiveShopIds,
+  });
 
   const db = getRuntimeDb();
-  const { shopSettings } = getRuntimeTables();
-  const [shop] = await db.select().from(shopSettings).limit(1);
-  const shopInfo = {
-    shopName: shop?.shopName || 'VelaCore Retail Store',
-    shopAddress: shop?.shopAddress || null,
-    contactNumber: shop?.contactNumber || null,
-    shopLogoUrl: shop?.shopLogoUrl || null,
+  const { platformSettings, shopSettings, shops } = getRuntimeTables();
+
+  let shopInfo: {
+    shopName: string;
+    shopAddress: string | null;
+    contactNumber: string | null;
+    shopLogoUrl: string | null;
   };
+
+  if (effectiveShopId && effectiveShopId > 0) {
+    await ensureShopDefaults(effectiveShopId);
+    const [[shopSettingsRow], [shopRow]] = await Promise.all([
+      db.select().from(shopSettings).where(eq(shopSettings.shopId, effectiveShopId)).limit(1),
+      db.select().from(shops).where(eq(shops.id, effectiveShopId)).limit(1),
+    ]);
+    const branchSuffix = shopRow?.code ? ` (${shopRow.code})` : '';
+    shopInfo = {
+      shopName: `${shopSettingsRow?.shopName || shopRow?.name || 'VelaCore Retail Store'}${branchSuffix}`,
+      shopAddress: shopSettingsRow?.shopAddress || shopRow?.address || null,
+      contactNumber: shopSettingsRow?.contactNumber || shopRow?.phone || null,
+      shopLogoUrl: shopSettingsRow?.shopLogoUrl || null,
+    };
+  } else {
+    const [[platformRow], [primaryShop]] = await Promise.all([
+      db.select().from(platformSettings).limit(1),
+      db
+        .select()
+        .from(shops)
+        .where(ne(shops.status, 'archived'))
+        .orderBy(desc(shops.isPrimary), asc(shops.id))
+        .limit(1),
+    ]);
+    const [primarySettings] = primaryShop
+      ? await db.select().from(shopSettings).where(eq(shopSettings.shopId, primaryShop.id)).limit(1)
+      : [];
+    shopInfo = {
+      shopName: `${platformRow?.appName || 'VelaCore'} (All Shops Combined)`,
+      shopAddress: primarySettings?.shopAddress || primaryShop?.address || null,
+      contactNumber: primarySettings?.contactNumber || primaryShop?.phone || null,
+      shopLogoUrl: primarySettings?.shopLogoUrl || null,
+    };
+  }
 
   let buffer: Buffer;
   let contentType: string;
@@ -1454,17 +1560,19 @@ export async function generateReportExport(params: {
   }
 
   await writeAuditLog({
+    shopId: effectiveShopId ?? null,
     userId: params.actor.id,
     userRole: params.actor.role,
     action: 'REPORT_EXPORTED',
     entityType: 'report_export',
     entityId: params.reportType,
     newValues: {
+      shopId: effectiveShopId ?? null,
       reportType: params.reportType,
       format: params.format,
       rowCount: dataset.totalRows,
       truncated: dataset.truncated,
-      scope: sellerScopeId ? 'seller_scoped' : 'owner',
+      scope: sellerScopeId ? 'seller_scoped' : effectiveShopId ? 'owner_shop_scoped' : 'owner_all_shops',
       rangeLabel: dataset.rangeLabel,
       filters: params.filters,
     },

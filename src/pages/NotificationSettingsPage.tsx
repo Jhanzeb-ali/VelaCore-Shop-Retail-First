@@ -13,6 +13,7 @@ import { useAuth } from '../context/AuthContext.tsx';
 import { apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi } from '../lib/format.ts';
 import type { AutomationJobName } from '../shared/catalog.ts';
+import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
 import { SettingsPanelSkeleton } from '../components/Loaders.tsx';
 
 interface NotificationSettingsPageProps {
@@ -121,6 +122,8 @@ export const NotificationSettingsPage: React.FC<NotificationSettingsPageProps> =
 }) => {
   const { user } = useAuth();
   const isOwner = user?.role === 'owner';
+  const { overrideShopId, setOverrideShopId, effectiveShopId, shopHeaders, needsSelection } =
+    useTargetWriteShop();
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -177,7 +180,8 @@ export const NotificationSettingsPage: React.FC<NotificationSettingsPageProps> =
       if (isOwner) {
         const [shopRes, jobsRes] = await Promise.all([
           apiFetch<{ settings: ShopAlertSettings; providersConfigured: ProvidersConfigured }>(
-            '/api/owner/notification-settings'
+            '/api/owner/notification-settings',
+            shopHeaders ? { headers: shopHeaders } : undefined
           ),
           apiFetch<{ runs: ScheduledJobRunRow[]; cronSecretConfigured: boolean }>(
             '/api/owner/automation/jobs?limit=25'
@@ -223,7 +227,7 @@ export const NotificationSettingsPage: React.FC<NotificationSettingsPageProps> =
     } finally {
       setLoading(false);
     }
-  }, [isOwner]);
+  }, [isOwner, effectiveShopId]);
 
   useEffect(() => {
     void loadAll();
@@ -268,6 +272,10 @@ export const NotificationSettingsPage: React.FC<NotificationSettingsPageProps> =
   const handleSaveShopRules = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isOwner) return;
+    if (needsSelection) {
+      setError('Select a target branch above before updating branch alert rules.');
+      return;
+    }
     setSavingShopRules(true);
     setError(null);
     setShopRulesMsg(null);
@@ -285,6 +293,7 @@ export const NotificationSettingsPage: React.FC<NotificationSettingsPageProps> =
         '/api/owner/notification-settings',
         {
           method: 'PATCH',
+          ...(shopHeaders ? { headers: shopHeaders } : {}),
           body: JSON.stringify({
             lowStockAlertEnabled,
             lowStockThresholdOverride:
@@ -384,6 +393,15 @@ export const NotificationSettingsPage: React.FC<NotificationSettingsPageProps> =
           Open Notification Center
         </button>
       </div>
+
+      {isOwner && (
+        <TargetShopBanner
+          label="Alert Rules Branch Scope"
+          compact
+          overrideShopId={overrideShopId}
+          setOverrideShopId={setOverrideShopId}
+        />
+      )}
 
       {error && (
         <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-medium text-rose-700">
@@ -829,7 +847,7 @@ export const NotificationSettingsPage: React.FC<NotificationSettingsPageProps> =
             <div className="flex justify-end">
               <button
                 type="submit"
-                disabled={savingShopRules}
+                disabled={savingShopRules || needsSelection}
                 className="rounded-lg bg-slate-900 px-5 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-60"
               >
                 {savingShopRules ? 'Saving...' : 'Save Shop Alert Rules'}

@@ -17,6 +17,7 @@ import {
   type NotificationType,
 } from '../shared/catalog.ts';
 import { InlineLoader } from './Loaders.tsx';
+import { useShopScope } from '../context/ShopScopeContext.tsx';
 
 export interface NotificationRecord {
   id: number;
@@ -60,6 +61,7 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
   currentPath,
   onNavigate,
 }) => {
+  const { scopeVersion } = useShopScope();
   const [open, setOpen] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
   const [items, setItems] = useState<NotificationRecord[]>([]);
@@ -94,7 +96,10 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
 
   useEffect(() => {
     void loadUnreadCount();
-  }, [currentPath, loadUnreadCount]);
+    if (open) {
+      void loadPreview();
+    }
+  }, [currentPath, scopeVersion, loadUnreadCount, loadPreview, open]);
 
   useEffect(() => {
     const interval = window.setInterval(() => {

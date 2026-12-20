@@ -10,12 +10,12 @@ import {
 } from '../src/db/sqlite-schema.ts';
 
 describe('Turso SQLite Business Schema & DDL Integrity', () => {
-  it('verifies all 48 business tables, 24 relation sets, primary keys, foreign keys, and indexes', () => {
+  it('verifies all 51 business tables, 24 relation sets, primary keys, foreign keys, and indexes', () => {
     const tableList = Object.values(sqliteBusinessTables);
     const relationCount = Object.keys(sqliteBusinessRelations).length;
 
-    assert.equal(tableList.length, 48);
-    assert.equal(SQLITE_BUSINESS_TABLE_NAMES.length, 48);
+    assert.equal(tableList.length, 51);
+    assert.equal(SQLITE_BUSINESS_TABLE_NAMES.length, 51);
     assert.equal(relationCount, 24);
 
     let totalColumns = 0;
@@ -50,9 +50,9 @@ describe('Turso SQLite Business Schema & DDL Integrity', () => {
       });
     }
 
-    assert.equal(totalColumns, 729);
-    assert.equal(totalForeignKeys, 106);
-    assert.equal(totalIndexesAndUniques, 173);
+    assert.equal(totalColumns, 802);
+    assert.equal(totalForeignKeys, 137);
+    assert.equal(totalIndexesAndUniques, 214);
 
     // Explicitly verify special non-autoincrement vs autoincrement primary keys
     assert.deepEqual(byTable.get('auth_rate_limits')?.primaryKeyColumns, ['key']);

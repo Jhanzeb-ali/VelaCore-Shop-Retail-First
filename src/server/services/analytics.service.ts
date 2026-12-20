@@ -5,6 +5,7 @@ import {
   sqlCountAllInt,
   sqlCountFilterInt,
   sqlGreatestZero,
+  sqlInIntList,
   sqlKarachiDayExpr,
   sqlKarachiMonthExpr,
   sqlKarachiWeekExpr,
@@ -26,7 +27,12 @@ import { ensureLegacyStockBatches, getProductStockBreakdownMap } from './batch.s
 export type AnalyticsViewMode = 'transaction_date' | 'original_order';
 export type AnalyticsGranularity = 'daily' | 'weekly' | 'monthly';
 
-export interface OwnerAnalyticsFilters {
+export interface AnalyticsShopScope {
+  shopId?: number | null;
+  shopIds?: number[] | null;
+}
+
+export interface OwnerAnalyticsFilters extends AnalyticsShopScope {
   preset: string;
   start?: string;
   end?: string;
@@ -38,6 +44,35 @@ export interface OwnerAnalyticsFilters {
   transactionStatus: 'all' | 'paid' | 'partial' | 'unpaid';
 }
 
+function normalizeScope(scope?: AnalyticsShopScope): {
+  shopId: number | null;
+  shopIds: number[] | null;
+} {
+  const shopId = scope?.shopId && Number.isInteger(scope.shopId) && scope.shopId > 0 ? scope.shopId : null;
+  const shopIds =
+    !shopId && scope?.shopIds && scope.shopIds.length > 0
+      ? scope.shopIds.filter((id) => Number.isInteger(id) && id > 0)
+      : null;
+  return {
+    shopId,
+    shopIds: shopIds && shopIds.length > 0 ? shopIds : null,
+  };
+}
+
+function buildShopColumnCond(column: AnyColumn, scope?: AnalyticsShopScope): SQL | undefined {
+  const { shopId, shopIds } = normalizeScope(scope);
+  if (shopId) return eq(column, shopId);
+  if (shopIds) return inArray(column, shopIds);
+  return undefined;
+}
+
+function buildRawShopClause(columnName: string, scope?: AnalyticsShopScope): SQL | null {
+  const { shopId, shopIds } = normalizeScope(scope);
+  if (shopId) return sql`${sql.raw(columnName)} = ${shopId}`;
+  if (shopIds) return sqlInIntList(sql.raw(columnName), shopIds);
+  return null;
+}
+
 function toInt(val: unknown): number {
   if (val === null || val === undefined) return 0;
   const n = Number(val);
@@ -47,6 +82,8 @@ function toInt(val: unknown): number {
 function buildFilterSqlFragments(
   bounds: DateRangeBounds,
   filters: {
+    shopId?: number | null;
+    shopIds?: number[] | null;
     sellerId?: number;
     categoryId?: number;
     paymentMethod?: string;
@@ -59,6 +96,9 @@ function buildFilterSqlFragments(
     gte(orders.soldAt, bounds.start),
     lte(orders.soldAt, bounds.end),
   ];
+
+  const shopCond = buildShopColumnCond(orders.shopId, filters);
+  if (shopCond) orderWhere.push(shopCond);
 
   if (filters.sellerId) {
     orderWhere.push(eq(orders.sellerId, filters.sellerId));
@@ -86,6 +126,8 @@ function buildFilterSqlFragments(
 function buildReturnConditions(
   bounds: DateRangeBounds,
   filters: {
+    shopId?: number | null;
+    shopIds?: number[] | null;
     viewMode: AnalyticsViewMode;
     sellerId?: number;
     categoryId?: number;
@@ -95,6 +137,9 @@ function buildReturnConditions(
 ) {
   const { orders, returns } = getRuntimeTables();
   const conds: SQL[] = [eq(orders.orderStatus, 'completed')];
+
+  const shopCond = buildShopColumnCond(orders.shopId, filters);
+  if (shopCond) conds.push(shopCond);
 
   if (filters.viewMode === 'original_order') {
     conds.push(gte(orders.soldAt, bounds.start));
@@ -196,13 +241,19 @@ async function computeCurrentAndPreviousHeadlineMetrics(
   bounds: DateRangeBounds,
   prevBounds: DateRangeBounds,
   filters: {
+    shopId?: number | null;
+    shopIds?: number[] | null;
     viewMode: AnalyticsViewMode;
     sellerId?: number;
     categoryId?: number;
     paymentMethod?: string;
     transactionStatus: 'all' | 'paid' | 'partial' | 'unpaid';
   }
-): Promise<{ currentPeriod: PeriodHeadlineMetrics; previousPeriod: PeriodHeadlineMetrics }> {
+): Promise<{
+  currentPeriod: PeriodHeadlineMetrics;
+  previousPeriod: PeriodHeadlineMetrics;
+  currentByShop: Map<number, PeriodHeadlineMetrics>;
+}> {
   const db = getRuntimeDb();
   const { orderItems, orders, payments, products, refunds, returnItems, returns } = getRuntimeTables();
 
@@ -220,10 +271,11 @@ async function computeCurrentAndPreviousHeadlineMetrics(
   const curOrderCond = gte(orders.soldAt, bounds.start);
   const prevOrderCond = lte(orders.soldAt, prevBounds.end);
 
-  // Order & item aggregates across [prevBounds.start .. bounds.end]
+  // Order & item aggregates across [prevBounds.start .. bounds.end], grouped by shopId
   const orderSummaryPromise = filters.categoryId
     ? db
         .select({
+          shopId: orders.shopId,
           curOrderCount: sql<number>`CAST(count(distinct case when ${curOrderCond} then ${orders.id} else null end) AS INTEGER)`,
           prevOrderCount: sql<number>`CAST(count(distinct case when ${prevOrderCond} then ${orders.id} else null end) AS INTEGER)`,
           curGrossSalesPaisa: sqlCastInt(
@@ -260,9 +312,11 @@ async function computeCurrentAndPreviousHeadlineMetrics(
             sql`COALESCE(${orderItems.categoryIdSnapshot}, ${products.categoryId}) = ${filters.categoryId}`
           )
         )
+        .groupBy(orders.shopId)
     : Promise.all([
         db
           .select({
+            shopId: orders.shopId,
             curOrderCount: sqlCountFilterInt(curOrderCond),
             prevOrderCount: sqlCountFilterInt(prevOrderCond),
             curGrossSalesPaisa: sqlCastInt(
@@ -279,9 +333,11 @@ async function computeCurrentAndPreviousHeadlineMetrics(
             ),
           })
           .from(orders)
-          .where(and(...orderWhere)),
+          .where(and(...orderWhere))
+          .groupBy(orders.shopId),
         db
           .select({
+            shopId: orders.shopId,
             curGrossCogsPaisa: sqlCastInt(
               sql`coalesce(sum(case when ${curOrderCond} then ${orderItems.totalCostSnapshotPaisa} else 0 end), 0)`
             ),
@@ -297,30 +353,37 @@ async function computeCurrentAndPreviousHeadlineMetrics(
           })
           .from(orderItems)
           .innerJoin(orders, eq(orderItems.orderId, orders.id))
-          .where(and(...orderWhere)),
-      ]).then(([oRows, iRows]) => [
-        {
-          curOrderCount: oRows[0]?.curOrderCount ?? 0,
-          prevOrderCount: oRows[0]?.prevOrderCount ?? 0,
-          curGrossSalesPaisa: oRows[0]?.curGrossSalesPaisa ?? 0,
-          prevGrossSalesPaisa: oRows[0]?.prevGrossSalesPaisa ?? 0,
-          curDiscountsPaisa: oRows[0]?.curDiscountsPaisa ?? 0,
-          prevDiscountsPaisa: oRows[0]?.prevDiscountsPaisa ?? 0,
-          curGrossCogsPaisa: iRows[0]?.curGrossCogsPaisa ?? 0,
-          prevGrossCogsPaisa: iRows[0]?.prevGrossCogsPaisa ?? 0,
-          curUnitsSold: iRows[0]?.curUnitsSold ?? 0,
-          prevUnitsSold: iRows[0]?.prevUnitsSold ?? 0,
-        },
-      ]);
+          .where(and(...orderWhere))
+          .groupBy(orders.shopId),
+      ]).then(([oRows, iRows]) => {
+        const iByShop = new Map(iRows.map((r) => [r.shopId, r]));
+        return oRows.map((o) => {
+          const i = iByShop.get(o.shopId);
+          return {
+            shopId: o.shopId,
+            curOrderCount: o.curOrderCount ?? 0,
+            prevOrderCount: o.prevOrderCount ?? 0,
+            curGrossSalesPaisa: o.curGrossSalesPaisa ?? 0,
+            prevGrossSalesPaisa: o.prevGrossSalesPaisa ?? 0,
+            curDiscountsPaisa: o.curDiscountsPaisa ?? 0,
+            prevDiscountsPaisa: o.prevDiscountsPaisa ?? 0,
+            curGrossCogsPaisa: i?.curGrossCogsPaisa ?? 0,
+            prevGrossCogsPaisa: i?.prevGrossCogsPaisa ?? 0,
+            curUnitsSold: i?.curUnitsSold ?? 0,
+            prevUnitsSold: i?.prevUnitsSold ?? 0,
+          };
+        });
+      });
 
   const retDateCol = filters.viewMode === 'original_order' ? orders.soldAt : returns.createdAt;
   const curRetCond = gte(retDateCol, bounds.start);
   const prevRetCond = lte(retDateCol, prevBounds.end);
 
-  // Return & COGS reversal aggregates across [prevBounds.start .. bounds.end]
+  // Return & COGS reversal aggregates across [prevBounds.start .. bounds.end], grouped by shopId
   const returnSummaryPromise = filters.categoryId
     ? db
         .select({
+          shopId: orders.shopId,
           curReturnCount: sql<number>`CAST(count(distinct case when ${curRetCond} then ${returns.id} else null end) AS INTEGER)`,
           prevReturnCount: sql<number>`CAST(count(distinct case when ${prevRetCond} then ${returns.id} else null end) AS INTEGER)`,
           curReturnsPaisa: sqlCastInt(
@@ -359,9 +422,11 @@ async function computeCurrentAndPreviousHeadlineMetrics(
             sql`COALESCE(${orderItems.categoryIdSnapshot}, ${products.categoryId}) = ${filters.categoryId}`
           )
         )
+        .groupBy(orders.shopId)
     : Promise.all([
         db
           .select({
+            shopId: orders.shopId,
             curReturnCount: sqlCountFilterInt(curRetCond),
             prevReturnCount: sqlCountFilterInt(prevRetCond),
             curReturnsPaisa: sqlCastInt(
@@ -373,9 +438,11 @@ async function computeCurrentAndPreviousHeadlineMetrics(
           })
           .from(returns)
           .innerJoin(orders, eq(returns.orderId, orders.id))
-          .where(and(...returnWhere)),
+          .where(and(...returnWhere))
+          .groupBy(orders.shopId),
         db
           .select({
+            shopId: orders.shopId,
             curReturnedUnits: sqlCastInt(
               sql`coalesce(sum(case when ${curRetCond} then ${returnItems.quantity} else 0 end), 0)`
             ),
@@ -398,28 +465,36 @@ async function computeCurrentAndPreviousHeadlineMetrics(
           .from(returnItems)
           .innerJoin(returns, eq(returnItems.returnId, returns.id))
           .innerJoin(orders, eq(returns.orderId, orders.id))
-          .where(and(...returnWhere)),
-      ]).then(([rRows, riRows]) => [
-        {
-          curReturnCount: rRows[0]?.curReturnCount ?? 0,
-          prevReturnCount: rRows[0]?.prevReturnCount ?? 0,
-          curReturnsPaisa: rRows[0]?.curReturnsPaisa ?? 0,
-          prevReturnsPaisa: rRows[0]?.prevReturnsPaisa ?? 0,
-          curReturnedUnits: riRows[0]?.curReturnedUnits ?? 0,
-          prevReturnedUnits: riRows[0]?.prevReturnedUnits ?? 0,
-          curRestockedCogsReversalPaisa: riRows[0]?.curRestockedCogsReversalPaisa ?? 0,
-          prevRestockedCogsReversalPaisa: riRows[0]?.prevRestockedCogsReversalPaisa ?? 0,
-          curDamagedExpiredCostLossPaisa: riRows[0]?.curDamagedExpiredCostLossPaisa ?? 0,
-          prevDamagedExpiredCostLossPaisa: riRows[0]?.prevDamagedExpiredCostLossPaisa ?? 0,
-        },
-      ]);
+          .where(and(...returnWhere))
+          .groupBy(orders.shopId),
+      ]).then(([rRows, riRows]) => {
+        const riByShop = new Map(riRows.map((ri) => [ri.shopId, ri]));
+        return rRows.map((r) => {
+          const ri = riByShop.get(r.shopId);
+          return {
+            shopId: r.shopId,
+            curReturnCount: r.curReturnCount ?? 0,
+            prevReturnCount: r.prevReturnCount ?? 0,
+            curReturnsPaisa: r.curReturnsPaisa ?? 0,
+            prevReturnsPaisa: r.prevReturnsPaisa ?? 0,
+            curReturnedUnits: ri?.curReturnedUnits ?? 0,
+            prevReturnedUnits: ri?.prevReturnedUnits ?? 0,
+            curRestockedCogsReversalPaisa: ri?.curRestockedCogsReversalPaisa ?? 0,
+            prevRestockedCogsReversalPaisa: ri?.prevRestockedCogsReversalPaisa ?? 0,
+            curDamagedExpiredCostLossPaisa: ri?.curDamagedExpiredCostLossPaisa ?? 0,
+            prevDamagedExpiredCostLossPaisa: ri?.prevDamagedExpiredCostLossPaisa ?? 0,
+          };
+        });
+      });
 
-  // Actual customer payments received during [prevBounds.start .. bounds.end]
+  // Actual customer payments received during [prevBounds.start .. bounds.end], grouped by shopId
   const paymentWhere: SQL[] = [
     gte(payments.receivedAt, prevBounds.start),
     lte(payments.receivedAt, bounds.end),
     inArray(payments.transactionType, ['sale_payment', 'partial_payment', 'payment_reversal', 'adjustment']),
   ];
+  const payShopCond = buildShopColumnCond(payments.shopId, filters);
+  if (payShopCond) paymentWhere.push(payShopCond);
   if (filters.sellerId) {
     paymentWhere.push(eq(orders.sellerId, filters.sellerId));
   }
@@ -446,6 +521,7 @@ async function computeCurrentAndPreviousHeadlineMetrics(
 
   const paymentSummaryPromise = db
     .select({
+      shopId: payments.shopId,
       curIncomingPaisa: sqlCastInt(
         sql`coalesce(sum(case when ${curPayCond} and ${incomingPayCond} then ${payments.amountPaisa} else 0 end), 0)`
       ),
@@ -461,13 +537,16 @@ async function computeCurrentAndPreviousHeadlineMetrics(
     })
     .from(payments)
     .leftJoin(orders, eq(payments.orderId, orders.id))
-    .where(and(...paymentWhere));
+    .where(and(...paymentWhere))
+    .groupBy(payments.shopId);
 
-  // Actual refunds paid out / credited during [prevBounds.start .. bounds.end]
+  // Actual refunds paid out / credited during [prevBounds.start .. bounds.end], grouped by shopId
   const refundWhere: SQL[] = [
     gte(refunds.refundedAt, prevBounds.start),
     lte(refunds.refundedAt, bounds.end),
   ];
+  const refShopCond = buildShopColumnCond(orders.shopId, filters);
+  if (refShopCond) refundWhere.push(refShopCond);
   if (filters.sellerId) {
     refundWhere.push(eq(orders.sellerId, filters.sellerId));
   }
@@ -491,6 +570,7 @@ async function computeCurrentAndPreviousHeadlineMetrics(
 
   const refundSummaryPromise = db
     .select({
+      shopId: orders.shopId,
       curRefundCount: sqlCountFilterInt(curRefCond),
       prevRefundCount: sqlCountFilterInt(prevRefCond),
       curTotalRefundsPaidPaisa: sqlCastInt(
@@ -502,7 +582,8 @@ async function computeCurrentAndPreviousHeadlineMetrics(
     })
     .from(refunds)
     .innerJoin(orders, eq(refunds.orderId, orders.id))
-    .where(and(...refundWhere));
+    .where(and(...refundWhere))
+    .groupBy(orders.shopId);
 
   const [orderSummaryRows, returnSummaryRows, paymentSummaryRows, refundSummaryRows] = await Promise.all([
     orderSummaryPromise,
@@ -511,43 +592,82 @@ async function computeCurrentAndPreviousHeadlineMetrics(
     refundSummaryPromise,
   ]);
 
-  const o = orderSummaryRows[0];
-  const r = returnSummaryRows[0];
-  const p = paymentSummaryRows[0];
-  const rf = refundSummaryRows[0];
+  const sumNum = <T>(rows: T[], getter: (r: T) => unknown) =>
+    rows.reduce((acc, row) => acc + toInt(getter(row)), 0);
+
+  const oByShop = new Map(orderSummaryRows.map((r) => [toInt(r.shopId), r]));
+  const rByShop = new Map(returnSummaryRows.map((r) => [toInt(r.shopId), r]));
+  const pByShop = new Map(paymentSummaryRows.map((r) => [toInt(r.shopId), r]));
+  const rfByShop = new Map(refundSummaryRows.map((r) => [toInt(r.shopId), r]));
+
+  const allShopIds = new Set<number>([
+    ...oByShop.keys(),
+    ...rByShop.keys(),
+    ...pByShop.keys(),
+    ...rfByShop.keys(),
+  ]);
+
+  const currentByShop = new Map<number, PeriodHeadlineMetrics>();
+  for (const sid of allShopIds) {
+    if (sid <= 0) continue;
+    const o = oByShop.get(sid);
+    const r = rByShop.get(sid);
+    const p = pByShop.get(sid);
+    const rf = rfByShop.get(sid);
+    currentByShop.set(
+      sid,
+      finalizePeriodHeadlineMetrics({
+        orderCount: toInt(o?.curOrderCount),
+        grossSalesPaisa: toInt(o?.curGrossSalesPaisa),
+        discountsPaisa: toInt(o?.curDiscountsPaisa),
+        grossCogsPaisa: toInt(o?.curGrossCogsPaisa),
+        unitsSold: toInt(o?.curUnitsSold),
+        returnCount: toInt(r?.curReturnCount),
+        returnsPaisa: toInt(r?.curReturnsPaisa),
+        returnedUnits: toInt(r?.curReturnedUnits),
+        restockedCogsReversalPaisa: toInt(r?.curRestockedCogsReversalPaisa),
+        damagedExpiredCostLossPaisa: toInt(r?.curDamagedExpiredCostLossPaisa),
+        incomingPaisa: toInt(p?.curIncomingPaisa),
+        reversedPaisa: toInt(p?.curReversedPaisa),
+        refundCount: toInt(rf?.curRefundCount),
+        totalRefundsPaidPaisa: toInt(rf?.curTotalRefundsPaidPaisa),
+      })
+    );
+  }
 
   return {
+    currentByShop,
     currentPeriod: finalizePeriodHeadlineMetrics({
-      orderCount: toInt(o?.curOrderCount),
-      grossSalesPaisa: toInt(o?.curGrossSalesPaisa),
-      discountsPaisa: toInt(o?.curDiscountsPaisa),
-      grossCogsPaisa: toInt(o?.curGrossCogsPaisa),
-      unitsSold: toInt(o?.curUnitsSold),
-      returnCount: toInt(r?.curReturnCount),
-      returnsPaisa: toInt(r?.curReturnsPaisa),
-      returnedUnits: toInt(r?.curReturnedUnits),
-      restockedCogsReversalPaisa: toInt(r?.curRestockedCogsReversalPaisa),
-      damagedExpiredCostLossPaisa: toInt(r?.curDamagedExpiredCostLossPaisa),
-      incomingPaisa: toInt(p?.curIncomingPaisa),
-      reversedPaisa: toInt(p?.curReversedPaisa),
-      refundCount: toInt(rf?.curRefundCount),
-      totalRefundsPaidPaisa: toInt(rf?.curTotalRefundsPaidPaisa),
+      orderCount: sumNum(orderSummaryRows, (o) => o.curOrderCount),
+      grossSalesPaisa: sumNum(orderSummaryRows, (o) => o.curGrossSalesPaisa),
+      discountsPaisa: sumNum(orderSummaryRows, (o) => o.curDiscountsPaisa),
+      grossCogsPaisa: sumNum(orderSummaryRows, (o) => o.curGrossCogsPaisa),
+      unitsSold: sumNum(orderSummaryRows, (o) => o.curUnitsSold),
+      returnCount: sumNum(returnSummaryRows, (r) => r.curReturnCount),
+      returnsPaisa: sumNum(returnSummaryRows, (r) => r.curReturnsPaisa),
+      returnedUnits: sumNum(returnSummaryRows, (r) => r.curReturnedUnits),
+      restockedCogsReversalPaisa: sumNum(returnSummaryRows, (r) => r.curRestockedCogsReversalPaisa),
+      damagedExpiredCostLossPaisa: sumNum(returnSummaryRows, (r) => r.curDamagedExpiredCostLossPaisa),
+      incomingPaisa: sumNum(paymentSummaryRows, (p) => p.curIncomingPaisa),
+      reversedPaisa: sumNum(paymentSummaryRows, (p) => p.curReversedPaisa),
+      refundCount: sumNum(refundSummaryRows, (rf) => rf.curRefundCount),
+      totalRefundsPaidPaisa: sumNum(refundSummaryRows, (rf) => rf.curTotalRefundsPaidPaisa),
     }),
     previousPeriod: finalizePeriodHeadlineMetrics({
-      orderCount: toInt(o?.prevOrderCount),
-      grossSalesPaisa: toInt(o?.prevGrossSalesPaisa),
-      discountsPaisa: toInt(o?.prevDiscountsPaisa),
-      grossCogsPaisa: toInt(o?.prevGrossCogsPaisa),
-      unitsSold: toInt(o?.prevUnitsSold),
-      returnCount: toInt(r?.prevReturnCount),
-      returnsPaisa: toInt(r?.prevReturnsPaisa),
-      returnedUnits: toInt(r?.prevReturnedUnits),
-      restockedCogsReversalPaisa: toInt(r?.prevRestockedCogsReversalPaisa),
-      damagedExpiredCostLossPaisa: toInt(r?.prevDamagedExpiredCostLossPaisa),
-      incomingPaisa: toInt(p?.prevIncomingPaisa),
-      reversedPaisa: toInt(p?.prevReversedPaisa),
-      refundCount: toInt(rf?.prevRefundCount),
-      totalRefundsPaidPaisa: toInt(rf?.prevTotalRefundsPaidPaisa),
+      orderCount: sumNum(orderSummaryRows, (o) => o.prevOrderCount),
+      grossSalesPaisa: sumNum(orderSummaryRows, (o) => o.prevGrossSalesPaisa),
+      discountsPaisa: sumNum(orderSummaryRows, (o) => o.prevDiscountsPaisa),
+      grossCogsPaisa: sumNum(orderSummaryRows, (o) => o.prevGrossCogsPaisa),
+      unitsSold: sumNum(orderSummaryRows, (o) => o.prevUnitsSold),
+      returnCount: sumNum(returnSummaryRows, (r) => r.prevReturnCount),
+      returnsPaisa: sumNum(returnSummaryRows, (r) => r.prevReturnsPaisa),
+      returnedUnits: sumNum(returnSummaryRows, (r) => r.prevReturnedUnits),
+      restockedCogsReversalPaisa: sumNum(returnSummaryRows, (r) => r.prevRestockedCogsReversalPaisa),
+      damagedExpiredCostLossPaisa: sumNum(returnSummaryRows, (r) => r.prevDamagedExpiredCostLossPaisa),
+      incomingPaisa: sumNum(paymentSummaryRows, (p) => p.prevIncomingPaisa),
+      reversedPaisa: sumNum(paymentSummaryRows, (p) => p.prevReversedPaisa),
+      refundCount: sumNum(refundSummaryRows, (rf) => rf.prevRefundCount),
+      totalRefundsPaidPaisa: sumNum(refundSummaryRows, (rf) => rf.prevTotalRefundsPaidPaisa),
     }),
   };
 }
@@ -555,6 +675,8 @@ async function computeCurrentAndPreviousHeadlineMetrics(
 async function computePeriodHeadlineMetrics(
   bounds: DateRangeBounds,
   filters: {
+    shopId?: number | null;
+    shopIds?: number[] | null;
     viewMode: AnalyticsViewMode;
     sellerId?: number;
     categoryId?: number;
@@ -574,8 +696,13 @@ export async function getOwnerSummaryAnalytics(filters: OwnerAnalyticsFilters) {
     expenses,
     inventoryBalances,
     inventoryMovements,
+    orderItems,
+    orders,
+    payments,
     products,
+    returnItems,
     returns,
+    shops,
     stockCounts,
     users,
   } = getRuntimeTables();
@@ -584,6 +711,7 @@ export async function getOwnerSummaryAnalytics(filters: OwnerAnalyticsFilters) {
   const todayYmd = todayKarachiYmd();
   const plus30Ymd = shiftKarachiDays(todayYmd, 30);
   const sevenDaysAgo = new Date(Date.now() - 7 * 86_400_000);
+  const scopeNorm = normalizeScope(filters);
 
   const netOrdSql = sqlGreatestZero(sql`o.grand_total_paisa - o.returned_amount_paisa`);
   const effPaidSql = sqlGreatestZero(sql`o.paid_amount_paisa - coalesce(rf.refunded_out_paisa, 0)`);
@@ -591,27 +719,46 @@ export async function getOwnerSummaryAnalytics(filters: OwnerAnalyticsFilters) {
 
   const sellerCondSql = filters.sellerId ? sql`o.seller_id = ${filters.sellerId}` : null;
   const catCondSql = filters.categoryId ? sql`p.category_id = ${filters.categoryId}` : null;
+  const rawOrderShopClause = buildRawShopClause('o.shop_id', scopeNorm);
+  const rawBatchShopClause = buildRawShopClause('b.shop_id', scopeNorm);
+
+  const productShopCond = buildShopColumnCond(products.shopId, scopeNorm);
+  const stockCountShopCond = buildShopColumnCond(stockCounts.shopId, scopeNorm);
+  const expenseShopCond = buildShopColumnCond(expenses.shopId, scopeNorm);
+  const returnShopCond = buildShopColumnCond(returns.shopId, scopeNorm);
+  const movShopCond = buildShopColumnCond(inventoryMovements.shopId, scopeNorm);
+  const categoryShopCond = buildShopColumnCond(categories.shopId, scopeNorm);
+  const userShopFilter = scopeNorm.shopId
+    ? or(eq(users.assignedShopId, scopeNorm.shopId), eq(users.role, 'owner'))
+    : undefined;
+  const shopsWhereCond = scopeNorm.shopId
+    ? eq(shops.id, scopeNorm.shopId)
+    : scopeNorm.shopIds
+    ? inArray(shops.id, scopeNorm.shopIds)
+    : ne(shops.status, 'archived');
 
   const [
-    { currentPeriod, previousPeriod },
-    outstandingRows,
+    { currentByShop, currentPeriod, previousPeriod },
+    outstandingByShopRows,
     allActiveProductsRows,
     breakdownMap,
-    batchHealthRows,
-    pendingCountsRes,
-    operatingExpenseRes,
-    pendingRefundRows,
+    batchHealthByShopRows,
+    pendingCountsByShopRes,
+    operatingExpenseByShopRes,
+    pendingRefundByShopRows,
     flaggedReturnRows,
-    unusualAdjRows,
+    unusualAdjByShopRows,
     sellerOpts,
     categoryOpts,
+    shopRows,
   ] = await Promise.all([
     computeCurrentAndPreviousHeadlineMetrics(bounds, prevBounds, filters),
-    // Live point-in-time outstanding customer balances across eligible completed orders (shared for KPIs + shop-wide alert)
+    // Live point-in-time outstanding customer balances grouped by shop
     executeRawRows(
       db,
       sql`
       SELECT
+        o.shop_id AS shop_id,
         CAST(coalesce(sum(${balDueSql}), 0) AS INTEGER) AS all_outstanding_paisa,
         CAST(count(*) FILTER (WHERE ${balDueSql} > 0) AS INTEGER) AS all_unpaid_orders_count
         ${
@@ -629,12 +776,15 @@ export async function getOwnerSummaryAnalytics(filters: OwnerAnalyticsFilters) {
         GROUP BY order_id
       ) rf ON rf.order_id = o.id
       WHERE o.order_status = 'completed'
+        ${rawOrderShopClause ? sql`AND ${rawOrderShopClause}` : sql``}
+      GROUP BY o.shop_id
     `
     ),
-    // Single read of active catalog products shared between filtered KPIs and shop-wide stock alerts
+    // Single read of active catalog products shared between filtered KPIs and per-shop stock alerts
     db
       .select({
         id: products.id,
+        shopId: products.shopId,
         name: products.name,
         categoryId: products.categoryId,
         minStockLevel: products.minStockLevel,
@@ -647,13 +797,18 @@ export async function getOwnerSummaryAnalytics(filters: OwnerAnalyticsFilters) {
       })
       .from(products)
       .leftJoin(inventoryBalances, eq(products.id, inventoryBalances.productId))
-      .where(eq(products.status, 'active')),
-    getProductStockBreakdownMap(db, undefined, { skipEnsureLegacy: true }),
-    // Single scan of inventory_batches shared between filtered KPIs and shop-wide batch alerts
+      .where(and(eq(products.status, 'active'), productShopCond)),
+    getProductStockBreakdownMap(db, undefined, {
+      skipEnsureLegacy: true,
+      shopId: scopeNorm.shopId,
+      shopIds: scopeNorm.shopIds,
+    }),
+    // Single scan of inventory_batches grouped by shop_id
     executeRawRows(
       db,
       sql`
       SELECT
+        b.shop_id AS shop_id,
         CAST(COUNT(*) FILTER (WHERE b.remaining_quantity > 0 AND b.status != 'written_off' AND b.expiry_date IS NOT NULL AND b.expiry_date < ${todayYmd}) AS INTEGER) AS all_expired_batches,
         CAST(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status != 'written_off' AND b.expiry_date IS NOT NULL AND b.expiry_date < ${todayYmd} THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS all_expired_units,
         CAST(COUNT(*) FILTER (WHERE b.status = 'active' AND b.remaining_quantity > 0 AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus30Ymd}) AS INTEGER) AS all_exp30_batches,
@@ -678,15 +833,19 @@ export async function getOwnerSummaryAnalytics(filters: OwnerAnalyticsFilters) {
       FROM inventory_batches b
       INNER JOIN products p ON p.id = b.product_id
       WHERE p.status = 'active'
+        ${rawBatchShopClause ? sql`AND ${rawBatchShopClause}` : sql``}
+      GROUP BY b.shop_id
     `
     ),
     db
-      .select({ count: sqlCountAllInt() })
+      .select({ shopId: stockCounts.shopId, count: sqlCountAllInt() })
       .from(stockCounts)
-      .where(inArray(stockCounts.status, ['draft', 'in_progress'])),
-    // Operating expenses (kept strictly separate from gross profit & inventory purchases)
+      .where(and(inArray(stockCounts.status, ['draft', 'in_progress']), stockCountShopCond))
+      .groupBy(stockCounts.shopId),
+    // Operating expenses grouped by shopId (shared across headline KPIs & shopComparison)
     db
       .select({
+        shopId: expenses.shopId,
         operatingExpensesPaisa: sqlCastInt(sql`coalesce(sum(${expenses.amountPaisa}), 0)`),
         expenseCount: sqlCountAllInt(),
       })
@@ -695,32 +854,38 @@ export async function getOwnerSummaryAnalytics(filters: OwnerAnalyticsFilters) {
         and(
           eq(expenses.status, 'posted'),
           gte(expenses.expenseDate, bounds.start),
-          lte(expenses.expenseDate, bounds.end)
+          lte(expenses.expenseDate, bounds.end),
+          expenseShopCond
         )
-      ),
-    // Alert-only queries (not duplicated above)
+      )
+      .groupBy(expenses.shopId),
+    // Alert-only queries grouped by shopId
     db
       .select({
+        shopId: returns.shopId,
         pendingCount: sqlCountAllInt(),
         pendingAmountPaisa: sqlCastInt(
           sql`coalesce(sum(${sqlGreatestZero(sql`${returns.totalRefundPaisa} - ${returns.refundedAmountPaisa}`)}), 0)`
         ),
       })
       .from(returns)
-      .where(inArray(returns.refundStatus, ['pending', 'partial'])),
+      .where(and(inArray(returns.refundStatus, ['pending', 'partial']), returnShopCond))
+      .groupBy(returns.shopId),
     db
       .select({
         id: returns.id,
+        shopId: returns.shopId,
         returnNumber: returns.returnNumber,
         totalRefundPaisa: returns.totalRefundPaisa,
         flagReason: returns.flagReason,
       })
       .from(returns)
-      .where(or(eq(returns.flaggedForReview, true), gte(returns.totalRefundPaisa, 1_000_000)))
+      .where(and(or(eq(returns.flaggedForReview, true), gte(returns.totalRefundPaisa, 1_000_000)), returnShopCond))
       .orderBy(desc(returns.createdAt))
-      .limit(5),
+      .limit(12),
     db
       .select({
+        shopId: inventoryMovements.shopId,
         count: sqlCountAllInt(),
         totalCostPaisa: sqlCastInt(sql`coalesce(sum(${inventoryMovements.totalCostPaisa}), 0)`),
       })
@@ -732,25 +897,43 @@ export async function getOwnerSummaryAnalytics(filters: OwnerAnalyticsFilters) {
           or(
             sql`abs(${inventoryMovements.quantityChange}) >= 10`,
             gte(inventoryMovements.totalCostPaisa, 500_000)
-          )
+          ),
+          movShopCond
         )
-      ),
+      )
+      .groupBy(inventoryMovements.shopId),
     db
       .select({
         id: users.id,
         fullName: users.fullName,
         role: users.role,
         isActive: users.isActive,
+        assignedShopId: users.assignedShopId,
       })
       .from(users)
+      .where(userShopFilter)
       .orderBy(asc(users.fullName)),
     db
       .select({
         id: categories.id,
         name: categories.name,
+        shopId: categories.shopId,
       })
       .from(categories)
+      .where(categoryShopCond)
       .orderBy(asc(categories.name)),
+    db
+      .select({
+        id: shops.id,
+        code: shops.code,
+        name: shops.name,
+        city: shops.city,
+        area: shops.area,
+        status: shops.status,
+      })
+      .from(shops)
+      .where(shopsWhereCond)
+      .orderBy(asc(shops.id)),
   ]);
 
   const kpiProductsRows = filters.categoryId
@@ -765,6 +948,8 @@ export async function getOwnerSummaryAnalytics(filters: OwnerAnalyticsFilters) {
   let inventoryCostBigInt = 0n;
   let inventoryRetailBigInt = 0n;
 
+  const shopStockCountsMap = new Map<number, { lowStockCount: number; outOfStockCount: number }>();
+
   for (const p of kpiProductsRows) {
     const onHand = Math.max(0, toInt(p.balanceQty ?? p.currentQty));
     const bd = breakdownMap.get(p.id);
@@ -776,59 +961,203 @@ export async function getOwnerSummaryAnalytics(filters: OwnerAnalyticsFilters) {
     inventoryCostBigInt += BigInt(onHand) * BigInt(wac);
     inventoryRetailBigInt += BigInt(saleable) * BigInt(Math.max(0, toInt(p.sellingPricePaisa)));
 
+    const sc = shopStockCountsMap.get(p.shopId) || { lowStockCount: 0, outOfStockCount: 0 };
     if (saleable <= 0) {
       outOfStockCount += 1;
       reorderNeededCount += 1;
+      sc.outOfStockCount += 1;
     } else if (saleable <= p.minStockLevel) {
       lowStockCount += 1;
       reorderNeededCount += 1;
+      sc.lowStockCount += 1;
     } else if (p.targetStockLevel > 0 && saleable < p.targetStockLevel) {
       reorderNeededCount += 1;
     }
+    shopStockCountsMap.set(p.shopId, sc);
   }
 
-  const outRow = (outstandingRows[0] || {}) as Record<string, unknown>;
-  const bh = (batchHealthRows[0] || {}) as Record<string, unknown>;
-  const expRow = operatingExpenseRes[0];
+  let allOutstanding = 0;
+  let allUnpaidCount = 0;
+  let filteredOutstanding = 0;
+  let filteredUnpaidCount = 0;
+  const unpaidByShop = new Map<number, { count: number; total_paisa: number }>();
+  for (const r of outstandingByShopRows as Array<Record<string, unknown>>) {
+    const sid = toInt(r.shop_id);
+    const allOut = toInt(r.all_outstanding_paisa);
+    const allCnt = toInt(r.all_unpaid_orders_count);
+    allOutstanding += allOut;
+    allUnpaidCount += allCnt;
+    filteredOutstanding += toInt(r.filtered_outstanding_paisa);
+    filteredUnpaidCount += toInt(r.filtered_unpaid_orders_count);
+    if (sid > 0) unpaidByShop.set(sid, { count: allCnt, total_paisa: allOut });
+  }
 
-  const outstandingCustomerBalancesPaisa = filters.sellerId
-    ? toInt(outRow.filtered_outstanding_paisa)
-    : toInt(outRow.all_outstanding_paisa);
-  const unpaidOrdersCount = filters.sellerId
-    ? toInt(outRow.filtered_unpaid_orders_count)
-    : toInt(outRow.all_unpaid_orders_count);
-  const operatingExpensesPaisa = toInt(expRow?.operatingExpensesPaisa);
-  const pendingStockCountsCount = toInt(pendingCountsRes[0]?.count);
+  let allExpiredBatches = 0;
+  let allExpiredUnits = 0;
+  let allExp30Batches = 0;
+  let allExp30Units = 0;
+  let allQuarantinedUnits = 0;
+  let filteredExpiredBatches = 0;
+  let filteredExpiredUnits = 0;
+  let filteredExp30Batches = 0;
+  let filteredExp30Units = 0;
+  let filteredQuarantinedUnits = 0;
+  let expiredCostPaisa = 0;
+  let exp30CostPaisa = 0;
+  let quarantinedCostPaisa = 0;
+  const batchByShop = new Map<number, Record<string, unknown>>();
 
-  const expiredBatchesCount = filters.categoryId ? toInt(bh.expired_batches) : toInt(bh.all_expired_batches);
-  const expiredUnitsCount = filters.categoryId ? toInt(bh.expired_units) : toInt(bh.all_expired_units);
-  const expiringSoonBatchesCount = filters.categoryId ? toInt(bh.exp30_batches) : toInt(bh.all_exp30_batches);
-  const expiringSoonUnitsCount = filters.categoryId ? toInt(bh.exp30_units) : toInt(bh.all_exp30_units);
-  const quarantinedUnitsCount = filters.categoryId ? toInt(bh.quarantined_units) : toInt(bh.all_quarantined_units);
+  for (const r of batchHealthByShopRows as Array<Record<string, unknown>>) {
+    const sid = toInt(r.shop_id);
+    allExpiredBatches += toInt(r.all_expired_batches);
+    allExpiredUnits += toInt(r.all_expired_units);
+    allExp30Batches += toInt(r.all_exp30_batches);
+    allExp30Units += toInt(r.all_exp30_units);
+    allQuarantinedUnits += toInt(r.all_quarantined_units);
+    filteredExpiredBatches += toInt(r.expired_batches);
+    filteredExpiredUnits += toInt(r.expired_units);
+    filteredExp30Batches += toInt(r.exp30_batches);
+    filteredExp30Units += toInt(r.exp30_units);
+    filteredQuarantinedUnits += toInt(r.quarantined_units);
+    expiredCostPaisa += toInt(r.expired_cost_paisa);
+    exp30CostPaisa += toInt(r.exp30_cost_paisa);
+    quarantinedCostPaisa += toInt(r.quarantined_cost_paisa);
+    if (sid > 0) batchByShop.set(sid, r);
+  }
 
-  const alerts = buildDashboardAlertsFromSharedData({
-    activeProdRows: allActiveProductsRows.map((r) => ({
-      id: r.id,
-      name: r.name,
-      qty: r.balanceQty ?? r.currentQty,
-      minStockLevel: r.minStockLevel,
-    })),
-    breakdownMap,
-    batchAlertRow: {
-      expired_batches: bh.all_expired_batches,
-      expired_units: bh.all_expired_units,
-      exp30_batches: bh.all_exp30_batches,
-      exp30_units: bh.all_exp30_units,
-      quarantined_units: bh.all_quarantined_units,
-    },
-    pendingStockCountsCount,
-    pendingRefundRow: pendingRefundRows[0],
-    flaggedReturnRows,
-    unusualAdjRow: unusualAdjRows[0],
-    unpaidRow: {
-      count: outRow.all_unpaid_orders_count,
-      total_paisa: outRow.all_outstanding_paisa,
-    },
+  const pendingCountsByShop = new Map<number, number>();
+  let pendingStockCountsCount = 0;
+  for (const row of pendingCountsByShopRes) {
+    const c = toInt(row.count);
+    pendingStockCountsCount += c;
+    pendingCountsByShop.set(row.shopId, c);
+  }
+
+  const outstandingCustomerBalancesPaisa = filters.sellerId ? filteredOutstanding : allOutstanding;
+  const unpaidOrdersCount = filters.sellerId ? filteredUnpaidCount : allUnpaidCount;
+  const compExpMap = new Map<number, number>();
+  let operatingExpensesPaisa = 0;
+  let expenseCount = 0;
+  for (const r of operatingExpenseByShopRes) {
+    const expAmt = toInt(r.operatingExpensesPaisa);
+    operatingExpensesPaisa += expAmt;
+    expenseCount += toInt(r.expenseCount);
+    if (r.shopId) {
+      compExpMap.set(r.shopId, expAmt);
+    }
+  }
+
+  const expiredBatchesCount = filters.categoryId ? filteredExpiredBatches : allExpiredBatches;
+  const expiredUnitsCount = filters.categoryId ? filteredExpiredUnits : allExpiredUnits;
+  const expiringSoonBatchesCount = filters.categoryId ? filteredExp30Batches : allExp30Batches;
+  const expiringSoonUnitsCount = filters.categoryId ? filteredExp30Units : allExp30Units;
+  const quarantinedUnitsCount = filters.categoryId ? filteredQuarantinedUnits : allQuarantinedUnits;
+
+  const pendingRefundByShop = new Map<number, { pendingCount: number; pendingAmountPaisa: number }>();
+  for (const row of pendingRefundByShopRows) {
+    pendingRefundByShop.set(row.shopId, {
+      pendingCount: toInt(row.pendingCount),
+      pendingAmountPaisa: toInt(row.pendingAmountPaisa),
+    });
+  }
+
+  const unusualAdjByShop = new Map<number, { count: number; totalCostPaisa: number }>();
+  for (const row of unusualAdjByShopRows) {
+    unusualAdjByShop.set(row.shopId, {
+      count: toInt(row.count),
+      totalCostPaisa: toInt(row.totalCostPaisa),
+    });
+  }
+
+  const alerts: Array<{
+    id: string;
+    shopId?: number;
+    shopName?: string;
+    shopCode?: string;
+    severity: 'critical' | 'warning' | 'info';
+    category: string;
+    title: string;
+    detail: string;
+    actionPath: string;
+    actionLabel: string;
+  }> = [];
+
+  for (const shop of shopRows) {
+    const shopAlerts = buildDashboardAlertsFromSharedData({
+      shop,
+      activeProdRows: allActiveProductsRows
+        .filter((r) => r.shopId === shop.id)
+        .map((r) => ({
+          id: r.id,
+          name: r.name,
+          qty: r.balanceQty ?? r.currentQty,
+          minStockLevel: r.minStockLevel,
+        })),
+      breakdownMap,
+      batchAlertRow: (() => {
+        const b = batchByShop.get(shop.id);
+        return {
+          expired_batches: b?.all_expired_batches ?? 0,
+          expired_units: b?.all_expired_units ?? 0,
+          exp30_batches: b?.all_exp30_batches ?? 0,
+          exp30_units: b?.all_exp30_units ?? 0,
+          quarantined_units: b?.all_quarantined_units ?? 0,
+        };
+      })(),
+      pendingStockCountsCount: pendingCountsByShop.get(shop.id) ?? 0,
+      pendingRefundRow: pendingRefundByShop.get(shop.id),
+      flaggedReturnRows: flaggedReturnRows.filter((r) => r.shopId === shop.id),
+      unusualAdjRow: unusualAdjByShop.get(shop.id),
+      unpaidRow: unpaidByShop.get(shop.id),
+    });
+    alerts.push(...shopAlerts);
+  }
+
+  const severityRank: Record<'critical' | 'warning' | 'info', number> = {
+    critical: 0,
+    warning: 1,
+    info: 2,
+  };
+  alerts.sort((a, b) => severityRank[a.severity] - severityRank[b.severity]);
+
+  const shopComparison = shopRows.map((shop) => {
+    const m = currentByShop.get(shop.id);
+    const grossSalesPaisa = m?.grossSalesPaisa ?? 0;
+    const orderCount = m?.orderCount ?? 0;
+    const returnsPaisa = m?.returnsPaisa ?? 0;
+    const netSalesPaisa = m?.netSalesPaisa ?? 0;
+    const grossCogsPaisa = m?.grossCogsPaisa ?? 0;
+    const retainedCogsPaisa = m?.retainedCogsPaisa ?? 0;
+    const estimatedGrossProfitPaisa = m?.estimatedGrossProfitPaisa ?? 0;
+    const paymentsReceivedPaisa = m?.paymentsReceivedPaisa ?? 0;
+    const shopOperatingExpensesPaisa = compExpMap.get(shop.id) ?? 0;
+    const estimatedOperatingNetPaisa = estimatedGrossProfitPaisa - shopOperatingExpensesPaisa;
+    const averageOrderValuePaisa = m?.averageOrderValuePaisa ?? 0;
+    const grossMarginPercent =
+      netSalesPaisa > 0 ? Math.round((estimatedGrossProfitPaisa / netSalesPaisa) * 1000) / 10 : null;
+    const sc = shopStockCountsMap.get(shop.id) || { lowStockCount: 0, outOfStockCount: 0 };
+
+    return {
+      shopId: shop.id,
+      shopCode: shop.code,
+      shopName: shop.name,
+      city: shop.city,
+      area: shop.area,
+      status: shop.status,
+      orderCount,
+      grossSalesPaisa,
+      returnsPaisa,
+      netSalesPaisa,
+      paymentsReceivedPaisa,
+      operatingExpensesPaisa: shopOperatingExpensesPaisa,
+      retainedCogsPaisa,
+      estimatedGrossProfitPaisa,
+      estimatedOperatingNetPaisa,
+      averageOrderValuePaisa,
+      grossMarginPercent,
+      lowStockCount: sc.lowStockCount,
+      outOfStockCount: sc.outOfStockCount,
+    };
   });
 
   const comparisons: Record<string, PeriodComparison> = {
@@ -889,12 +1218,13 @@ export async function getOwnerSummaryAnalytics(filters: OwnerAnalyticsFilters) {
       inventoryRetailValuePaisa: Number(inventoryRetailBigInt),
       expiredBatchesCount,
       expiredUnitsCount,
-      expiredCostPaisa: toInt(bh.expired_cost_paisa),
+      expiredCostPaisa,
       expiringSoonBatchesCount,
       expiringSoonUnitsCount,
-      expiringSoonCostPaisa: toInt(bh.exp30_cost_paisa),
+      exp30CostPaisa,
+      expiringSoonCostPaisa: exp30CostPaisa,
       quarantinedUnitsCount,
-      quarantinedCostPaisa: toInt(bh.quarantined_cost_paisa),
+      quarantinedCostPaisa,
       pendingStockCountsCount,
       estimatedGrossProfitPaisa: currentPeriod.estimatedGrossProfitPaisa,
       retainedCogsPaisa: currentPeriod.retainedCogsPaisa,
@@ -902,8 +1232,9 @@ export async function getOwnerSummaryAnalytics(filters: OwnerAnalyticsFilters) {
       totalRefundsPaidPaisa: currentPeriod.totalRefundsPaidPaisa,
       refundTransactionsCount: currentPeriod.refundTransactionsCount,
       operatingExpensesPaisa,
-      expenseCount: toInt(expRow?.expenseCount),
+      expenseCount,
     },
+    shopComparison,
     comparisons,
     definitions: {
       grossSales: 'Total value of completed sales before deducting returns (cancelled orders excluded).',
@@ -934,12 +1265,14 @@ export async function getOwnerSummaryAnalytics(filters: OwnerAnalyticsFilters) {
     filterOptions: {
       sellers: sellerOpts,
       categories: categoryOpts,
+      shops: shopRows,
       paymentMethods: ['Cash', 'Bank Transfer', 'Digital Payment', 'Partial / Credit'],
     },
   };
 }
 
 function buildDashboardAlertsFromSharedData(input: {
+  shop?: { id: number; code: string; name: string };
   activeProdRows: Array<{ id: number; name: string; qty: unknown; minStockLevel: number }>;
   breakdownMap: Awaited<ReturnType<typeof getProductStockBreakdownMap>>;
   batchAlertRow: Record<string, unknown>;
@@ -950,6 +1283,7 @@ function buildDashboardAlertsFromSharedData(input: {
   unpaidRow?: { count: unknown; total_paisa: unknown };
 }) {
   const {
+    shop,
     activeProdRows,
     breakdownMap,
     batchAlertRow: ba,
@@ -960,8 +1294,19 @@ function buildDashboardAlertsFromSharedData(input: {
     unpaidRow,
   } = input;
 
+  const prefix = shop ? `[${shop.name}] ` : '';
+  const idSuffix = shop ? `-${shop.id}` : '';
+  const shopQueryParam = shop ? `shopId=${shop.id}` : '';
+  const withShopQuery = (path: string) => {
+    if (!shopQueryParam) return path;
+    return path.includes('?') ? `${path}&${shopQueryParam}` : `${path}?${shopQueryParam}`;
+  };
+
   const alerts: Array<{
     id: string;
+    shopId?: number;
+    shopName?: string;
+    shopCode?: string;
     severity: 'critical' | 'warning' | 'info';
     category: string;
     title: string;
@@ -985,12 +1330,15 @@ function buildDashboardAlertsFromSharedData(input: {
   const expiredUnits = toInt(ba.expired_units);
   if (expiredBatches > 0) {
     alerts.push({
-      id: 'expired-batches',
+      id: `expired-batches${idSuffix}`,
+      shopId: shop?.id,
+      shopName: shop?.name,
+      shopCode: shop?.code,
       severity: 'critical',
       category: 'Expiry Control',
-      title: `${expiredBatches} expired batch(es) still on hand (${expiredUnits} units)`,
+      title: `${prefix}${expiredBatches} expired batch(es) still on hand (${expiredUnits} units)`,
       detail: 'Automatically blocked from POS checkout. Write off or review expired stock.',
-      actionPath: '/owner/inventory/expiry?window=expired',
+      actionPath: withShopQuery('/owner/inventory/expiry?window=expired'),
       actionLabel: 'Manage Expiry',
     });
   }
@@ -999,42 +1347,51 @@ function buildDashboardAlertsFromSharedData(input: {
   const exp30Units = toInt(ba.exp30_units);
   if (exp30Batches > 0) {
     alerts.push({
-      id: 'expiring-soon-batches',
+      id: `expiring-soon-batches${idSuffix}`,
+      shopId: shop?.id,
+      shopName: shop?.name,
+      shopCode: shop?.code,
       severity: 'warning',
       category: 'Expiry Control',
-      title: `${exp30Batches} batch(es) expiring within 30 days (${exp30Units} units)`,
+      title: `${prefix}${exp30Batches} batch(es) expiring within 30 days (${exp30Units} units)`,
       detail: 'FEFO prioritizes these lots at POS; consider promotions or quarantine.',
-      actionPath: '/owner/inventory/expiry?window=30',
+      actionPath: withShopQuery('/owner/inventory/expiry?window=30'),
       actionLabel: 'Review Expiry',
     });
   }
 
   if (outProducts.length > 0) {
     alerts.push({
-      id: 'out-of-stock',
+      id: `out-of-stock${idSuffix}`,
+      shopId: shop?.id,
+      shopName: shop?.name,
+      shopCode: shop?.code,
       severity: 'critical',
       category: 'Inventory',
-      title: `${outProducts.length} product(s) out of saleable stock`,
+      title: `${prefix}${outProducts.length} product(s) out of saleable stock`,
       detail: outProducts
         .slice(0, 3)
         .map((p) => p.name)
         .join(', '),
-      actionPath: '/owner/inventory/reorder?urgency=out_of_stock',
+      actionPath: withShopQuery('/owner/inventory/reorder?urgency=out_of_stock'),
       actionLabel: 'Reorder Plan',
     });
   }
 
   if (lowProducts.length > 0) {
     alerts.push({
-      id: 'low-stock',
+      id: `low-stock${idSuffix}`,
+      shopId: shop?.id,
+      shopName: shop?.name,
+      shopCode: shop?.code,
       severity: 'warning',
       category: 'Inventory',
-      title: `${lowProducts.length} product(s) running low on saleable stock`,
+      title: `${prefix}${lowProducts.length} product(s) running low on saleable stock`,
       detail: lowProducts
         .slice(0, 3)
         .map((p) => `${p.name} (${p.saleableQty} left)`)
         .join(', '),
-      actionPath: '/owner/inventory/reorder',
+      actionPath: withShopQuery('/owner/inventory/reorder'),
       actionLabel: 'Reorder View',
     });
   }
@@ -1042,24 +1399,30 @@ function buildDashboardAlertsFromSharedData(input: {
   const quarantinedUnits = toInt(ba.quarantined_units);
   if (quarantinedUnits > 0) {
     alerts.push({
-      id: 'quarantined-stock',
+      id: `quarantined-stock${idSuffix}`,
+      shopId: shop?.id,
+      shopName: shop?.name,
+      shopCode: shop?.code,
       severity: 'warning',
       category: 'Batch Control',
-      title: `${quarantinedUnits} unit(s) currently quarantined`,
+      title: `${prefix}${quarantinedUnits} unit(s) currently quarantined`,
       detail: 'Held from POS sales pending inspection, release, or write-off.',
-      actionPath: '/owner/inventory/batches?status=quarantined',
+      actionPath: withShopQuery('/owner/inventory/batches?status=quarantined'),
       actionLabel: 'Inspect Batches',
     });
   }
 
   if (pendCounts > 0) {
     alerts.push({
-      id: 'pending-stock-counts',
+      id: `pending-stock-counts${idSuffix}`,
+      shopId: shop?.id,
+      shopName: shop?.name,
+      shopCode: shop?.code,
       severity: 'info',
       category: 'Stocktaking',
-      title: `${pendCounts} physical stock count(s) in progress`,
+      title: `${prefix}${pendCounts} physical stock count(s) in progress`,
       detail: 'Review counted quantities and finalize variances.',
-      actionPath: '/owner/inventory/stock-counts',
+      actionPath: withShopQuery('/owner/inventory/stock-counts'),
       actionLabel: 'Open Counts',
     });
   }
@@ -1068,27 +1431,33 @@ function buildDashboardAlertsFromSharedData(input: {
   const pendAmt = toInt(pendingRefundRow?.pendingAmountPaisa);
   if (pendCount > 0 && pendAmt > 0) {
     alerts.push({
-      id: 'pending-refunds',
+      id: `pending-refunds${idSuffix}`,
+      shopId: shop?.id,
+      shopName: shop?.name,
+      shopCode: shop?.code,
       severity: 'warning',
       category: 'Refunds',
-      title: `${pendCount} return(s) awaiting refund payout`,
+      title: `${prefix}${pendCount} return(s) awaiting refund payout`,
       detail: `Outstanding refundable amount: Rs. ${(pendAmt / 100).toLocaleString('en-PK', { minimumFractionDigits: 2 })}`,
-      actionPath: '/owner/returns?refundStatus=pending',
+      actionPath: withShopQuery('/owner/returns?refundStatus=pending'),
       actionLabel: 'Settle Refunds',
     });
   }
 
   if (flaggedReturnRows.length > 0) {
     alerts.push({
-      id: 'flagged-returns',
+      id: `flagged-returns${idSuffix}`,
+      shopId: shop?.id,
+      shopName: shop?.name,
+      shopCode: shop?.code,
       severity: 'warning',
       category: 'Returns Audit',
-      title: `${flaggedReturnRows.length} high-value or flagged return(s)`,
+      title: `${prefix}${flaggedReturnRows.length} high-value or flagged return(s)`,
       detail: flaggedReturnRows
         .slice(0, 2)
         .map((r) => r.returnNumber)
         .join(', '),
-      actionPath: '/owner/returns?flagged=true',
+      actionPath: withShopQuery('/owner/returns?flagged=true'),
       actionLabel: 'Inspect Returns',
     });
   }
@@ -1096,12 +1465,15 @@ function buildDashboardAlertsFromSharedData(input: {
   const adjCount = toInt(unusualAdjRow?.count);
   if (adjCount > 0) {
     alerts.push({
-      id: 'unusual-adjustments',
+      id: `unusual-adjustments${idSuffix}`,
+      shopId: shop?.id,
+      shopName: shop?.name,
+      shopCode: shop?.code,
       severity: 'info',
       category: 'Stock Control',
-      title: `${adjCount} notable stock adjustment / write-off(s) in last 7 days`,
+      title: `${prefix}${adjCount} notable stock adjustment / write-off(s) in last 7 days`,
       detail: `Cost impact Rs. ${(toInt(unusualAdjRow?.totalCostPaisa) / 100).toLocaleString('en-PK', { minimumFractionDigits: 2 })}`,
-      actionPath: '/owner/inventory/movements',
+      actionPath: withShopQuery('/owner/inventory/movements'),
       actionLabel: 'Audit Ledger',
     });
   }
@@ -1110,12 +1482,15 @@ function buildDashboardAlertsFromSharedData(input: {
   const unpaidTotal = toInt(unpaidRow?.total_paisa);
   if (unpaidCount > 0 && unpaidTotal > 0) {
     alerts.push({
-      id: 'outstanding-balances',
+      id: `outstanding-balances${idSuffix}`,
+      shopId: shop?.id,
+      shopName: shop?.name,
+      shopCode: shop?.code,
       severity: 'info',
       category: 'Receivables',
-      title: `${unpaidCount} order(s) with unpaid customer balances`,
+      title: `${prefix}${unpaidCount} order(s) with unpaid customer balances`,
       detail: `Total receivable: Rs. ${(unpaidTotal / 100).toLocaleString('en-PK', { minimumFractionDigits: 2 })}`,
-      actionPath: '/owner/orders?paymentStatus=partial',
+      actionPath: withShopQuery('/owner/orders?paymentStatus=partial'),
       actionLabel: 'Collect Balances',
     });
   }
@@ -1327,18 +1702,22 @@ export async function getOwnerPaymentMethods(filters: OwnerAnalyticsFilters) {
   const { orders, payments, refunds } = getRuntimeTables();
   const bounds = getDateRangeBounds(filters.preset, filters.start, filters.end);
 
+  const payShopCond = buildShopColumnCond(payments.shopId, filters);
   const payWhere: SQL[] = [
     gte(payments.receivedAt, bounds.start),
     lte(payments.receivedAt, bounds.end),
     inArray(payments.transactionType, ['sale_payment', 'partial_payment', 'payment_reversal', 'adjustment']),
   ];
+  if (payShopCond) payWhere.push(payShopCond);
   if (filters.sellerId) payWhere.push(eq(orders.sellerId, filters.sellerId));
   if (filters.transactionStatus !== 'all') payWhere.push(eq(orders.paymentStatus, filters.transactionStatus));
   if (filters.paymentMethod && filters.paymentMethod !== 'all') {
     payWhere.push(ciLike(payments.paymentMethod, filters.paymentMethod));
   }
 
+  const refundShopCond = buildShopColumnCond(orders.shopId, filters);
   const refundWhere: SQL[] = [gte(refunds.refundedAt, bounds.start), lte(refunds.refundedAt, bounds.end)];
+  if (refundShopCond) refundWhere.push(refundShopCond);
   if (filters.sellerId) refundWhere.push(eq(orders.sellerId, filters.sellerId));
   if (filters.paymentMethod && filters.paymentMethod !== 'all') {
     refundWhere.push(ciLike(refunds.refundMethod, filters.paymentMethod));
@@ -1456,10 +1835,11 @@ export async function getOwnerProductPerformance(
   }
 ) {
   const db = getRuntimeDb();
-  const { categories, inventoryBalances, orderItems, orders, products, returnItems, returns } = getRuntimeTables();
+  const { categories, inventoryBalances, orderItems, orders, products, returnItems, returns, shops } = getRuntimeTables();
   const bounds = getDateRangeBounds(filters.preset, filters.start, filters.end);
   const orderWhere = buildFilterSqlFragments(bounds, filters);
   const returnWhere = buildReturnConditions(bounds, filters);
+  const productShopCond = buildShopColumnCond(products.shopId, filters);
 
   // Sales aggregated by productId + historical snapshot fallback
   const salesRows = await db
@@ -1513,9 +1893,12 @@ export async function getOwnerProductPerformance(
     .groupBy(returnItems.productId);
 
   // Fetch catalog metadata (including archived products so historical products always resolve!)
-  const catalogRows = await db
+  const catalogQuery = db
     .select({
       id: products.id,
+      shopId: products.shopId,
+      shopCode: shops.code,
+      shopName: shops.name,
       name: products.name,
       sku: products.sku,
       brand: products.brand,
@@ -1527,8 +1910,11 @@ export async function getOwnerProductPerformance(
       minStockLevel: products.minStockLevel,
     })
     .from(products)
+    .leftJoin(shops, eq(products.shopId, shops.id))
     .leftJoin(categories, eq(products.categoryId, categories.id))
     .leftJoin(inventoryBalances, eq(products.id, inventoryBalances.productId));
+
+  const catalogRows = productShopCond ? await catalogQuery.where(productShopCond) : await catalogQuery;
 
   const catalogById = new Map(catalogRows.map((p) => [p.id, p]));
   const salesByProd = new Map(salesRows.map((s) => [s.productId, s]));
@@ -1556,6 +1942,9 @@ export async function getOwnerProductPerformance(
 
     return {
       productId,
+      shopId: catProd?.shopId ?? null,
+      shopCode: catProd?.shopCode ?? null,
+      shopName: catProd?.shopName ?? null,
       // Prefer historical snapshot for past transactions when present, alongside current catalog info
       productName: s?.productNameSnapshot || r?.productNameSnapshot || catProd?.name || `Product #${productId}`,
       sku: s?.skuSnapshot || r?.skuSnapshot || catProd?.sku || '',
@@ -1769,10 +2158,19 @@ export async function getOwnerCategoryPerformance(filters: OwnerAnalyticsFilters
 
 export async function getOwnerSellerPerformance(filters: OwnerAnalyticsFilters) {
   const db = getRuntimeDb();
-  const { orderItems, orders, payments, returns, users } = getRuntimeTables();
+  const { orderItems, orders, payments, returns, shops, users } = getRuntimeTables();
   const bounds = getDateRangeBounds(filters.preset, filters.start, filters.end);
+  const scopeNorm = normalizeScope(filters);
   const orderWhere = buildFilterSqlFragments(bounds, filters);
   const returnWhere = buildReturnConditions(bounds, filters);
+  const returnOrderShopCond = buildShopColumnCond(orders.shopId, filters);
+  const payShopCond = buildShopColumnCond(payments.shopId, filters);
+
+  const userShopCond = scopeNorm.shopId
+    ? or(eq(users.assignedShopId, scopeNorm.shopId), eq(users.role, 'owner'))
+    : scopeNorm.shopIds
+      ? or(inArray(users.assignedShopId, scopeNorm.shopIds), eq(users.role, 'owner'))
+      : undefined;
 
   // Separate:
   // 1) Original sale seller attribution (orders.seller_id)
@@ -1788,8 +2186,13 @@ export async function getOwnerSellerPerformance(filters: OwnerAnalyticsFilters) 
           username: users.username,
           role: users.role,
           isActive: users.isActive,
+          assignedShopId: users.assignedShopId,
+          shopCode: shops.code,
+          shopName: shops.name,
         })
         .from(users)
+        .leftJoin(shops, eq(users.assignedShopId, shops.id))
+        .where(userShopCond)
         .orderBy(asc(users.id)),
       db
         .select({
@@ -1832,6 +2235,7 @@ export async function getOwnerSellerPerformance(filters: OwnerAnalyticsFilters) 
         .where(
           and(
             eq(orders.orderStatus, 'completed'),
+            returnOrderShopCond,
             filters.viewMode === 'original_order'
               ? and(gte(orders.soldAt, bounds.start), lte(orders.soldAt, bounds.end))
               : and(gte(returns.createdAt, bounds.start), lte(returns.createdAt, bounds.end))
@@ -1853,6 +2257,7 @@ export async function getOwnerSellerPerformance(filters: OwnerAnalyticsFilters) 
           and(
             gte(payments.receivedAt, bounds.start),
             lte(payments.receivedAt, bounds.end),
+            payShopCond,
             inArray(payments.transactionType, ['sale_payment', 'partial_payment', 'payment_reversal', 'adjustment'])
           )
         )
@@ -1897,6 +2302,9 @@ export async function getOwnerSellerPerformance(filters: OwnerAnalyticsFilters) 
         username: u.username,
         role: u.role,
         isActive: u.isActive,
+        assignedShopId: u.assignedShopId,
+        shopCode: u.shopCode ?? null,
+        shopName: u.shopName ?? null,
         orderCount,
         unitsSold,
         grossSalesPaisa,
@@ -1912,6 +2320,14 @@ export async function getOwnerSellerPerformance(filters: OwnerAnalyticsFilters) 
         paymentsCollectedPaisa,
       };
     })
+    .filter(
+      (u) =>
+        u.role !== 'owner' ||
+        u.orderCount > 0 ||
+        u.attributedReturnsCount > 0 ||
+        u.returnsProcessedCount > 0 ||
+        u.paymentsCollectedPaisa > 0
+    )
     .sort((a, b) => b.netSalesPaisa - a.netSalesPaisa || b.orderCount - a.orderCount);
 
   return {
@@ -1927,7 +2343,7 @@ export async function getOwnerSellerDetailAnalytics(
   filters: OwnerAnalyticsFilters
 ) {
   const db = getRuntimeDb();
-  const { customers, orderItems, orders, returns, users } = getRuntimeTables();
+  const { customers, orderItems, orders, returns, shops, users } = getRuntimeTables();
   const [sellerRow] = await db
     .select({
       id: users.id,
@@ -1935,10 +2351,14 @@ export async function getOwnerSellerDetailAnalytics(
       username: users.username,
       role: users.role,
       isActive: users.isActive,
+      assignedShopId: users.assignedShopId,
+      shopCode: shops.code,
+      shopName: shops.name,
       lastLoginAt: users.lastLoginAt,
       createdAt: users.createdAt,
     })
     .from(users)
+    .leftJoin(shops, eq(users.assignedShopId, shops.id))
     .where(eq(users.id, sellerId))
     .limit(1);
 
@@ -1946,6 +2366,7 @@ export async function getOwnerSellerDetailAnalytics(
 
   const scopedFilters: OwnerAnalyticsFilters = { ...filters, sellerId };
   const bounds = getDateRangeBounds(filters.preset, filters.start, filters.end);
+  const orderShopCond = buildShopColumnCond(orders.shopId, filters);
 
   const [perfList, trends, recentOrders, processedReturns, topProducts] = await Promise.all([
     getOwnerSellerPerformance(scopedFilters),
@@ -1953,6 +2374,7 @@ export async function getOwnerSellerDetailAnalytics(
     db
       .select({
         id: orders.id,
+        shopId: orders.shopId,
         orderNumber: orders.orderNumber,
         invoiceNumber: orders.invoiceNumber,
         customerName: sql<string>`coalesce(${orders.customerNameSnapshot}, ${customers.name})`,
@@ -1969,6 +2391,7 @@ export async function getOwnerSellerDetailAnalytics(
         and(
           eq(orders.sellerId, sellerId),
           eq(orders.orderStatus, 'completed'),
+          orderShopCond,
           gte(orders.soldAt, bounds.start),
           lte(orders.soldAt, bounds.end)
         )
@@ -1978,6 +2401,7 @@ export async function getOwnerSellerDetailAnalytics(
     db
       .select({
         id: returns.id,
+        shopId: returns.shopId,
         returnNumber: returns.returnNumber,
         invoiceNumber: returns.invoiceNumber,
         orderId: returns.orderId,
@@ -1995,6 +2419,7 @@ export async function getOwnerSellerDetailAnalytics(
       .where(
         and(
           eq(returns.sellerId, sellerId),
+          orderShopCond,
           gte(returns.createdAt, bounds.start),
           lte(returns.createdAt, bounds.end)
         )
@@ -2015,6 +2440,7 @@ export async function getOwnerSellerDetailAnalytics(
         and(
           eq(orders.sellerId, sellerId),
           eq(orders.orderStatus, 'completed'),
+          orderShopCond,
           gte(orders.soldAt, bounds.start),
           lte(orders.soldAt, bounds.end)
         )
@@ -2042,6 +2468,8 @@ export async function getOwnerSellerDetailAnalytics(
 }
 
 export async function getOwnerInventorySummary(filters: {
+  shopId?: number | null;
+  shopIds?: number[] | null;
   preset: string;
   start?: string;
   end?: string;
@@ -2059,6 +2487,7 @@ export async function getOwnerInventorySummary(filters: {
     products,
     returnItems,
     returns,
+    shops,
     stockCounts,
     stockPurchases,
     users,
@@ -2066,11 +2495,21 @@ export async function getOwnerInventorySummary(filters: {
   const bounds = getDateRangeBounds(filters.preset, filters.start, filters.end);
   const todayYmd = todayKarachiYmd();
   const plus30Ymd = shiftKarachiDays(todayYmd, 30);
+  const scopeNorm = normalizeScope(filters);
+
+  const productShopCond = buildShopColumnCond(products.shopId, filters);
+  const movShopCond = buildShopColumnCond(inventoryMovements.shopId, filters);
+  const stockCountShopCond = buildShopColumnCond(stockCounts.shopId, filters);
+  const returnShopCond = buildShopColumnCond(returns.shopId, filters);
+  const purchaseShopCond = buildShopColumnCond(stockPurchases.shopId, filters);
+  const orderShopCond = buildShopColumnCond(orders.shopId, filters);
+  const rawBatchShopClause = buildRawShopClause('b.shop_id', filters);
 
   const movWhere: SQL[] = [
     gte(inventoryMovements.createdAt, bounds.start),
     lte(inventoryMovements.createdAt, bounds.end),
   ];
+  if (movShopCond) movWhere.push(movShopCond);
   if (filters.movementType && filters.movementType !== 'all') {
     movWhere.push(eq(inventoryMovements.movementType, filters.movementType));
   }
@@ -2105,8 +2544,12 @@ export async function getOwnerInventorySummary(filters: {
       })
       .from(products)
       .leftJoin(inventoryBalances, eq(products.id, inventoryBalances.productId))
-      .where(eq(products.status, 'active')),
-    getProductStockBreakdownMap(db, undefined, { skipEnsureLegacy: true }),
+      .where(and(eq(products.status, 'active'), productShopCond)),
+    getProductStockBreakdownMap(db, undefined, {
+      skipEnsureLegacy: true,
+      shopId: scopeNorm.shopId,
+      shopIds: scopeNorm.shopIds,
+    }),
     executeRawRows(
       db,
       sql`
@@ -2121,12 +2564,13 @@ export async function getOwnerInventorySummary(filters: {
       FROM inventory_batches b
       INNER JOIN products p ON p.id = b.product_id
       WHERE p.status = 'active'
+        ${rawBatchShopClause ? sql`AND ${rawBatchShopClause}` : sql``}
     `
     ),
     db
       .select({ count: sqlCountAllInt() })
       .from(stockCounts)
-      .where(inArray(stockCounts.status, ['draft', 'in_progress'])),
+      .where(and(inArray(stockCounts.status, ['draft', 'in_progress']), stockCountShopCond)),
     db
       .select({
         damagedUnits: sqlCastInt(
@@ -2143,7 +2587,7 @@ export async function getOwnerInventorySummary(filters: {
         ),
       })
       .from(inventoryMovements)
-      .where(and(gte(inventoryMovements.createdAt, bounds.start), lte(inventoryMovements.createdAt, bounds.end))),
+      .where(and(gte(inventoryMovements.createdAt, bounds.start), lte(inventoryMovements.createdAt, bounds.end), movShopCond)),
     db
       .select({
         damagedReturnUnits: sqlCastInt(
@@ -2161,7 +2605,7 @@ export async function getOwnerInventorySummary(filters: {
       })
       .from(returnItems)
       .innerJoin(returns, eq(returnItems.returnId, returns.id))
-      .where(and(gte(returns.createdAt, bounds.start), lte(returns.createdAt, bounds.end))),
+      .where(and(gte(returns.createdAt, bounds.start), lte(returns.createdAt, bounds.end), returnShopCond)),
     db
       .select({
         movementType: inventoryMovements.movementType,
@@ -2170,7 +2614,7 @@ export async function getOwnerInventorySummary(filters: {
         totalCostPaisa: sqlCastInt(sql`coalesce(sum(${inventoryMovements.totalCostPaisa}), 0)`),
       })
       .from(inventoryMovements)
-      .where(and(gte(inventoryMovements.createdAt, bounds.start), lte(inventoryMovements.createdAt, bounds.end)))
+      .where(and(gte(inventoryMovements.createdAt, bounds.start), lte(inventoryMovements.createdAt, bounds.end), movShopCond))
       .groupBy(inventoryMovements.movementType),
     db
       .select({
@@ -2189,6 +2633,9 @@ export async function getOwnerInventorySummary(filters: {
     db
       .select({
         id: stockPurchases.id,
+        shopId: stockPurchases.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         purchaseNumber: stockPurchases.purchaseNumber,
         supplierName: stockPurchases.supplierName,
         purchaseStatus: stockPurchases.purchaseStatus,
@@ -2197,11 +2644,16 @@ export async function getOwnerInventorySummary(filters: {
         purchaseDate: stockPurchases.purchaseDate,
       })
       .from(stockPurchases)
+      .leftJoin(shops, eq(stockPurchases.shopId, shops.id))
+      .where(purchaseShopCond)
       .orderBy(desc(stockPurchases.purchaseDate), desc(stockPurchases.id))
       .limit(8),
     db
       .select({
         id: inventoryMovements.id,
+        shopId: inventoryMovements.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         productId: inventoryMovements.productId,
         batchId: inventoryMovements.batchId,
         batchNumberSnapshot: inventoryMovements.batchNumberSnapshot,
@@ -2215,19 +2667,23 @@ export async function getOwnerInventorySummary(filters: {
         createdAt: inventoryMovements.createdAt,
       })
       .from(inventoryMovements)
+      .leftJoin(shops, eq(inventoryMovements.shopId, shops.id))
       .innerJoin(products, eq(inventoryMovements.productId, products.id))
       .innerJoin(users, eq(inventoryMovements.userId, users.id))
       .where(
-        inArray(inventoryMovements.movementType, [
-          'stock_correction',
-          'manual_adjustment',
-          'damaged',
-          'expired',
-          'lost',
-          'quarantine',
-          'quarantine_release',
-          'opening_stock',
-        ])
+        and(
+          movShopCond,
+          inArray(inventoryMovements.movementType, [
+            'stock_correction',
+            'manual_adjustment',
+            'damaged',
+            'expired',
+            'lost',
+            'quarantine',
+            'quarantine_release',
+            'opening_stock',
+          ])
+        )
       )
       .orderBy(desc(inventoryMovements.createdAt))
       .limit(8),
@@ -2246,6 +2702,7 @@ export async function getOwnerInventorySummary(filters: {
       .where(
         and(
           eq(orders.orderStatus, 'completed'),
+          orderShopCond,
           gte(orders.soldAt, bounds.start),
           lte(orders.soldAt, bounds.end)
         )
@@ -2260,6 +2717,9 @@ export async function getOwnerInventorySummary(filters: {
     db
       .select({
         id: inventoryMovements.id,
+        shopId: inventoryMovements.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         productId: inventoryMovements.productId,
         batchId: inventoryMovements.batchId,
         batchNumberSnapshot: inventoryMovements.batchNumberSnapshot,
@@ -2276,6 +2736,7 @@ export async function getOwnerInventorySummary(filters: {
         createdAt: inventoryMovements.createdAt,
       })
       .from(inventoryMovements)
+      .leftJoin(shops, eq(inventoryMovements.shopId, shops.id))
       .innerJoin(products, eq(inventoryMovements.productId, products.id))
       .innerJoin(users, eq(inventoryMovements.userId, users.id))
       .where(and(...movWhere))
@@ -2378,6 +2839,8 @@ export async function getOwnerProfitSummary(filters: OwnerAnalyticsFilters) {
   const db = getRuntimeDb();
   const { expenses, stockPurchases } = getRuntimeTables();
   const bounds = getDateRangeBounds(filters.preset, filters.start, filters.end);
+  const expenseShopCond = buildShopColumnCond(expenses.shopId, filters);
+  const purchaseShopCond = buildShopColumnCond(stockPurchases.shopId, filters);
   const [periodMetrics, expenseRows, purchaseAcquisitionRows] = await Promise.all([
     computePeriodHeadlineMetrics(bounds, filters),
     db
@@ -2389,6 +2852,7 @@ export async function getOwnerProfitSummary(filters: OwnerAnalyticsFilters) {
       .where(
         and(
           eq(expenses.status, 'posted'),
+          expenseShopCond,
           gte(expenses.expenseDate, bounds.start),
           lte(expenses.expenseDate, bounds.end)
         )
@@ -2403,6 +2867,7 @@ export async function getOwnerProfitSummary(filters: OwnerAnalyticsFilters) {
       .where(
         and(
           eq(stockPurchases.purchaseStatus, 'received'),
+          purchaseShopCond,
           gte(stockPurchases.purchaseDate, bounds.start),
           lte(stockPurchases.purchaseDate, bounds.end)
         )
@@ -2450,16 +2915,27 @@ export async function getOwnerProfitSummary(filters: OwnerAnalyticsFilters) {
   };
 }
 
-export async function getOwnerRecentActivity(limit = 20) {
+export async function getOwnerRecentActivity(limit = 20, scope?: AnalyticsShopScope) {
   const db = getRuntimeDb();
-  const { auditLogs, inventoryMovements, orders, products, refunds, returns, stockPurchases, users } = getRuntimeTables();
+  const { auditLogs, inventoryMovements, orders, products, refunds, returns, shops, stockPurchases, users } = getRuntimeTables();
   const perSourceLimit = Math.min(12, Math.max(5, Math.ceil(limit / 2)));
+
+  const orderShopCond = buildShopColumnCond(orders.shopId, scope);
+  const returnShopCond = buildShopColumnCond(returns.shopId, scope);
+  const refundShopCond = buildShopColumnCond(refunds.shopId, scope);
+  const purchaseShopCond = buildShopColumnCond(stockPurchases.shopId, scope);
+  const movShopCond = buildShopColumnCond(inventoryMovements.shopId, scope);
+  const prodShopCond = buildShopColumnCond(products.shopId, scope);
+  const auditShopCond = buildShopColumnCond(auditLogs.shopId, scope);
 
   const [recentOrders, recentReturns, recentRefunds, recentPurchases, recentMovements, recentProducts] =
     await Promise.all([
       db
         .select({
           id: orders.id,
+          shopId: orders.shopId,
+          shopCode: shops.code,
+          shopName: shops.name,
           ref: orders.invoiceNumber,
           actorName: users.fullName,
           amountPaisa: orders.grandTotalPaisa,
@@ -2467,13 +2943,17 @@ export async function getOwnerRecentActivity(limit = 20) {
           at: orders.soldAt,
         })
         .from(orders)
+        .leftJoin(shops, eq(orders.shopId, shops.id))
         .innerJoin(users, eq(orders.sellerId, users.id))
-        .where(eq(orders.orderStatus, 'completed'))
+        .where(and(eq(orders.orderStatus, 'completed'), orderShopCond))
         .orderBy(desc(orders.soldAt))
         .limit(perSourceLimit),
       db
         .select({
           id: returns.id,
+          shopId: returns.shopId,
+          shopCode: shops.code,
+          shopName: shops.name,
           ref: returns.returnNumber,
           actorName: users.fullName,
           amountPaisa: returns.totalRefundPaisa,
@@ -2481,12 +2961,17 @@ export async function getOwnerRecentActivity(limit = 20) {
           at: returns.createdAt,
         })
         .from(returns)
+        .leftJoin(shops, eq(returns.shopId, shops.id))
         .innerJoin(users, eq(returns.sellerId, users.id))
+        .where(returnShopCond)
         .orderBy(desc(returns.createdAt))
         .limit(perSourceLimit),
       db
         .select({
           id: refunds.returnId,
+          shopId: refunds.shopId,
+          shopCode: shops.code,
+          shopName: shops.name,
           ref: refunds.refundNumber,
           actorName: users.fullName,
           amountPaisa: refunds.amountPaisa,
@@ -2494,12 +2979,17 @@ export async function getOwnerRecentActivity(limit = 20) {
           at: refunds.refundedAt,
         })
         .from(refunds)
+        .leftJoin(shops, eq(refunds.shopId, shops.id))
         .innerJoin(users, eq(refunds.processedByUserId, users.id))
+        .where(refundShopCond)
         .orderBy(desc(refunds.refundedAt))
         .limit(perSourceLimit),
       db
         .select({
           id: stockPurchases.id,
+          shopId: stockPurchases.shopId,
+          shopCode: shops.code,
+          shopName: shops.name,
           ref: stockPurchases.purchaseNumber,
           actorName: users.fullName,
           amountPaisa: stockPurchases.totalAmountPaisa,
@@ -2507,12 +2997,17 @@ export async function getOwnerRecentActivity(limit = 20) {
           at: stockPurchases.createdAt,
         })
         .from(stockPurchases)
+        .leftJoin(shops, eq(stockPurchases.shopId, shops.id))
         .innerJoin(users, eq(stockPurchases.createdBy, users.id))
+        .where(purchaseShopCond)
         .orderBy(desc(stockPurchases.createdAt))
         .limit(perSourceLimit),
       db
         .select({
           id: inventoryMovements.id,
+          shopId: inventoryMovements.shopId,
+          shopCode: shops.code,
+          shopName: shops.name,
           productId: inventoryMovements.productId,
           ref: products.sku,
           actorName: users.fullName,
@@ -2522,26 +3017,35 @@ export async function getOwnerRecentActivity(limit = 20) {
           at: inventoryMovements.createdAt,
         })
         .from(inventoryMovements)
+        .leftJoin(shops, eq(inventoryMovements.shopId, shops.id))
         .innerJoin(products, eq(inventoryMovements.productId, products.id))
         .innerJoin(users, eq(inventoryMovements.userId, users.id))
-        .where(ne(inventoryMovements.movementType, 'sale'))
+        .where(and(ne(inventoryMovements.movementType, 'sale'), movShopCond))
         .orderBy(desc(inventoryMovements.createdAt))
         .limit(perSourceLimit),
       db
         .select({
           id: products.id,
+          shopId: products.shopId,
+          shopCode: shops.code,
+          shopName: shops.name,
           ref: products.sku,
           name: products.name,
           sellingPricePaisa: products.sellingPricePaisa,
           at: products.createdAt,
         })
         .from(products)
+        .leftJoin(shops, eq(products.shopId, shops.id))
+        .where(prodShopCond)
         .orderBy(desc(products.createdAt))
         .limit(5),
     ]);
 
   const events: Array<{
     key: string;
+    shopId: number | null;
+    shopCode: string | null;
+    shopName: string | null;
     eventType: 'sale' | 'return' | 'refund' | 'purchase' | 'inventory' | 'product';
     label: string;
     referenceNumber: string;
@@ -2556,6 +3060,9 @@ export async function getOwnerRecentActivity(limit = 20) {
   for (const o of recentOrders) {
     events.push({
       key: `sale-${o.id}`,
+      shopId: o.shopId ?? null,
+      shopCode: o.shopCode ?? null,
+      shopName: o.shopName ?? null,
       eventType: 'sale',
       label: 'New Sale',
       referenceNumber: o.ref,
@@ -2570,6 +3077,9 @@ export async function getOwnerRecentActivity(limit = 20) {
   for (const r of recentReturns) {
     events.push({
       key: `return-${r.id}`,
+      shopId: r.shopId ?? null,
+      shopCode: r.shopCode ?? null,
+      shopName: r.shopName ?? null,
       eventType: 'return',
       label: 'Customer Return',
       referenceNumber: r.ref,
@@ -2584,6 +3094,9 @@ export async function getOwnerRecentActivity(limit = 20) {
   for (const rf of recentRefunds) {
     events.push({
       key: `refund-${rf.ref}`,
+      shopId: rf.shopId ?? null,
+      shopCode: rf.shopCode ?? null,
+      shopName: rf.shopName ?? null,
       eventType: 'refund',
       label: 'Refund Issued',
       referenceNumber: rf.ref,
@@ -2598,6 +3111,9 @@ export async function getOwnerRecentActivity(limit = 20) {
   for (const sp of recentPurchases) {
     events.push({
       key: `purchase-${sp.id}`,
+      shopId: sp.shopId ?? null,
+      shopCode: sp.shopCode ?? null,
+      shopName: sp.shopName ?? null,
       eventType: 'purchase',
       label: 'Stock Purchase',
       referenceNumber: sp.ref,
@@ -2612,6 +3128,9 @@ export async function getOwnerRecentActivity(limit = 20) {
   for (const m of recentMovements) {
     events.push({
       key: `mov-${m.id}`,
+      shopId: m.shopId ?? null,
+      shopCode: m.shopCode ?? null,
+      shopName: m.shopName ?? null,
       eventType: 'inventory',
       label: `Stock (${m.movementType.replace('_', ' ')})`,
       referenceNumber: m.ref,
@@ -2626,6 +3145,9 @@ export async function getOwnerRecentActivity(limit = 20) {
   for (const p of recentProducts) {
     events.push({
       key: `prod-${p.id}`,
+      shopId: p.shopId ?? null,
+      shopCode: p.shopCode ?? null,
+      shopName: p.shopName ?? null,
       eventType: 'product',
       label: 'New Product',
       referenceNumber: p.ref,
@@ -2640,8 +3162,9 @@ export async function getOwnerRecentActivity(limit = 20) {
 
   events.sort((a, b) => new Date(b.occurredAt).getTime() - new Date(a.occurredAt).getTime());
 
-  // Also grab latest high-level seller login/account event count cleanly without exposing sensitive payloads
-  const auditCountRes = await db.select({ count: sqlCountAllInt() }).from(auditLogs);
+  // Also grab latest high-level login/account event count cleanly without exposing sensitive payloads
+  const auditCountQuery = db.select({ count: sqlCountAllInt() }).from(auditLogs);
+  const auditCountRes = auditShopCond ? await auditCountQuery.where(auditShopCond) : await auditCountQuery;
 
   return {
     events: events.slice(0, limit),
@@ -2650,122 +3173,185 @@ export async function getOwnerRecentActivity(limit = 20) {
 }
 
 // =============================================================================
-// SELLER ANALYTICS (Strictly scoped by actor.id; zero costs, COGS, or profit)
+// SELLER / SHOPKEEPER ANALYTICS (Strictly scoped by actor.id + assigned shopId; zero costs, COGS, or profit)
 // =============================================================================
 
 export async function getSellerSummaryAnalytics(
   sellerId: number,
-  filters: { preset: string; start?: string; end?: string }
+  filters: { preset: string; start?: string; end?: string },
+  shopId?: number | null
 ) {
   const db = getRuntimeDb();
-  const { orderItems, orders, payments, returns } = getRuntimeTables();
+  const { inventoryBalances, orderItems, orders, payments, products, returns, stockCounts } = getRuntimeTables();
   const todayBounds = getDateRangeBounds('today');
   const weekBounds = getDateRangeBounds('this_week');
   const monthBounds = getDateRangeBounds('this_month');
   const selectedBounds = getDateRangeBounds(filters.preset, filters.start, filters.end);
+  const validShopId = shopId && Number.isInteger(shopId) && shopId > 0 ? shopId : null;
+  const todayYmd = todayKarachiYmd();
+  const plus30Ymd = shiftKarachiDays(todayYmd, 30);
 
-  const [todayRes, weekRes, monthRes, periodOrdersRes, periodUnitsRes, periodReturnsRes, periodPaymentsRes] =
-    await Promise.all([
-      db
-        .select({
-          grossSalesPaisa: sqlCastInt(sql`coalesce(sum(${orders.grandTotalPaisa}), 0)`),
-          orderCount: sqlCountAllInt(),
-        })
-        .from(orders)
-        .where(
-          and(
-            eq(orders.sellerId, sellerId),
-            eq(orders.orderStatus, 'completed'),
-            gte(orders.soldAt, todayBounds.start),
-            lte(orders.soldAt, todayBounds.end)
-          )
+  const orderScopeCond = validShopId ? and(eq(orders.shopId, validShopId), eq(orders.sellerId, sellerId)) : eq(orders.sellerId, sellerId);
+  const returnScopeCond = validShopId ? and(eq(returns.shopId, validShopId), eq(returns.sellerId, sellerId)) : eq(returns.sellerId, sellerId);
+  const payScopeCond = validShopId ? and(eq(payments.shopId, validShopId), eq(payments.userId, sellerId)) : eq(payments.userId, sellerId);
+
+  const [
+    todayRes,
+    weekRes,
+    monthRes,
+    periodOrdersRes,
+    periodUnitsRes,
+    periodReturnsRes,
+    periodPaymentsRes,
+    shopProdRows,
+    shopBreakdownMap,
+    shopBatchRes,
+    shopPendingCountsRes,
+  ] = await Promise.all([
+    db
+      .select({
+        grossSalesPaisa: sqlCastInt(sql`coalesce(sum(${orders.grandTotalPaisa}), 0)`),
+        orderCount: sqlCountAllInt(),
+      })
+      .from(orders)
+      .where(
+        and(
+          orderScopeCond,
+          eq(orders.orderStatus, 'completed'),
+          gte(orders.soldAt, todayBounds.start),
+          lte(orders.soldAt, todayBounds.end)
+        )
+      ),
+    db
+      .select({
+        grossSalesPaisa: sqlCastInt(sql`coalesce(sum(${orders.grandTotalPaisa}), 0)`),
+      })
+      .from(orders)
+      .where(
+        and(
+          orderScopeCond,
+          eq(orders.orderStatus, 'completed'),
+          gte(orders.soldAt, weekBounds.start),
+          lte(orders.soldAt, weekBounds.end)
+        )
+      ),
+    db
+      .select({
+        grossSalesPaisa: sqlCastInt(sql`coalesce(sum(${orders.grandTotalPaisa}), 0)`),
+      })
+      .from(orders)
+      .where(
+        and(
+          orderScopeCond,
+          eq(orders.orderStatus, 'completed'),
+          gte(orders.soldAt, monthBounds.start),
+          lte(orders.soldAt, monthBounds.end)
+        )
+      ),
+    db
+      .select({
+        grossSalesPaisa: sqlCastInt(sql`coalesce(sum(${orders.grandTotalPaisa}), 0)`),
+        orderCount: sqlCountAllInt(),
+      })
+      .from(orders)
+      .where(
+        and(
+          orderScopeCond,
+          eq(orders.orderStatus, 'completed'),
+          gte(orders.soldAt, selectedBounds.start),
+          lte(orders.soldAt, selectedBounds.end)
+        )
+      ),
+    db
+      .select({
+        unitsSold: sqlCastInt(sql`coalesce(sum(${orderItems.quantity}), 0)`),
+      })
+      .from(orderItems)
+      .innerJoin(orders, eq(orderItems.orderId, orders.id))
+      .where(
+        and(
+          orderScopeCond,
+          eq(orders.orderStatus, 'completed'),
+          gte(orders.soldAt, selectedBounds.start),
+          lte(orders.soldAt, selectedBounds.end)
+        )
+      ),
+    db
+      .select({
+        returnsProcessedCount: sqlCountAllInt(),
+        returnsProcessedPaisa: sqlCastInt(sql`coalesce(sum(${returns.totalRefundPaisa}), 0)`),
+      })
+      .from(returns)
+      .where(
+        and(
+          returnScopeCond,
+          gte(returns.createdAt, selectedBounds.start),
+          lte(returns.createdAt, selectedBounds.end)
+        )
+      ),
+    db
+      .select({
+        incomingPaisa: sqlCastInt(
+          sql`coalesce(sum(case when ${payments.transactionType} in ('sale_payment', 'partial_payment') or (${payments.referenceType} = 'order' and ${payments.entryType} = 'adjustment') then ${payments.amountPaisa} else 0 end), 0)`
         ),
-      db
-        .select({
-          grossSalesPaisa: sqlCastInt(sql`coalesce(sum(${orders.grandTotalPaisa}), 0)`),
-        })
-        .from(orders)
-        .where(
-          and(
-            eq(orders.sellerId, sellerId),
-            eq(orders.orderStatus, 'completed'),
-            gte(orders.soldAt, weekBounds.start),
-            lte(orders.soldAt, weekBounds.end)
-          )
+        reversedPaisa: sqlCastInt(
+          sql`coalesce(sum(case when ${payments.transactionType} = 'payment_reversal' then ${payments.amountPaisa} else 0 end), 0)`
         ),
-      db
-        .select({
-          grossSalesPaisa: sqlCastInt(sql`coalesce(sum(${orders.grandTotalPaisa}), 0)`),
-        })
-        .from(orders)
-        .where(
-          and(
-            eq(orders.sellerId, sellerId),
-            eq(orders.orderStatus, 'completed'),
-            gte(orders.soldAt, monthBounds.start),
-            lte(orders.soldAt, monthBounds.end)
-          )
-        ),
-      db
-        .select({
-          grossSalesPaisa: sqlCastInt(sql`coalesce(sum(${orders.grandTotalPaisa}), 0)`),
-          orderCount: sqlCountAllInt(),
-        })
-        .from(orders)
-        .where(
-          and(
-            eq(orders.sellerId, sellerId),
-            eq(orders.orderStatus, 'completed'),
-            gte(orders.soldAt, selectedBounds.start),
-            lte(orders.soldAt, selectedBounds.end)
-          )
-        ),
-      db
-        .select({
-          unitsSold: sqlCastInt(sql`coalesce(sum(${orderItems.quantity}), 0)`),
-        })
-        .from(orderItems)
-        .innerJoin(orders, eq(orderItems.orderId, orders.id))
-        .where(
-          and(
-            eq(orders.sellerId, sellerId),
-            eq(orders.orderStatus, 'completed'),
-            gte(orders.soldAt, selectedBounds.start),
-            lte(orders.soldAt, selectedBounds.end)
-          )
-        ),
-      db
-        .select({
-          returnsProcessedCount: sqlCountAllInt(),
-          returnsProcessedPaisa: sqlCastInt(sql`coalesce(sum(${returns.totalRefundPaisa}), 0)`),
-        })
-        .from(returns)
-        .where(
-          and(
-            eq(returns.sellerId, sellerId),
-            gte(returns.createdAt, selectedBounds.start),
-            lte(returns.createdAt, selectedBounds.end)
-          )
-        ),
-      db
-        .select({
-          incomingPaisa: sqlCastInt(
-            sql`coalesce(sum(case when ${payments.transactionType} in ('sale_payment', 'partial_payment') or (${payments.referenceType} = 'order' and ${payments.entryType} = 'adjustment') then ${payments.amountPaisa} else 0 end), 0)`
-          ),
-          reversedPaisa: sqlCastInt(
-            sql`coalesce(sum(case when ${payments.transactionType} = 'payment_reversal' then ${payments.amountPaisa} else 0 end), 0)`
-          ),
-        })
-        .from(payments)
-        .where(
-          and(
-            eq(payments.userId, sellerId),
-            gte(payments.receivedAt, selectedBounds.start),
-            lte(payments.receivedAt, selectedBounds.end),
-            inArray(payments.transactionType, ['sale_payment', 'partial_payment', 'payment_reversal', 'adjustment'])
-          )
-        ),
-    ]);
+      })
+      .from(payments)
+      .where(
+        and(
+          payScopeCond,
+          gte(payments.receivedAt, selectedBounds.start),
+          lte(payments.receivedAt, selectedBounds.end),
+          inArray(payments.transactionType, ['sale_payment', 'partial_payment', 'payment_reversal', 'adjustment'])
+        )
+      ),
+    validShopId
+      ? db
+          .select({
+            id: products.id,
+            minStockLevel: products.minStockLevel,
+            currentQty: products.currentQty,
+            balanceQty: inventoryBalances.quantityOnHand,
+          })
+          .from(products)
+          .leftJoin(inventoryBalances, eq(products.id, inventoryBalances.productId))
+          .where(and(eq(products.status, 'active'), eq(products.shopId, validShopId)))
+      : Promise.resolve([]),
+    validShopId
+      ? getProductStockBreakdownMap(db, undefined, { skipEnsureLegacy: true, shopId: validShopId })
+      : Promise.resolve(new Map()),
+    validShopId
+      ? executeRawRows(
+          db,
+          sql`
+          SELECT
+            CAST(COUNT(*) FILTER (WHERE b.remaining_quantity > 0 AND b.status != 'written_off' AND b.expiry_date IS NOT NULL AND b.expiry_date < ${todayYmd}) AS INTEGER) AS expired_batches,
+            CAST(COUNT(*) FILTER (WHERE b.status = 'active' AND b.remaining_quantity > 0 AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus30Ymd}) AS INTEGER) AS exp30_batches
+          FROM inventory_batches b
+          INNER JOIN products p ON p.id = b.product_id
+          WHERE p.status = 'active' AND b.shop_id = ${validShopId}
+        `
+        )
+      : Promise.resolve([]),
+    validShopId
+      ? db
+          .select({ count: sqlCountAllInt() })
+          .from(stockCounts)
+          .where(and(eq(stockCounts.shopId, validShopId), inArray(stockCounts.status, ['draft', 'in_progress'])))
+      : Promise.resolve([]),
+  ]);
+
+  let lowStockCount = 0;
+  let outOfStockCount = 0;
+  for (const p of shopProdRows) {
+    const bd = shopBreakdownMap.get(p.id);
+    const saleable = bd ? bd.saleableQty : Math.max(0, toInt(p.balanceQty ?? p.currentQty));
+    if (saleable <= 0) outOfStockCount += 1;
+    else if (saleable <= p.minStockLevel) lowStockCount += 1;
+  }
+  const batchAlertRow = (shopBatchRes[0] || {}) as Record<string, unknown>;
 
   const periodGrossSalesPaisa = toInt(periodOrdersRes[0]?.grossSalesPaisa);
   const periodReturnsProcessedPaisa = toInt(periodReturnsRes[0]?.returnsProcessedPaisa);
@@ -2773,6 +3359,7 @@ export async function getSellerSummaryAnalytics(
   const periodNetSalesPaisa = periodGrossSalesPaisa - periodReturnsProcessedPaisa;
 
   return {
+    shopId: validShopId,
     range: {
       preset: filters.preset,
       label: selectedBounds.label,
@@ -2796,18 +3383,31 @@ export async function getSellerSummaryAnalytics(
         toInt(periodPaymentsRes[0]?.incomingPaisa) - toInt(periodPaymentsRes[0]?.reversedPaisa)
       ),
     },
+    alerts: {
+      lowStockCount,
+      outOfStockCount,
+      expiredBatchesCount: toInt(batchAlertRow.expired_batches),
+      expiringSoonBatchesCount: toInt(batchAlertRow.exp30_batches),
+      pendingStockCountsCount: toInt(shopPendingCountsRes[0]?.count),
+    },
   };
 }
 
 export async function getSellerSalesTrends(
   sellerId: number,
-  filters: { preset: string; start?: string; end?: string; granularity: AnalyticsGranularity }
+  filters: { preset: string; start?: string; end?: string; granularity: AnalyticsGranularity },
+  shopId?: number | null
 ) {
   const db = getRuntimeDb();
   const { orders, payments, returns } = getRuntimeTables();
   const bounds = getDateRangeBounds(filters.preset, filters.start, filters.end);
   const salesBucketExpr = getBucketExpression(orders.soldAt, filters.granularity);
   const returnBucketExpr = getBucketExpression(returns.createdAt, filters.granularity);
+  const validShopId = shopId && Number.isInteger(shopId) && shopId > 0 ? shopId : null;
+
+  const orderScopeCond = validShopId ? and(eq(orders.shopId, validShopId), eq(orders.sellerId, sellerId)) : eq(orders.sellerId, sellerId);
+  const returnScopeCond = validShopId ? and(eq(returns.shopId, validShopId), eq(returns.sellerId, sellerId)) : eq(returns.sellerId, sellerId);
+  const payScopeCond = validShopId ? and(eq(payments.shopId, validShopId), eq(payments.userId, sellerId)) : eq(payments.userId, sellerId);
 
   const [salesRows, returnRows, payRows] = await Promise.all([
     db
@@ -2819,7 +3419,7 @@ export async function getSellerSalesTrends(
       .from(orders)
       .where(
         and(
-          eq(orders.sellerId, sellerId),
+          orderScopeCond,
           eq(orders.orderStatus, 'completed'),
           gte(orders.soldAt, bounds.start),
           lte(orders.soldAt, bounds.end)
@@ -2834,7 +3434,7 @@ export async function getSellerSalesTrends(
       .from(returns)
       .where(
         and(
-          eq(returns.sellerId, sellerId),
+          returnScopeCond,
           gte(returns.createdAt, bounds.start),
           lte(returns.createdAt, bounds.end)
         )
@@ -2854,7 +3454,7 @@ export async function getSellerSalesTrends(
       .from(payments)
       .where(
         and(
-          eq(payments.userId, sellerId),
+          payScopeCond,
           gte(payments.receivedAt, bounds.start),
           lte(payments.receivedAt, bounds.end),
           inArray(payments.transactionType, ['sale_payment', 'partial_payment', 'payment_reversal'])
@@ -2911,11 +3511,14 @@ export async function getSellerSalesTrends(
 
 export async function getSellerProductPerformance(
   sellerId: number,
-  filters: { preset: string; start?: string; end?: string }
+  filters: { preset: string; start?: string; end?: string },
+  shopId?: number | null
 ) {
   const db = getRuntimeDb();
   const { orderItems, orders } = getRuntimeTables();
   const bounds = getDateRangeBounds(filters.preset, filters.start, filters.end);
+  const validShopId = shopId && Number.isInteger(shopId) && shopId > 0 ? shopId : null;
+  const orderScopeCond = validShopId ? and(eq(orders.shopId, validShopId), eq(orders.sellerId, sellerId)) : eq(orders.sellerId, sellerId);
 
   // Strictly units & selling revenue; NEVER select unitPurchaseCostPaisa or totalCostSnapshotPaisa
   const rows = await db
@@ -2932,7 +3535,7 @@ export async function getSellerProductPerformance(
     .innerJoin(orders, eq(orderItems.orderId, orders.id))
     .where(
       and(
-        eq(orders.sellerId, sellerId),
+        orderScopeCond,
         eq(orders.orderStatus, 'completed'),
         gte(orders.soldAt, bounds.start),
         lte(orders.soldAt, bounds.end)
@@ -2957,13 +3560,20 @@ export async function getSellerProductPerformance(
   };
 }
 
-export async function getSellerRecentActivity(sellerId: number) {
+export async function getSellerRecentActivity(sellerId: number, shopId?: number | null) {
   const db = getRuntimeDb();
   const { customers, invoices, orders, payments, returns } = getRuntimeTables();
+  const validShopId = shopId && Number.isInteger(shopId) && shopId > 0 ? shopId : null;
+  const orderScopeCond = validShopId ? and(eq(orders.shopId, validShopId), eq(orders.sellerId, sellerId)) : eq(orders.sellerId, sellerId);
+  const returnScopeCond = validShopId ? and(eq(returns.shopId, validShopId), eq(returns.sellerId, sellerId)) : eq(returns.sellerId, sellerId);
+  const invoiceScopeCond = validShopId ? and(eq(invoices.shopId, validShopId), eq(invoices.sellerId, sellerId)) : eq(invoices.sellerId, sellerId);
+  const payScopeCond = validShopId ? and(eq(payments.shopId, validShopId), eq(payments.userId, sellerId)) : eq(payments.userId, sellerId);
+
   const [recentOrders, recentReturns, recentInvoices, recentPayments] = await Promise.all([
     db
       .select({
         id: orders.id,
+        shopId: orders.shopId,
         orderNumber: orders.orderNumber,
         invoiceNumber: orders.invoiceNumber,
         customerName: sql<string>`coalesce(${orders.customerNameSnapshot}, ${customers.name})`,
@@ -2976,12 +3586,13 @@ export async function getSellerRecentActivity(sellerId: number) {
       })
       .from(orders)
       .innerJoin(customers, eq(orders.customerId, customers.id))
-      .where(and(eq(orders.sellerId, sellerId), eq(orders.orderStatus, 'completed')))
+      .where(and(orderScopeCond, eq(orders.orderStatus, 'completed')))
       .orderBy(desc(orders.soldAt))
       .limit(10),
     db
       .select({
         id: returns.id,
+        shopId: returns.shopId,
         returnNumber: returns.returnNumber,
         invoiceNumber: returns.invoiceNumber,
         reason: returns.reason,
@@ -2992,12 +3603,13 @@ export async function getSellerRecentActivity(sellerId: number) {
         createdAt: returns.createdAt,
       })
       .from(returns)
-      .where(eq(returns.sellerId, sellerId))
+      .where(returnScopeCond)
       .orderBy(desc(returns.createdAt))
       .limit(10),
     db
       .select({
         id: invoices.id,
+        shopId: invoices.shopId,
         invoiceNumber: invoices.invoiceNumber,
         orderId: invoices.orderId,
         customerName: invoices.customerNameSnapshot,
@@ -3006,12 +3618,13 @@ export async function getSellerRecentActivity(sellerId: number) {
         issuedAt: invoices.issuedAt,
       })
       .from(invoices)
-      .where(eq(invoices.sellerId, sellerId))
+      .where(invoiceScopeCond)
       .orderBy(desc(invoices.issuedAt))
       .limit(8),
     db
       .select({
         id: payments.id,
+        shopId: payments.shopId,
         paymentNumber: payments.paymentNumber,
         orderId: payments.orderId,
         paymentMethod: payments.paymentMethod,
@@ -3020,7 +3633,7 @@ export async function getSellerRecentActivity(sellerId: number) {
         receivedAt: payments.receivedAt,
       })
       .from(payments)
-      .where(eq(payments.userId, sellerId))
+      .where(payScopeCond)
       .orderBy(desc(payments.receivedAt))
       .limit(8),
   ]);

@@ -2,6 +2,8 @@ import React, { useEffect, useState } from 'react';
 import { ArrowLeft, CheckCircle2, SlidersHorizontal } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatPKR } from '../lib/format.ts';
+import { useAuth } from '../context/AuthContext.tsx';
+import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
 import { SettingsPanelSkeleton } from '../components/Loaders.tsx';
 import type { InventoryAdjustmentType } from '../shared/catalog.ts';
 
@@ -27,6 +29,12 @@ export const StockAdjustmentPage: React.FC<{
   onNavigate: (path: string) => void;
   initialProductId?: number;
 }> = ({ onNavigate, initialProductId }) => {
+  const { user } = useAuth();
+  const isOwner = user?.role === 'owner';
+  const base = isOwner ? '/owner' : '/seller';
+  const { overrideShopId, setOverrideShopId, shopHeaders, needsSelection, effectiveShopId } =
+    useTargetWriteShop();
+
   const [products, setProducts] = useState<ProductInventoryOption[]>([]);
   const [productBatches, setProductBatches] = useState<ProductBatchOption[]>([]);
   const [selectedBatchId, setSelectedBatchId] = useState<string>('');
@@ -55,7 +63,8 @@ export const StockAdjustmentPage: React.FC<{
     setLoading(true);
     try {
       const res = await apiFetch<{ items: ProductInventoryOption[] }>(
-        '/api/inventory?pageSize=200'
+        '/api/inventory?pageSize=200',
+        { headers: shopHeaders }
       );
       setProducts(res.items);
       if (!selectedId && res.items.length > 0) {
@@ -64,7 +73,12 @@ export const StockAdjustmentPage: React.FC<{
         setCountedQuantity(String(first.quantityOnHand));
       } else if (selectedId) {
         const match = res.items.find((p) => String(p.id) === selectedId);
-        if (match) setCountedQuantity(String(match.quantityOnHand));
+        if (match) {
+          setCountedQuantity(String(match.quantityOnHand));
+        } else if (res.items.length > 0) {
+          setSelectedId(String(res.items[0].id));
+          setCountedQuantity(String(res.items[0].quantityOnHand));
+        }
       }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to load products');
@@ -74,8 +88,9 @@ export const StockAdjustmentPage: React.FC<{
   };
 
   useEffect(() => {
-    loadProducts();
-  }, []);
+    void loadProducts();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveShopId]);
 
   useEffect(() => {
     setSelectedBatchId('');
@@ -84,7 +99,9 @@ export const StockAdjustmentPage: React.FC<{
       return;
     }
     let cancelled = false;
-    apiFetch<{ batches?: ProductBatchOption[] }>(`/api/inventory/${selectedId}`)
+    apiFetch<{ batches?: ProductBatchOption[] }>(`/api/inventory/${selectedId}`, {
+      headers: shopHeaders,
+    })
       .then((res) => {
         if (!cancelled) {
           setProductBatches((res.batches || []).filter((b) => b.remainingQuantity > 0));
@@ -96,7 +113,7 @@ export const StockAdjustmentPage: React.FC<{
     return () => {
       cancelled = true;
     };
-  }, [selectedId]);
+  }, [selectedId, shopHeaders]);
 
   const filteredProducts = products.filter((p) => {
     if (!productSearch.trim()) return true;
@@ -144,6 +161,11 @@ export const StockAdjustmentPage: React.FC<{
 
   const handleApply = async () => {
     if (!selectedProduct || submitting) return;
+    if (needsSelection) {
+      setError('Select a target branch shop first.');
+      setConfirmOpen(false);
+      return;
+    }
     setSubmitting(true);
     setError(null);
     try {
@@ -187,6 +209,7 @@ export const StockAdjustmentPage: React.FC<{
 
       await apiFetch(endpoint, {
         method: 'POST',
+        headers: shopHeaders,
         body: JSON.stringify(payload),
       });
 
@@ -215,13 +238,19 @@ export const StockAdjustmentPage: React.FC<{
       <div className="flex items-center justify-between">
         <button
           type="button"
-          onClick={() => onNavigate('/owner/inventory')}
+          onClick={() => onNavigate(`${base}/inventory`)}
           className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-slate-900"
         >
           <ArrowLeft className="h-4 w-4" />
           Back to Inventory
         </button>
       </div>
+
+      <TargetShopBanner
+        label="Stock Adjustment Branch"
+        overrideShopId={overrideShopId}
+        setOverrideShopId={setOverrideShopId}
+      />
 
       {error && (
         <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-sm text-rose-700">
@@ -469,14 +498,14 @@ export const StockAdjustmentPage: React.FC<{
         <div className="flex justify-end gap-2 pt-2">
           <button
             type="button"
-            onClick={() => onNavigate('/owner/inventory')}
+            onClick={() => onNavigate(`${base}/inventory`)}
             className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
             Cancel
           </button>
           <button
             type="submit"
-            disabled={loading || !selectedProduct}
+            disabled={loading || !selectedProduct || needsSelection}
             className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50"
           >
             <SlidersHorizontal className="h-3.5 w-3.5" />

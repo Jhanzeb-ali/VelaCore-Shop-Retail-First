@@ -9,6 +9,7 @@ import {
   jsonOk,
   parseJsonWithSchema,
   parsePositiveIntId,
+  resolveRouteShopScope,
 } from '../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -28,6 +29,8 @@ export async function POST(
       return apiError(400, 'VALIDATION_ERROR', 'Invalid order ID', 'orders');
     }
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
+
     const parsed = await parseJsonWithSchema(req, addOrderPaymentSchema, {
       style: 'orders',
       fallbackMessage: 'Invalid payment input',
@@ -35,7 +38,11 @@ export async function POST(
     if (!parsed.ok) return parsed.response;
 
     const result = await recordOrderPayment(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
+      {
+        id: auth.auth.user.id,
+        role: auth.auth.user.role,
+        shopId: scope.mode === 'single' ? scope.shopId : null,
+      },
       orderId,
       parsed.data,
       getClientIp(req)

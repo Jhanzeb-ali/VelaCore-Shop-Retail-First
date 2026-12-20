@@ -7,6 +7,7 @@ import {
   handleApiError,
   jsonOk,
   parsePositiveIntId,
+  resolveRouteShopScope,
 } from '../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -18,7 +19,6 @@ export async function POST(
 ) {
   try {
     const auth = await authenticateRequest(req, {
-      ownerOnly: true,
       permission: 'categories:manage',
     });
     if (!auth.ok) return auth.response;
@@ -29,8 +29,14 @@ export async function POST(
       return apiError(400, 'VALIDATION_ERROR', 'Invalid category ID');
     }
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
+
     const result = await setCategoryStatus(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
+      {
+        id: auth.auth.user.id,
+        role: auth.auth.user.role,
+        shopId: scope.mode === 'single' ? scope.shopId : null,
+      },
       id,
       'active',
       getClientIp(req)

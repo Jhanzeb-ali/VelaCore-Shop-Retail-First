@@ -6,6 +6,7 @@ import {
   handleApiError,
   jsonOk,
   parseQueryWithSchema,
+  resolveRouteShopScope,
 } from '../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -15,17 +16,23 @@ export async function GET(req: NextRequest) {
   try {
     const auth = await authenticateRequest(req, {
       checkCsrf: false,
-      ownerOnly: true,
       permission: 'inventory:manage',
     });
     if (!auth.ok) return auth.response;
+
+    const scope = await resolveRouteShopScope(req, auth.auth);
 
     const parsed = parseQueryWithSchema(req, listBatchesQuerySchema, {
       fallbackMessage: 'Invalid batch query',
     });
     if (!parsed.ok) return parsed.response;
 
-    const result = await listBatches({ ...parsed.data, role: 'owner' });
+    const result = await listBatches({
+      ...parsed.data,
+      role: auth.auth.user.role,
+      shopId: scope.mode === 'single' ? scope.shopId : null,
+      shopIds: scope.mode === 'all' ? scope.shopIds : null,
+    });
     return jsonOk({ success: true, ...result });
   } catch (error) {
     return handleApiError('Next.js GET /api/inventory/batches error:', error, {

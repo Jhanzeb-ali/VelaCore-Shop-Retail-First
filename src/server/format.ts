@@ -1,4 +1,4 @@
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import {
   executeRawRows,
   getRawTursoTx,
@@ -8,7 +8,11 @@ import {
   type RuntimeDb,
 } from '../db/runtime.ts';
 import { TursoConfigError } from '../db/turso.ts';
-import { nextTursoDocumentCode, nextTursoEntityCode } from './lib/turso/sequences.ts';
+import {
+  nextTursoDocumentCode,
+  nextTursoEntityCode,
+  normalizeShopTagForCode,
+} from './lib/turso/sequences.ts';
 
 export const KARACHI_TZ = 'Asia/Karachi';
 
@@ -313,10 +317,11 @@ const SAFE_SQL_IDENTIFIER = /^[a-z_][a-z0-9_]{0,63}$/;
 const SAFE_SEQUENCE_PREFIX = /^[A-Z0-9_]{1,20}$/;
 
 export async function nextSequenceCode(
-  tx: Pick<RuntimeDb, 'run'>,
+  tx: Pick<RuntimeDb, 'run' | 'select'>,
   prefix: string,
   tableName: string,
-  columnName: string
+  columnName: string,
+  options?: { shopId?: number | null; shopCode?: string | null }
 ): Promise<string> {
   if (!SAFE_SEQUENCE_PREFIX.test(prefix)) {
     throw new Error(`Invalid sequence prefix: ${prefix}`);
@@ -325,7 +330,20 @@ export async function nextSequenceCode(
     throw new Error(`Invalid identifier for sequence lookup: ${tableName}.${columnName}`);
   }
   const { ymdCompact } = getKarachiDateParts();
-  const fullPrefix = `${prefix}-${ymdCompact}-`;
+  const { shops } = getRuntimeTables();
+
+  let resolvedShopCode = options?.shopCode ?? null;
+  if (!resolvedShopCode && options?.shopId && options.shopId > 0) {
+    const [shopRow] = await tx
+      .select({ code: shops.code })
+      .from(shops)
+      .where(eq(shops.id, options.shopId))
+      .limit(1);
+    resolvedShopCode = shopRow?.code ?? `SHP${String(options.shopId).padStart(3, '0')}`;
+  }
+
+  const shopTag = normalizeShopTagForCode(resolvedShopCode);
+  const fullPrefix = shopTag ? `${prefix}-${shopTag}-${ymdCompact}-` : `${prefix}-${ymdCompact}-`;
 
   const tursoClient = getRuntimeTursoClient();
   const rawTx = getRawTursoTx();
@@ -343,6 +361,8 @@ export async function nextSequenceCode(
   }
   return nextTursoDocumentCode(tursoClient, prefix, {
     ymdCompact,
+    shopId: options?.shopId,
+    shopCode: resolvedShopCode,
     initialMinSeed,
     existingTx: rawTx,
   });
@@ -352,7 +372,8 @@ export async function nextEntityCode(
   tx: Pick<RuntimeDb, 'select' | 'run'>,
   prefix: 'CUS' | 'SUP',
   tableName: 'customers' | 'suppliers',
-  columnName: 'customer_code' | 'supplier_code'
+  columnName: 'customer_code' | 'supplier_code',
+  shopId?: number | null
 ): Promise<string> {
   if (!SAFE_SEQUENCE_PREFIX.test(prefix)) {
     throw new Error(`Invalid entity prefix: ${prefix}`);
@@ -361,36 +382,47 @@ export async function nextEntityCode(
   const tursoClient = getRuntimeTursoClient();
   const rawTx = getRawTursoTx();
   const globPattern = `${prefix}-[0-9]*`;
+  const hasShop = Boolean(shopId && shopId > 0);
 
   let codeValue: string | null = null;
-  let maxId = 0;
+  let shopCount = 0;
 
   if (tableName === 'customers' && columnName === 'customer_code') {
+    const codeCond = hasShop
+      ? and(eq(customers.shopId, shopId!), sql`${customers.customerCode} GLOB ${globPattern}`)
+      : sql`${customers.customerCode} GLOB ${globPattern}`;
     const [topCodeRow] = await tx
       .select({ code: customers.customerCode })
       .from(customers)
-      .where(sql`${customers.customerCode} GLOB ${globPattern}`)
+      .where(codeCond)
       .orderBy(sql`CAST(SUBSTR(${customers.customerCode}, ${prefix.length + 2}) AS INTEGER) DESC`)
       .limit(1);
     codeValue = topCodeRow?.code ?? null;
 
-    const [maxRow] = await tx
-      .select({ maxId: sql<number>`COALESCE(MAX(${customers.id}), 0)` })
-      .from(customers);
-    maxId = Number(maxRow?.maxId || 0);
+    const countCond = hasShop ? eq(customers.shopId, shopId!) : sql`1=1`;
+    const [countRow] = await tx
+      .select({ cnt: sql<number>`COUNT(*)` })
+      .from(customers)
+      .where(countCond);
+    shopCount = Number(countRow?.cnt || 0);
   } else {
+    const codeCond = hasShop
+      ? and(eq(suppliers.shopId, shopId!), sql`${suppliers.supplierCode} GLOB ${globPattern}`)
+      : sql`${suppliers.supplierCode} GLOB ${globPattern}`;
     const [topCodeRow] = await tx
       .select({ code: suppliers.supplierCode })
       .from(suppliers)
-      .where(sql`${suppliers.supplierCode} GLOB ${globPattern}`)
+      .where(codeCond)
       .orderBy(sql`CAST(SUBSTR(${suppliers.supplierCode}, ${prefix.length + 2}) AS INTEGER) DESC`)
       .limit(1);
     codeValue = topCodeRow?.code ?? null;
 
-    const [maxRow] = await tx
-      .select({ maxId: sql<number>`COALESCE(MAX(${suppliers.id}), 0)` })
-      .from(suppliers);
-    maxId = Number(maxRow?.maxId || 0);
+    const countCond = hasShop ? eq(suppliers.shopId, shopId!) : sql`1=1`;
+    const [countRow] = await tx
+      .select({ cnt: sql<number>`COUNT(*)` })
+      .from(suppliers)
+      .where(countCond);
+    shopCount = Number(countRow?.cnt || 0);
   }
 
   let seed = 0;
@@ -400,51 +432,128 @@ export async function nextEntityCode(
       seed = numPart;
     }
   }
-  if (maxId > seed) {
-    seed = maxId;
+  if (shopCount > seed) {
+    seed = shopCount;
   }
   return nextTursoEntityCode(tursoClient, prefix, {
+    shopId,
     initialMinSeed: seed,
     existingTx: rawTx,
   });
 }
 
-export async function ensureShopDefaults(): Promise<void> {
-  try {
-    const db = getRuntimeDb();
-    const { customers, shopSettings } = getRuntimeTables();
-
-    const existingSettings = await db.select().from(shopSettings).limit(1);
-    if (existingSettings.length === 0) {
-      await db.insert(shopSettings).values({
+export async function ensurePlatformDefaults(
+  executor?: Pick<RuntimeDb, 'select' | 'insert' | 'update'>
+): Promise<void> {
+  const db = executor ?? getRuntimeDb();
+  const { platformSettings } = getRuntimeTables();
+  const existingPlatform = await db
+    .select({ id: platformSettings.id })
+    .from(platformSettings)
+    .limit(1);
+  if (existingPlatform.length === 0) {
+    await db
+      .insert(platformSettings)
+      .values({
+        id: 1,
         appName: 'VelaCore',
-        shopName: 'VelaCore Retail Store',
-        contactNumber: '+92 300 0000000',
-        shopAddress: 'Main Boulevard, Karachi, Pakistan',
         currency: 'PKR',
         timezone: 'Asia/Karachi',
-        invoiceFooter: 'Thank you for shopping with VelaCore!',
-        returnPolicy: 'Valid returns accepted within 7 days with original invoice.',
-        thermalPaperWidth: '80mm',
-        defaultLowStockLevel: 5,
-        paymentMethods: ['Cash', 'Bank Transfer', 'Digital Payment'],
-      });
+        currencyDisplayFormat: 'Rs.',
+        dateFormat: 'DD MMM YYYY',
+        themePreference: 'light',
+        defaultDashboardPreset: 'today',
+        sessionTimeoutMinutes: 720,
+        maxLoginAttempts: 5,
+        autoBackupEnabled: false,
+        autoBackupFrequency: 'daily',
+        backupRetentionDays: 30,
+      })
+      .onConflictDoNothing();
+  }
+}
+
+export async function ensureShopDefaults(
+  shopId = 1,
+  executor?: Pick<RuntimeDb, 'select' | 'insert' | 'update'>
+): Promise<void> {
+  try {
+    const db = executor ?? getRuntimeDb();
+    const { customers, shopSettings, shops } = getRuntimeTables();
+
+    if (shopId === 1) {
+      const existingShop = await db.select().from(shops).where(eq(shops.id, 1)).limit(1);
+      if (existingShop.length === 0) {
+        await db
+          .insert(shops)
+          .values({
+            id: 1,
+            code: 'SHP-001',
+            name: 'VelaCore Retail Store',
+            normalizedName: 'velacore retail store',
+            city: 'Karachi',
+            area: 'Main Boulevard',
+            address: 'Main Boulevard, Karachi, Pakistan',
+            phone: '+92 300 0000000',
+            status: 'active',
+            isPrimary: true,
+            notes: 'Primary default shop',
+          })
+          .onConflictDoNothing();
+      }
+    }
+
+    await ensurePlatformDefaults(db);
+
+    const [shopRow] = await db.select().from(shops).where(eq(shops.id, shopId)).limit(1);
+    if (!shopRow) {
+      return;
+    }
+
+    const existingSettings = await db
+      .select()
+      .from(shopSettings)
+      .where(eq(shopSettings.shopId, shopId))
+      .limit(1);
+    if (existingSettings.length === 0) {
+      await db
+        .insert(shopSettings)
+        .values({
+          shopId,
+          appName: 'VelaCore',
+          shopName: shopRow.name || 'VelaCore Retail Store',
+          contactNumber: shopRow.phone || '+92 300 0000000',
+          shopEmail: shopRow.email || null,
+          shopAddress: shopRow.address || 'Main Boulevard, Karachi, Pakistan',
+          currency: 'PKR',
+          timezone: 'Asia/Karachi',
+          invoiceFooter: 'Thank you for shopping with VelaCore!',
+          returnPolicy: 'Valid returns accepted within 7 days with original invoice.',
+          thermalPaperWidth: '80mm',
+          defaultLowStockLevel: 5,
+          paymentMethods: ['Cash', 'Bank Transfer', 'Digital Payment'],
+        })
+        .onConflictDoNothing();
     }
 
     const walkIn = await db
       .select()
       .from(customers)
-      .where(eq(customers.isWalkIn, true))
+      .where(and(eq(customers.shopId, shopId), eq(customers.isWalkIn, true)))
       .limit(1);
     if (walkIn.length === 0) {
-      await db.insert(customers).values({
-        customerCode: 'CUS-WALKIN',
-        name: 'Walk-in Customer',
-        phone: null,
-        notes: 'Default counter walk-in customer',
-        status: 'active',
-        isWalkIn: true,
-      });
+      await db
+        .insert(customers)
+        .values({
+          shopId,
+          customerCode: 'CUS-WALKIN',
+          name: 'Walk-in Customer',
+          phone: null,
+          notes: 'Default counter walk-in customer',
+          status: 'active',
+          isWalkIn: true,
+        })
+        .onConflictDoNothing();
     } else if (!walkIn[0].customerCode) {
       await db
         .update(customers)

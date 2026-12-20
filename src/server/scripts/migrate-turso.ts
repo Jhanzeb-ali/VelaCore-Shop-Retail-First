@@ -11,6 +11,7 @@ import {
   checkTursoSchemaReadiness,
   runTursoSchemaMigrations,
 } from '../../db/turso-migrations.ts';
+import { ensureShopDefaults } from '../format.ts';
 import { ensureAccountingDefaults } from '../services/accounting.service.ts';
 import { ensureShopNotificationDefaults } from '../services/notification.service.ts';
 
@@ -75,8 +76,9 @@ async function main() {
     let defaultsSeeded = false;
     if (!skipDefaults) {
       await runWithTursoExecution({ client }, async () => {
+        await ensureShopDefaults(1);
         await ensureAccountingDefaults();
-        await ensureShopNotificationDefaults();
+        await ensureShopNotificationDefaults(undefined, 1);
       });
       defaultsSeeded = true;
     }

@@ -23,6 +23,15 @@ import {
   startMockR2Server,
   type MockR2ServerController,
 } from './helpers/r2-mock-server.ts';
+import { hashPassword } from '../src/server/lib/auth/password.ts';
+
+let cachedOwnerPasswordHash: string | null = null;
+async function getOwnerPasswordHash() {
+  if (!cachedOwnerPasswordHash) {
+    cachedOwnerPasswordHash = await hashPassword('OwnerPass#2026');
+  }
+  return cachedOwnerPasswordHash;
+}
 
 const OWNER_TOKEN = 'test-owner-session-token';
 const SELLER_TOKEN = 'test-seller-session-token';
@@ -34,6 +43,7 @@ async function resetAndSeedBaseTestData() {
 
   // Clear child tables before parent tables (PRAGMA foreign_keys = ON)
   await db.delete(tables.auditLogs);
+  await db.delete(tables.ownerActionConfirmations);
   await db.delete(tables.databaseRestoreLogs);
   await db.delete(tables.databaseBackupBlobs);
   await db.delete(tables.databaseBackups);
@@ -44,6 +54,28 @@ async function resetAndSeedBaseTestData() {
   await db.delete(tables.sessions);
   await db.delete(tables.shopSettings);
   await db.delete(tables.users);
+  await db.delete(tables.shops);
+
+  await db.insert(tables.shops).values([
+    {
+      id: 1,
+      code: 'SHP001',
+      name: 'VelaCore Beauty',
+      normalizedName: 'velacore beauty',
+      status: 'active',
+      isPrimary: true,
+    },
+    {
+      id: 2,
+      code: 'SHP002',
+      name: 'VelaCore Lahore',
+      normalizedName: 'velacore lahore',
+      status: 'active',
+      isPrimary: false,
+    },
+  ]);
+
+  const ownerHash = await getOwnerPasswordHash();
 
   await db.insert(tables.users).values([
     {
@@ -51,22 +83,25 @@ async function resetAndSeedBaseTestData() {
       username: 'owner1',
       fullName: 'Shop Owner',
       role: 'owner',
+      passwordHash: ownerHash,
       isActive: true,
       mustChangePassword: false,
     },
     {
       id: 2,
       username: 'seller1',
-      fullName: 'Counter Seller 1',
+      fullName: 'Counter Shopkeeper 1',
       role: 'seller',
+      assignedShopId: 1,
       isActive: true,
       mustChangePassword: false,
     },
     {
       id: 3,
       username: 'seller2',
-      fullName: 'Counter Seller 2',
+      fullName: 'Counter Shopkeeper 2',
       role: 'seller',
+      assignedShopId: 2,
       isActive: true,
       mustChangePassword: false,
     },
@@ -78,6 +113,7 @@ async function resetAndSeedBaseTestData() {
       id: 1,
       tokenHash: sha256Hex(OWNER_TOKEN),
       userId: 1,
+      activeShopId: 1,
       expiresAt: future,
       lastActivityAt: new Date(),
     },
@@ -85,6 +121,7 @@ async function resetAndSeedBaseTestData() {
       id: 2,
       tokenHash: sha256Hex(SELLER_TOKEN),
       userId: 2,
+      activeShopId: 1,
       expiresAt: future,
       lastActivityAt: new Date(),
     },
@@ -92,6 +129,7 @@ async function resetAndSeedBaseTestData() {
       id: 3,
       tokenHash: sha256Hex(OTHER_SELLER_TOKEN),
       userId: 3,
+      activeShopId: 2,
       expiresAt: future,
       lastActivityAt: new Date(),
     },
@@ -99,6 +137,7 @@ async function resetAndSeedBaseTestData() {
 
   await db.insert(tables.shopSettings).values({
     id: 1,
+    shopId: 1,
     shopName: 'VelaCore Beauty',
     shopLogoUrl: null,
     backupRetentionDays: 30,
@@ -165,7 +204,12 @@ describe('Uploads, PDF Logo Loading, Private Asset Security & R2 Backup Unificat
       // 1. Product Image
       const prodRes = await fetch(`${baseUrl}/api/uploads/image`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Cookie: ownerCookie, Origin: baseUrl },
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: ownerCookie,
+          Origin: baseUrl,
+          'X-Shop-Id': '1',
+        },
         body: JSON.stringify({
           fileName: 'lipstick.png',
           mimeType: 'image/png',
@@ -181,7 +225,12 @@ describe('Uploads, PDF Logo Loading, Private Asset Security & R2 Backup Unificat
       // 2. Shop/PDF Logo
       const logoRes = await fetch(`${baseUrl}/api/uploads/logo`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Cookie: ownerCookie, Origin: baseUrl },
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: ownerCookie,
+          Origin: baseUrl,
+          'X-Shop-Id': '1',
+        },
         body: JSON.stringify({
           fileName: 'shop-logo.png',
           mimeType: 'image/png',
@@ -195,7 +244,12 @@ describe('Uploads, PDF Logo Loading, Private Asset Security & R2 Backup Unificat
       // 3. Expense Receipt (PDF)
       const expRes = await fetch(`${baseUrl}/api/expenses/attachments`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Cookie: ownerCookie, Origin: baseUrl },
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: ownerCookie,
+          Origin: baseUrl,
+          'X-Shop-Id': '1',
+        },
         body: JSON.stringify({
           fileName: 'electricity-bill.pdf',
           mimeType: 'application/pdf',
@@ -210,7 +264,12 @@ describe('Uploads, PDF Logo Loading, Private Asset Security & R2 Backup Unificat
       // 4. Document upload
       const docRes = await fetch(`${baseUrl}/api/uploads/document`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Cookie: ownerCookie, Origin: baseUrl },
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: ownerCookie,
+          Origin: baseUrl,
+          'X-Shop-Id': '1',
+        },
         body: JSON.stringify({
           fileName: 'license.pdf',
           mimeType: 'application/pdf',
@@ -247,7 +306,12 @@ describe('Uploads, PDF Logo Loading, Private Asset Security & R2 Backup Unificat
       for (const endpoint of ['/api/uploads/image', '/api/uploads/logo', '/api/uploads/document']) {
         const res = await fetch(`${baseUrl}${endpoint}`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', Cookie: ownerCookie, Origin: baseUrl },
+          headers: {
+            'Content-Type': 'application/json',
+            Cookie: ownerCookie,
+            Origin: baseUrl,
+            'X-Shop-Id': '1',
+          },
           body: JSON.stringify({
             fileName: 'test.png',
             mimeType: 'image/png',
@@ -261,7 +325,12 @@ describe('Uploads, PDF Logo Loading, Private Asset Security & R2 Backup Unificat
 
       const expRes = await fetch(`${baseUrl}/api/expenses/attachments`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Cookie: ownerCookie, Origin: baseUrl },
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: ownerCookie,
+          Origin: baseUrl,
+          'X-Shop-Id': '1',
+        },
         body: JSON.stringify({
           fileName: 'bill.png',
           mimeType: 'image/png',
@@ -284,7 +353,12 @@ describe('Uploads, PDF Logo Loading, Private Asset Security & R2 Backup Unificat
     try {
       const badMime = await fetch(`${baseUrl}/api/uploads/image`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Cookie: ownerCookie, Origin: baseUrl },
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: ownerCookie,
+          Origin: baseUrl,
+          'X-Shop-Id': '1',
+        },
         body: JSON.stringify({
           fileName: 'anim.gif',
           mimeType: 'image/gif',
@@ -295,7 +369,12 @@ describe('Uploads, PDF Logo Loading, Private Asset Security & R2 Backup Unificat
 
       const spoofedSvg = await fetch(`${baseUrl}/api/uploads/image`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Cookie: ownerCookie, Origin: baseUrl },
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: ownerCookie,
+          Origin: baseUrl,
+          'X-Shop-Id': '1',
+        },
         body: JSON.stringify({
           fileName: 'xss.png',
           mimeType: 'image/png',
@@ -306,7 +385,12 @@ describe('Uploads, PDF Logo Loading, Private Asset Security & R2 Backup Unificat
 
       const oversized = await fetch(`${baseUrl}/api/uploads/image`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Cookie: ownerCookie, Origin: baseUrl },
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: ownerCookie,
+          Origin: baseUrl,
+          'X-Shop-Id': '1',
+        },
         body: JSON.stringify({
           fileName: 'huge.png',
           mimeType: 'image/png',
@@ -352,6 +436,7 @@ describe('Uploads, PDF Logo Loading, Private Asset Security & R2 Backup Unificat
 
         await db.insert(uploadedAssets).values([
           {
+            shopId: 1,
             storageKey: prodKey,
             fileName: 'p.png',
             mimeType: 'image/png',
@@ -362,6 +447,7 @@ describe('Uploads, PDF Logo Loading, Private Asset Security & R2 Backup Unificat
             uploadedBy: 1,
           },
           {
+            shopId: 1,
             storageKey: expKey,
             fileName: 'receipt.pdf',
             mimeType: 'application/pdf',
@@ -372,6 +458,7 @@ describe('Uploads, PDF Logo Loading, Private Asset Security & R2 Backup Unificat
             uploadedBy: 1,
           },
           {
+            shopId: 1,
             storageKey: docOwnerKey,
             fileName: 'owner-doc.pdf',
             mimeType: 'application/pdf',
@@ -382,6 +469,7 @@ describe('Uploads, PDF Logo Loading, Private Asset Security & R2 Backup Unificat
             uploadedBy: 1,
           },
           {
+            shopId: 1,
             storageKey: docSellerKey,
             fileName: 'seller-doc.pdf',
             mimeType: 'application/pdf',
@@ -392,6 +480,7 @@ describe('Uploads, PDF Logo Loading, Private Asset Security & R2 Backup Unificat
             uploadedBy: 2,
           },
           {
+            shopId: 1,
             storageKey: draftUnlinkedKey,
             fileName: 'draft.png',
             mimeType: 'image/png',
@@ -405,6 +494,7 @@ describe('Uploads, PDF Logo Loading, Private Asset Security & R2 Backup Unificat
 
         await db.insert(products).values({
           id: 10,
+          shopId: 1,
           sku: 'SKU-RBAC-10',
           normalizedSku: 'sku-rbac-10',
           name: 'RBAC Lipstick',
@@ -416,6 +506,7 @@ describe('Uploads, PDF Logo Loading, Private Asset Security & R2 Backup Unificat
 
         await db.insert(expenses).values({
           id: 20,
+          shopId: 1,
           expenseNumber: 'EXP-20260401-0001',
           category: 'Utilities',
           description: 'Electricity receipt',
@@ -441,25 +532,32 @@ describe('Uploads, PDF Logo Loading, Private Asset Security & R2 Backup Unificat
         assert.equal(res.status, 401, `Expected 401 for unauthenticated access to ${privKey}`);
       }
 
-      // Seller blocked (403) from Owner expense receipt, Owner doc, unlinked draft, and backups
-      for (const forbiddenKey of [expKey, docOwnerKey, draftUnlinkedKey, bkpKey]) {
+      // Shopkeeper (Shop 1) blocked (403) from Owner doc, unlinked draft, and backups; allowed on own shop expense receipt
+      for (const forbiddenKey of [docOwnerKey, draftUnlinkedKey, bkpKey]) {
         const res = await fetch(`${baseUrl}/api/images/${forbiddenKey}`, {
           headers: { Cookie: sellerCookie },
         });
-        assert.equal(res.status, 403, `Expected 403 for seller access to ${forbiddenKey}`);
+        assert.equal(res.status, 403, `Expected 403 for shopkeeper access to ${forbiddenKey}`);
+      }
+      const sameShopExpRes = await fetch(`${baseUrl}/api/images/${expKey}`, {
+        headers: { Cookie: sellerCookie },
+      });
+      assert.equal(sameShopExpRes.status, 200);
+
+      // Shopkeeper 2 (Shop 2) blocked (403 CROSS_SHOP_ACCESS_DENIED) on Shop 1 expense receipt & doc
+      for (const crossShopKey of [expKey, docSellerKey]) {
+        const crossRes = await fetch(`${baseUrl}/api/images/${crossShopKey}`, {
+          headers: { Cookie: otherSellerCookie },
+        });
+        assert.equal(crossRes.status, 403);
       }
 
-      // Seller allowed on own uploaded doc, blocked on other seller's doc
+      // Shopkeeper 1 allowed on own uploaded doc
       const ownDocRes = await fetch(`${baseUrl}/api/images/${docSellerKey}`, {
         headers: { Cookie: sellerCookie },
       });
       assert.equal(ownDocRes.status, 200);
       assert.match(ownDocRes.headers.get('cache-control') || '', /no-store/);
-
-      const otherSellerRes = await fetch(`${baseUrl}/api/images/${docSellerKey}`, {
-        headers: { Cookie: otherSellerCookie },
-      });
-      assert.equal(otherSellerRes.status, 403);
 
       // Owner allowed on expense receipt with private no-store cache headers
       const ownerExpRes = await fetch(`${baseUrl}/api/images/${expKey}`, {
@@ -504,6 +602,7 @@ describe('Uploads, PDF Logo Loading, Private Asset Security & R2 Backup Unificat
         const { uploadedAssets } = getRuntimeTables();
 
         await db.insert(uploadedAssets).values({
+          shopId: 1,
           storageKey: logoKey,
           fileName: 'logo.png',
           mimeType: 'image/png',
@@ -655,10 +754,39 @@ describe('Uploads, PDF Logo Loading, Private Asset Security & R2 Backup Unificat
       const dlJson = JSON.parse(await ownerDl.text()) as { metadata: { backupNumber: string } };
       assert.equal(dlJson.metadata.backupNumber, created.backup.backupNumber);
 
+      // Delete backup requires Owner password re-authentication
+      const delNoReauth = await fetch(`${baseUrl}/api/owner/backups/${created.backup.id}`, {
+        method: 'DELETE',
+        headers: { Cookie: `velacore_session=${OWNER_TOKEN}`, Origin: baseUrl },
+      });
+      assert.equal(delNoReauth.status, 403);
+
+      const confirmRes = await fetch(`${baseUrl}/api/owner/security/confirm-action`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: `velacore_session=${OWNER_TOKEN}`,
+          Origin: baseUrl,
+        },
+        body: JSON.stringify({
+          password: 'OwnerPass#2026',
+          actionType: 'delete',
+          entityType: 'database_backup',
+          entityId: created.backup.id,
+        }),
+      });
+      assert.equal(confirmRes.status, 200);
+      const confirmJson = (await confirmRes.json()) as { confirmationToken: string };
+      assert.ok(confirmJson.confirmationToken);
+
       // Delete backup via service / route removes R2 object safely
       const delRes = await fetch(`${baseUrl}/api/owner/backups/${created.backup.id}`, {
         method: 'DELETE',
-        headers: { Cookie: `velacore_session=${OWNER_TOKEN}`, Origin: baseUrl },
+        headers: {
+          Cookie: `velacore_session=${OWNER_TOKEN}`,
+          Origin: baseUrl,
+          'X-Owner-Action-Token': confirmJson.confirmationToken,
+        },
       });
       assert.equal(delRes.status, 200);
       assert.equal(mockR2.objects.has(created.backup.objectKey!), false);

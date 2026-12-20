@@ -12,6 +12,8 @@ import {
   jsonOk,
   parseJsonWithSchema,
   parsePositiveIntId,
+  resolveRouteShopScope,
+  toShopScopedActor,
 } from '../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -24,7 +26,6 @@ export async function GET(
   try {
     const auth = await authenticateRequest(req, {
       checkCsrf: false,
-      ownerOnly: true,
       permission: 'inventory:manage',
     });
     if (!auth.ok) return auth.response;
@@ -35,7 +36,12 @@ export async function GET(
       return apiError(400, 'VALIDATION_ERROR', 'Invalid stock count ID');
     }
 
-    const detail = await getStockCountDetail(countId);
+    const scope = await resolveRouteShopScope(req, auth.auth);
+    const detail = await getStockCountDetail(
+      countId,
+      scope.mode === 'single' ? scope.shopId : null,
+      toShopScopedActor(auth.auth)
+    );
     if (!detail) {
       return apiError(404, 'NOT_FOUND', 'Stock count session not found');
     }
@@ -54,7 +60,6 @@ export async function PATCH(
 ) {
   try {
     const auth = await authenticateRequest(req, {
-      ownerOnly: true,
       permission: 'inventory:manage',
     });
     if (!auth.ok) return auth.response;
@@ -65,6 +70,8 @@ export async function PATCH(
       return apiError(400, 'VALIDATION_ERROR', 'Invalid stock count ID');
     }
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
+
     const parsed = await parseJsonWithSchema(req, updateStockCountItemsSchema, {
       allowEmpty: true,
       fallbackMessage: 'Invalid stock count items',
@@ -72,7 +79,11 @@ export async function PATCH(
     if (!parsed.ok) return parsed.response;
 
     const result = await updateStockCountItems(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
+      {
+        id: auth.auth.user.id,
+        role: auth.auth.user.role,
+        shopId: scope.mode === 'single' ? scope.shopId : null,
+      },
       countId,
       parsed.data,
       getClientIp(req)

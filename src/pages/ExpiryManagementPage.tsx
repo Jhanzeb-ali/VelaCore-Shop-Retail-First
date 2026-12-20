@@ -12,21 +12,24 @@ import {
 } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatPKR, makeIdempotencyKey } from '../lib/format.ts';
+import { useAuth } from '../context/AuthContext.tsx';
+import { useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
 import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface ExpiryBatchRow {
   id: number;
+  shopId?: number;
   batchNumber: string;
   productId: number;
   productName: string;
   sku: string;
   unit: string;
   categoryName: string | null;
-  supplierName: string | null;
+  supplierName?: string | null;
   expiryDate: string | null;
   remainingQuantity: number;
-  unitCostSnapshotPaisa: number;
-  remainingCostValuePaisa: number;
+  unitCostSnapshotPaisa?: number;
+  remainingCostValuePaisa?: number;
   status: string;
   effectiveStatus: string;
   daysUntilExpiry: number | null;
@@ -37,13 +40,13 @@ interface ExpiryResponse {
   summary: {
     expiredBatches: number;
     expiredUnits: number;
-    expiredCostPaisa: number;
+    expiredCostPaisa?: number;
     within7DaysBatches: number;
     within7DaysUnits: number;
-    within7DaysCostPaisa: number;
+    within7DaysCostPaisa?: number;
     within30DaysBatches: number;
     within30DaysUnits: number;
-    within30DaysCostPaisa: number;
+    within30DaysCostPaisa?: number;
     within60DaysBatches: number;
     within60DaysUnits: number;
     within90DaysBatches: number;
@@ -65,6 +68,11 @@ interface SupplierOption {
 }
 
 export const ExpiryManagementPage: React.FC<{ onNavigate: (path: string) => void }> = ({ onNavigate }) => {
+  const { user } = useAuth();
+  const isOwner = user?.role === 'owner';
+  const base = isOwner ? '/owner' : '/seller';
+  const { shopHeaders } = useTargetWriteShop();
+
   const [data, setData] = useState<ExpiryResponse | null>(null);
   const [categories, setCategories] = useState<CategoryOption[]>([]);
   const [suppliers, setSuppliers] = useState<SupplierOption[]>([]);
@@ -90,14 +98,16 @@ export const ExpiryManagementPage: React.FC<{ onNavigate: (path: string) => void
   useEffect(() => {
     Promise.all([
       apiFetch<{ categories: CategoryOption[] }>('/api/categories?status=all'),
-      apiFetch<{ suppliers: SupplierOption[] }>('/api/suppliers?status=all&pageSize=200'),
+      isOwner
+        ? apiFetch<{ suppliers: SupplierOption[] }>('/api/suppliers?status=all&pageSize=200')
+        : Promise.resolve({ suppliers: [] as SupplierOption[] }),
     ])
       .then(([cats, sups]) => {
         setCategories(cats.categories);
         setSuppliers(sups.suppliers);
       })
       .catch(() => {});
-  }, []);
+  }, [isOwner]);
 
   const loadExpiry = useCallback(async () => {
     setLoading(true);
@@ -145,9 +155,14 @@ export const ExpiryManagementPage: React.FC<{ onNavigate: (path: string) => void
     setError(null);
     try {
       const { mode, batch } = actionModal;
+      const actionHeaders = {
+        ...(batch.shopId ? { 'X-Shop-Id': String(batch.shopId) } : {}),
+        ...(shopHeaders || {}),
+      };
       if (mode === 'quarantine') {
         await apiFetch(`/api/inventory/batches/${batch.id}/quarantine`, {
           method: 'POST',
+          headers: actionHeaders,
           body: JSON.stringify({
             quantity: parsedQty,
             reason: reason.trim(),
@@ -158,6 +173,7 @@ export const ExpiryManagementPage: React.FC<{ onNavigate: (path: string) => void
       } else {
         await apiFetch(`/api/inventory/batches/${batch.id}/write-off`, {
           method: 'POST',
+          headers: actionHeaders,
           body: JSON.stringify({
             writeOffType: batch.effectiveStatus === 'expired' ? 'expired' : 'damaged',
             quantity: parsedQty,
@@ -191,19 +207,21 @@ export const ExpiryManagementPage: React.FC<{ onNavigate: (path: string) => void
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => onNavigate('/owner/inventory/batches')}
+            onClick={() => onNavigate(`${base}/inventory/batches`)}
             className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
             All Batches
           </button>
-          <button
-            type="button"
-            onClick={() => apiDownload('/api/exports/inventory_expiry', 'velacore-expiry-monitor.csv')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
-          >
-            <Download className="h-3.5 w-3.5" />
-            Export CSV
-          </button>
+          {isOwner && (
+            <button
+              type="button"
+              onClick={() => apiDownload('/api/exports/inventory_expiry', 'velacore-expiry-monitor.csv')}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Export CSV
+            </button>
+          )}
         </div>
       </div>
 
@@ -215,21 +233,30 @@ export const ExpiryManagementPage: React.FC<{ onNavigate: (path: string) => void
               key: 'expired' as const,
               label: 'Expired On Hand',
               value: `${s.expiredBatches} batch(es)`,
-              sub: `${s.expiredUnits} units · ${formatPKR(s.expiredCostPaisa)}`,
+              sub:
+                isOwner && s.expiredCostPaisa !== undefined
+                  ? `${s.expiredUnits} units · ${formatPKR(s.expiredCostPaisa)}`
+                  : `${s.expiredUnits} units`,
               tone: s.expiredBatches > 0 ? 'text-rose-700' : 'text-slate-900',
             },
             {
               key: '7' as const,
               label: 'Expiring ≤ 7 Days',
               value: `${s.within7DaysBatches} batch(es)`,
-              sub: `${s.within7DaysUnits} units · ${formatPKR(s.within7DaysCostPaisa)}`,
+              sub:
+                isOwner && s.within7DaysCostPaisa !== undefined
+                  ? `${s.within7DaysUnits} units · ${formatPKR(s.within7DaysCostPaisa)}`
+                  : `${s.within7DaysUnits} units`,
               tone: s.within7DaysBatches > 0 ? 'text-rose-700' : 'text-slate-900',
             },
             {
               key: '30' as const,
               label: 'Expiring ≤ 30 Days',
               value: `${s.within30DaysBatches} batch(es)`,
-              sub: `${s.within30DaysUnits} units · ${formatPKR(s.within30DaysCostPaisa)}`,
+              sub:
+                isOwner && s.within30DaysCostPaisa !== undefined
+                  ? `${s.within30DaysUnits} units · ${formatPKR(s.within30DaysCostPaisa)}`
+                  : `${s.within30DaysUnits} units`,
               tone: s.within30DaysBatches > 0 ? 'text-amber-700' : 'text-slate-900',
             },
             {
@@ -319,7 +346,7 @@ export const ExpiryManagementPage: React.FC<{ onNavigate: (path: string) => void
           ))}
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div className={`grid grid-cols-1 ${isOwner ? 'sm:grid-cols-3' : 'sm:grid-cols-2'} gap-3`}>
           <div className="relative">
             <Search className="h-4 w-4 text-slate-400 absolute left-3 top-2.5" />
             <input
@@ -350,21 +377,23 @@ export const ExpiryManagementPage: React.FC<{ onNavigate: (path: string) => void
             ))}
           </select>
 
-          <select
-            value={supplierId}
-            onChange={(e) => {
-              setSupplierId(e.target.value);
-              setPage(1);
-            }}
-            className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700"
-          >
-            <option value="">All Suppliers</option>
-            {suppliers.map((sup) => (
-              <option key={sup.id} value={sup.id}>
-                {sup.name}
-              </option>
-            ))}
-          </select>
+          {isOwner && (
+            <select
+              value={supplierId}
+              onChange={(e) => {
+                setSupplierId(e.target.value);
+                setPage(1);
+              }}
+              className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700"
+            >
+              <option value="">All Suppliers</option>
+              {suppliers.map((sup) => (
+                <option key={sup.id} value={sup.id}>
+                  {sup.name}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
       </div>
 
@@ -376,20 +405,20 @@ export const ExpiryManagementPage: React.FC<{ onNavigate: (path: string) => void
               <tr>
                 <th className="px-5 py-3">Batch #</th>
                 <th className="px-4 py-3">Product</th>
-                <th className="px-4 py-3">Supplier</th>
+                {isOwner && <th className="px-4 py-3">Supplier</th>}
                 <th className="px-4 py-3">Expiry Date</th>
                 <th className="px-4 py-3">Status</th>
                 <th className="px-4 py-3 text-right">Qty On Hand</th>
-                <th className="px-4 py-3 text-right">Cost Value</th>
+                {isOwner && <th className="px-4 py-3 text-right">Cost Value</th>}
                 <th className="px-5 py-3 text-right">Quick Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
-                <TableRowsSkeleton columns={8} rows={6} />
+                <TableRowsSkeleton columns={isOwner ? 8 : 6} rows={6} />
               ) : !data || data.items.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="px-5 py-10 text-center text-slate-500">
+                  <td colSpan={isOwner ? 8 : 6} className="px-5 py-10 text-center text-slate-500">
                     No batches found in this expiry window.
                   </td>
                 </tr>
@@ -402,14 +431,16 @@ export const ExpiryManagementPage: React.FC<{ onNavigate: (path: string) => void
                     <td className="px-4 py-3">
                       <button
                         type="button"
-                        onClick={() => onNavigate(`/owner/products/${b.productId}`)}
+                        onClick={() => onNavigate(`${base}/products/${b.productId}`)}
                         className="font-medium text-slate-900 hover:text-blue-700 text-left"
                       >
                         {b.productName}
                       </button>
                       <div className="text-xs font-mono text-slate-500">{b.sku}</div>
                     </td>
-                    <td className="px-4 py-3 text-xs text-slate-600">{b.supplierName || '—'}</td>
+                    {isOwner && (
+                      <td className="px-4 py-3 text-xs text-slate-600">{b.supplierName || '—'}</td>
+                    )}
                     <td className="px-4 py-3 text-xs font-mono">
                       {b.expiryDate ? (
                         <div>
@@ -450,9 +481,11 @@ export const ExpiryManagementPage: React.FC<{ onNavigate: (path: string) => void
                     <td className="px-4 py-3 text-right font-mono font-semibold tabular-nums">
                       {b.remainingQuantity} <span className="text-xs text-slate-400">{b.unit}</span>
                     </td>
-                    <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-slate-900">
-                      {formatPKR(b.remainingCostValuePaisa)}
-                    </td>
+                    {isOwner && (
+                      <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-slate-900">
+                        {formatPKR(b.remainingCostValuePaisa ?? 0)}
+                      </td>
+                    )}
                     <td className="px-5 py-3 text-right whitespace-nowrap">
                       {b.remainingQuantity > 0 && b.status !== 'written_off' && (
                         <div className="inline-flex items-center gap-1.5">

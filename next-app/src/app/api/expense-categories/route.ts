@@ -10,7 +10,8 @@ import {
   getClientIp,
   handleApiError,
   jsonOk,
-  parseJsonWithSchema,
+  parseRawJson,
+  resolveRouteShopScope,
 } from '../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -20,13 +21,16 @@ export async function GET(req: NextRequest) {
   try {
     const auth = await authenticateRequest(req, {
       checkCsrf: false,
-      ownerOnly: true,
       permission: 'expenses:manage',
     });
     if (!auth.ok) return auth.response;
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
     const includeArchived = req.nextUrl.searchParams.get('includeArchived') === 'true';
-    const categories = await listExpenseCategories(includeArchived);
+    const categories = await listExpenseCategories(includeArchived, {
+      shopId: scope.mode === 'single' ? scope.shopId : null,
+      shopIds: scope.mode === 'all' ? scope.shopIds : null,
+    });
     return jsonOk({ success: true, categories });
   } catch (error) {
     return handleApiError('Next.js GET /api/expense-categories error:', error, {
@@ -40,21 +44,38 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   try {
     const auth = await authenticateRequest(req, {
-      ownerOnly: true,
       permission: 'expenses:manage',
     });
     if (!auth.ok) return auth.response;
 
-    const parsed = await parseJsonWithSchema(req, createExpenseCategorySchema, {
-      style: 'legacy',
-      omitCodeInLegacy: true,
-      fallbackMessage: 'Invalid category data',
+    const rawRes = await parseRawJson(req);
+    if (!rawRes.ok) return rawRes.response;
+
+    const parsed = createExpenseCategorySchema.safeParse(rawRes.data);
+    if (!parsed.success) {
+      return apiError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid category data',
+        'legacy',
+        { omitCodeInLegacy: true }
+      );
+    }
+
+    const scope = await resolveRouteShopScope(req, auth.auth, {
+      body: (rawRes.data && typeof rawRes.data === 'object' ? rawRes.data : null) as Record<
+        string,
+        unknown
+      > | null,
+      requireSingleShopForWrite: true,
     });
-    if (!parsed.ok) return parsed.response;
+    if (scope.mode !== 'single') {
+      return apiError(400, 'SHOP_REQUIRED_FOR_WRITE', 'Please select an active shop first.');
+    }
 
     const result = await createExpenseCategory(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
-      parsed.data,
+      { id: auth.auth.user.id, role: auth.auth.user.role, shopId: scope.shopId },
+      { ...parsed.data, shopId: scope.shopId },
       getClientIp(req)
     );
     if (!result.ok) {

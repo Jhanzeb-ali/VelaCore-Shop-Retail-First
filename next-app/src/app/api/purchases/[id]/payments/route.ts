@@ -12,6 +12,8 @@ import {
   jsonOk,
   parseJsonWithSchema,
   parsePositiveIntId,
+  resolveRouteShopScope,
+  toShopScopedActor,
 } from '../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -24,7 +26,6 @@ export async function GET(
   try {
     const auth = await authenticateRequest(req, {
       checkCsrf: false,
-      ownerOnly: true,
       permission: 'purchases:manage',
     });
     if (!auth.ok) return auth.response;
@@ -35,7 +36,12 @@ export async function GET(
       return apiError(400, 'VALIDATION_ERROR', 'Invalid purchase ID');
     }
 
-    const paymentList = await listPurchasePayments(id);
+    const scope = await resolveRouteShopScope(req, auth.auth);
+    const paymentList = await listPurchasePayments(
+      id,
+      scope.mode === 'single' ? scope.shopId : null,
+      toShopScopedActor(auth.auth)
+    );
     if (!paymentList) {
       return apiError(404, 'NOT_FOUND', 'Purchase not found');
     }
@@ -54,7 +60,6 @@ export async function POST(
 ) {
   try {
     const auth = await authenticateRequest(req, {
-      ownerOnly: true,
       permission: 'purchases:manage',
     });
     if (!auth.ok) return auth.response;
@@ -65,13 +70,19 @@ export async function POST(
       return apiError(400, 'VALIDATION_ERROR', 'Invalid purchase ID');
     }
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
+
     const parsed = await parseJsonWithSchema(req, recordPurchasePaymentSchema, {
       fallbackMessage: 'Invalid payment payload',
     });
     if (!parsed.ok) return parsed.response;
 
     const result = await recordPurchasePayment(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
+      {
+        id: auth.auth.user.id,
+        role: auth.auth.user.role,
+        shopId: scope.mode === 'single' ? scope.shopId : null,
+      },
       id,
       parsed.data,
       getClientIp(req)

@@ -7,8 +7,9 @@ import {
   getClientIp,
   handleApiError,
   jsonOk,
-  parseJsonWithSchema,
   parsePositiveIntId,
+  parseRawJson,
+  requireOwnerActionReauth,
 } from '../../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -32,11 +33,28 @@ export async function POST(
       return apiError(400, 'VALIDATION_ERROR', 'Invalid backup ID');
     }
 
-    const parsed = await parseJsonWithSchema(req, restoreBackupSchema, {
-      allowEmpty: true,
-      fallbackMessage: 'Invalid restore request',
+    const rawRes = await parseRawJson(req, { allowEmpty: true });
+    if (!rawRes.ok) return rawRes.response;
+
+    const parsed = restoreBackupSchema.safeParse(rawRes.data ?? {});
+    if (!parsed.success) {
+      return apiError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid restore request'
+      );
+    }
+
+    const reauth = await requireOwnerActionReauth(req, auth.auth, {
+      actionType: 'security_action',
+      entityType: 'database_backup',
+      entityId: id,
+      body: (rawRes.data && typeof rawRes.data === 'object' ? rawRes.data : null) as Record<
+        string,
+        unknown
+      > | null,
     });
-    if (!parsed.ok) return parsed.response;
+    if (!reauth.ok) return reauth.response;
 
     const result = await executeBackupRestoreWorkflow({
       backupId: id,

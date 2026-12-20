@@ -22,6 +22,7 @@ import {
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi } from '../lib/format.ts';
 import { useAuth, type ShopSettings } from '../context/AuthContext.tsx';
+import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
 import { REFUND_METHOD_LABELS, REFUND_METHODS } from '../shared/catalog.ts';
 import { NotificationSettingsPage } from './NotificationSettingsPage.tsx';
 import { SecuritySettingsSection } from '../components/settings/SecuritySettingsSection.tsx';
@@ -65,6 +66,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   onNavigate,
 }) => {
   const { refreshSettings } = useAuth();
+  const { overrideShopId, setOverrideShopId, effectiveShopId, shopHeaders, needsSelection } =
+    useTargetWriteShop();
   const [activeSection, setActiveSection] = useState<SettingsSectionId>(initialSection);
   const [hub, setHub] = useState<OwnerSettingsHubResponse | null>(null);
   const [loadingHub, setLoadingHub] = useState(true);
@@ -87,6 +90,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
   // Branding & Appearance
   const [shopLogoUrl, setShopLogoUrl] = useState('');
+  const [savedShopLogoUrl, setSavedShopLogoUrl] = useState('');
   const [uploadingLogo, setUploadingLogo] = useState(false);
   const [themePreference, setThemePreference] = useState<'light' | 'dark' | 'system'>('light');
 
@@ -156,6 +160,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     setLoginWelcomeSubtitle(s.loginWelcomeSubtitle || '');
 
     setShopLogoUrl(s.shopLogoUrl || '');
+    setSavedShopLogoUrl(s.shopLogoUrl || '');
     setThemePreference(s.themePreference || 'light');
 
     setCurrencyDisplayFormat(s.currencyDisplayFormat || 'Rs.');
@@ -205,7 +210,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const loadHub = useCallback(async () => {
     setLoadingHub(true);
     try {
-      const res = await apiFetch<OwnerSettingsHubResponse>('/api/owner/settings');
+      const res = await apiFetch<OwnerSettingsHubResponse>(
+        '/api/owner/settings',
+        shopHeaders ? { headers: shopHeaders } : undefined
+      );
       setHub(res);
       applySettingsToState(res.settings);
     } catch (err: unknown) {
@@ -213,7 +221,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     } finally {
       setLoadingHub(false);
     }
-  }, [applySettingsToState]);
+  }, [applySettingsToState, effectiveShopId]);
 
   useEffect(() => {
     void loadHub();
@@ -236,18 +244,38 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     }
   };
 
+  const GLOBAL_SECTIONS = useMemo(
+    () => new Set<SettingsSectionId>(['general', 'regional', 'security', 'backups', 'system-health']),
+    []
+  );
+  const isPureGlobalSection = GLOBAL_SECTIONS.has(activeSection);
+
   const patchSettings = async (
     category: string,
     payload: Record<string, unknown>,
     successText: string
   ) => {
+    const shopCategories = new Set(['shop_info', 'invoice', 'inventory', 'pos', 'returns']);
+    const isBranchBrandingSave = category === 'branding' && 'shopLogoUrl' in payload;
+
+    if (needsSelection && (shopCategories.has(category) || isBranchBrandingSave)) {
+      setError('Select a target branch above before editing branch-specific settings or logo.');
+      return;
+    }
+
+    const sanitizedPayload =
+      category === 'branding' && !isBranchBrandingSave
+        ? { themePreference: payload.themePreference }
+        : payload;
+
     setSavingCategory(category);
     setError(null);
     setSavedMsg(null);
     try {
       const res = await apiFetch<OwnerSettingsHubResponse>('/api/owner/settings', {
         method: 'PATCH',
-        body: JSON.stringify({ category, ...payload }),
+        ...(shopHeaders ? { headers: shopHeaders } : {}),
+        body: JSON.stringify({ category, ...sanitizedPayload }),
       });
       setHub((prev) => ({
         settings: res.settings,
@@ -268,6 +296,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (needsSelection) {
+      setError('Select a target branch above before uploading a branch logo.');
+      e.target.value = '';
+      return;
+    }
     setUploadingLogo(true);
     setError(null);
     try {
@@ -279,6 +312,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       });
       const res = await apiFetch<{ url: string }>('/api/uploads/logo', {
         method: 'POST',
+        ...(shopHeaders ? { headers: shopHeaders } : {}),
         body: JSON.stringify({ fileName: file.name, mimeType: file.type, dataBase64: dataUrl }),
       });
       setShopLogoUrl(res.url);
@@ -447,6 +481,25 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             )}
           </div>
 
+          {isPureGlobalSection ? (
+            <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-indigo-950">
+              <div>
+                <span className="font-semibold">Global Platform Scope:</span> Settings in this
+                section apply platform-wide across all branches.
+              </div>
+              <span className="font-mono text-[11px] font-medium text-indigo-800">
+                platform_settings
+              </span>
+            </div>
+          ) : (
+            <TargetShopBanner
+              label="Settings Branch Scope"
+              compact
+              overrideShopId={overrideShopId}
+              setOverrideShopId={setOverrideShopId}
+            />
+          )}
+
           {error && (
             <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-sm text-rose-700">
               {error}
@@ -460,7 +513,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             </div>
           )}
 
-          {/* 1. General Settings */}
+          {/* 1. General Settings (Global Platform) */}
           {activeSection === 'general' && (
             <form
               onSubmit={(e) => {
@@ -470,8 +523,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   {
                     appName: appName.trim(),
                     defaultDashboardPreset,
+                    loginWelcomeSubtitle: loginWelcomeSubtitle.trim() || null,
                   },
-                  'General system settings saved.'
+                  'Global general platform settings saved.'
                 );
               }}
               className="rounded-xl border border-slate-200 bg-white p-6 space-y-5"
@@ -479,7 +533,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Application Name
+                    Application Name (Global)
                   </label>
                   <input
                     type="text"
@@ -489,7 +543,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                   />
                   <p className="text-[11px] text-slate-500 mt-1">
-                    Shown in browser chrome and system headers.
+                    Shown in browser chrome, login page, and system headers across all branches.
                   </p>
                 </div>
 
@@ -512,12 +566,28 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     <option value="this_month">This Month</option>
                   </select>
                 </div>
+
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Login Screen Subtitle (Global, Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={loginWelcomeSubtitle}
+                    onChange={(e) => setLoginWelcomeSubtitle(e.target.value)}
+                    placeholder="e.g. Multi-Branch Retail Management System"
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Displayed on the central sign-in screen before a user selects or enters a branch.
+                  </p>
+                </div>
               </div>
 
               <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs text-slate-700">
                 <div>
-                  <span className="font-semibold text-slate-900">Single-Shop Architecture:</span>{' '}
-                  Configured strictly for one store location and unified ledger.
+                  <span className="font-semibold text-slate-900">Multi-Shop Branch Architecture:</span>{' '}
+                  Each branch maintains isolated inventory, POS invoices, expenses, and accounting ledgers under central Owner oversight.
                 </div>
                 <div>
                   <span className="font-semibold text-slate-900">Historical Immutability:</span>{' '}
@@ -537,7 +607,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             </form>
           )}
 
-          {/* 2. Shop Information */}
+          {/* 2. Shop Information (Branch-Specific) */}
           {activeSection === 'shop-info' && (
             <form
               onSubmit={(e) => {
@@ -549,9 +619,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     contactNumber: contactNumber.trim(),
                     shopEmail: shopEmail.trim() || null,
                     shopAddress: shopAddress.trim(),
-                    loginWelcomeSubtitle: loginWelcomeSubtitle.trim() || null,
                   },
-                  'Shop profile and contact information updated.'
+                  'Branch profile and contact information updated.'
                 );
               }}
               className="rounded-xl border border-slate-200 bg-white p-6 space-y-5"
@@ -598,19 +667,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Login Screen Subtitle (Optional)
-                  </label>
-                  <input
-                    type="text"
-                    value={loginWelcomeSubtitle}
-                    onChange={(e) => setLoginWelcomeSubtitle(e.target.value)}
-                    placeholder="e.g. Cosmetics & Beauty Retail Operations"
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                  />
-                </div>
-
-                <div className="sm:col-span-2">
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
                     Shop Address
                   </label>
                   <input
@@ -624,14 +680,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               </div>
 
               <div className="rounded-lg border border-blue-100 bg-blue-50/70 px-4 py-2.5 text-xs text-blue-900">
-                Changes apply to navigation headers and newly issued invoices. Past invoices retain
+                Changes apply only to the selected branch&apos;s headers and newly issued invoices. Past invoices retain
                 the shop name, phone, address, and logo captured at issuance.
               </div>
 
               <div className="flex justify-end">
                 <button
                   type="submit"
-                  disabled={savingCategory === 'shop_info'}
+                  disabled={savingCategory === 'shop_info' || needsSelection}
                   className="rounded-lg bg-blue-700 px-5 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-60"
                 >
                   {savingCategory === 'shop_info' ? 'Saving...' : 'Save Shop Information'}
@@ -640,25 +696,29 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             </form>
           )}
 
-          {/* 3. Branding & Appearance */}
+          {/* 3. Branding & Appearance (Branch Logo vs Global Theme) */}
           {activeSection === 'branding' && (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                void patchSettings(
-                  'branding',
-                  {
-                    shopLogoUrl: shopLogoUrl || null,
-                    themePreference,
-                  },
-                  'Shop logo and appearance theme saved.'
-                );
-              }}
-              className="rounded-xl border border-slate-200 bg-white p-6 space-y-5"
-            >
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void patchSettings(
+                    'branding',
+                    { shopLogoUrl: shopLogoUrl || null },
+                    'Branch logo updated.'
+                  );
+                }}
+                className="rounded-xl border border-slate-200 bg-white p-6 flex flex-col justify-between space-y-5"
+              >
                 <div className="space-y-3">
-                  <label className="block text-xs font-medium text-slate-700">Shop Logo</label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-semibold text-slate-800">
+                      Shop Logo (Branch-Specific)
+                    </label>
+                    <span className="font-mono text-[10px] text-blue-700 bg-blue-50 border border-blue-200 rounded px-1.5 py-0.5">
+                      shop_settings
+                    </span>
+                  </div>
                   <div className="flex items-center gap-4">
                     {shopLogoUrl ? (
                       <img
@@ -673,13 +733,19 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       </div>
                     )}
                     <div className="flex flex-wrap items-center gap-2">
-                      <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer">
+                      <label
+                        className={`inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 ${
+                          needsSelection || uploadingLogo
+                            ? 'opacity-50 cursor-not-allowed'
+                            : 'hover:bg-slate-50 cursor-pointer'
+                        }`}
+                      >
                         <Upload className="h-3.5 w-3.5" />
                         {uploadingLogo ? 'Uploading...' : 'Upload Logo (PNG/JPG/WEBP)'}
                         <input
                           type="file"
                           accept="image/jpeg,image/png,image/webp"
-                          disabled={uploadingLogo}
+                          disabled={uploadingLogo || needsSelection}
                           onChange={handleLogoUpload}
                           className="hidden"
                         />
@@ -687,8 +753,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       {shopLogoUrl && (
                         <button
                           type="button"
+                          disabled={needsSelection}
                           onClick={() => setShopLogoUrl('')}
-                          className="inline-flex items-center gap-1 rounded-lg border border-rose-200 px-2.5 py-2 text-xs font-medium text-rose-700 hover:bg-rose-50"
+                          className="inline-flex items-center gap-1 rounded-lg border border-rose-200 px-2.5 py-2 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                           Remove
@@ -702,10 +769,37 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   </p>
                 </div>
 
-                <div className="space-y-2.5">
-                  <label className="block text-xs font-medium text-slate-700">
-                    Theme Preference
-                  </label>
+                <div className="flex justify-end">
+                  <button
+                    type="submit"
+                    disabled={savingCategory === 'branding' || uploadingLogo || needsSelection}
+                    className="rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-60"
+                  >
+                    {savingCategory === 'branding' ? 'Saving...' : 'Save Branch Logo'}
+                  </button>
+                </div>
+              </form>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void patchSettings(
+                    'branding',
+                    { themePreference },
+                    'Global platform theme preference updated.'
+                  );
+                }}
+                className="rounded-xl border border-slate-200 bg-white p-6 flex flex-col justify-between space-y-5"
+              >
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-semibold text-slate-800">
+                      Theme Preference (Global Platform)
+                    </label>
+                    <span className="font-mono text-[10px] text-indigo-700 bg-indigo-50 border border-indigo-200 rounded px-1.5 py-0.5">
+                      platform_settings
+                    </span>
+                  </div>
                   <div className="grid grid-cols-3 gap-2">
                     {(['light', 'dark', 'system'] as const).map((mode) => (
                       <button
@@ -723,22 +817,22 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     ))}
                   </div>
                   <p className="text-[11px] text-slate-500">
-                    Print views and thermal/A4 invoices always render on clean white paper regardless
-                    of dark mode.
+                    Applies globally across all branches. Print views and thermal/A4 invoices always
+                    render on clean white paper regardless of dark mode.
                   </p>
                 </div>
-              </div>
 
-              <div className="flex justify-end">
-                <button
-                  type="submit"
-                  disabled={savingCategory === 'branding' || uploadingLogo}
-                  className="rounded-lg bg-blue-700 px-5 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-60"
-                >
-                  {savingCategory === 'branding' ? 'Saving...' : 'Save Branding & Appearance'}
-                </button>
-              </div>
-            </form>
+                <div className="flex justify-end">
+                  <button
+                    type="submit"
+                    disabled={savingCategory === 'branding'}
+                    className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-60"
+                  >
+                    {savingCategory === 'branding' ? 'Saving...' : 'Save Global Theme'}
+                  </button>
+                </div>
+              </form>
+            </div>
           )}
 
           {/* 4. Currency & Regional */}
@@ -932,7 +1026,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       onChange={(e) => setShowSellerOnInvoice(e.target.checked)}
                       className="h-4 w-4 rounded border-slate-300 text-blue-700"
                     />
-                    Show Seller / Cashier Name on Printed Invoices
+                    Show Shopkeeper / Cashier Name on Printed Invoices
                   </label>
                   <label className="inline-flex items-center gap-2.5 text-xs font-medium text-slate-700 cursor-pointer">
                     <input
@@ -949,7 +1043,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <div className="flex justify-end">
                 <button
                   type="submit"
-                  disabled={savingCategory === 'invoice'}
+                  disabled={savingCategory === 'invoice' || needsSelection}
                   className="rounded-lg bg-blue-700 px-5 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-60"
                 >
                   {savingCategory === 'invoice' ? 'Saving...' : 'Save Invoice & Print Settings'}
@@ -1037,7 +1131,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <div className="flex justify-end">
                 <button
                   type="submit"
-                  disabled={savingCategory === 'inventory'}
+                  disabled={savingCategory === 'inventory' || needsSelection}
                   className="rounded-lg bg-blue-700 px-5 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-60"
                 >
                   {savingCategory === 'inventory' ? 'Saving...' : 'Save Inventory Defaults'}
@@ -1077,7 +1171,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Seller Max Discount Cap (%)
+                    Shopkeeper Max Discount Cap (%)
                   </label>
                   <input
                     type="number"
@@ -1150,7 +1244,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       onChange={(e) => setAllowSellerPriceOverride(e.target.checked)}
                       className="h-4 w-4 rounded border-slate-300 text-blue-700"
                     />
-                    Allow Sellers to Override Selling Prices at POS
+                    Allow Shopkeepers to Override Selling Prices at POS
                   </label>
                   <label className="inline-flex items-center gap-2.5 text-xs font-medium text-slate-700 cursor-pointer">
                     <input
@@ -1185,7 +1279,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <div className="flex justify-end">
                 <button
                   type="submit"
-                  disabled={savingCategory === 'pos'}
+                  disabled={savingCategory === 'pos' || needsSelection}
                   className="rounded-lg bg-blue-700 px-5 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-60"
                 >
                   {savingCategory === 'pos' ? 'Saving...' : 'Save Sales & POS Settings'}
@@ -1265,8 +1359,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 </div>
 
                 <div className="rounded-lg border border-blue-100 bg-blue-50/70 p-3.5 text-xs text-blue-900">
-                  <strong>Seller Return Access Policy:</strong> Sellers are permitted to process
-                  returns and issue supported refunds for their own sales directly without Owner
+                  <strong>Shopkeeper Return Access Policy:</strong> Shopkeepers are permitted to process
+                  returns and issue supported refunds for their assigned branch without Owner
                   pre-approval. High-frequency/unusual returns remain flagged for Owner review.
                 </div>
               </div>
@@ -1274,7 +1368,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <div className="flex justify-end">
                 <button
                   type="submit"
-                  disabled={savingCategory === 'returns'}
+                  disabled={savingCategory === 'returns' || needsSelection}
                   className="rounded-lg bg-blue-700 px-5 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-60"
                 >
                   {savingCategory === 'returns' ? 'Saving...' : 'Save Returns & Refund Settings'}

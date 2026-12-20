@@ -9,6 +9,7 @@ import {
   jsonOk,
   parseJsonWithSchema,
   parsePositiveIntId,
+  resolveRouteShopScope,
 } from '../../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -20,7 +21,6 @@ export async function POST(
 ) {
   try {
     const auth = await authenticateRequest(req, {
-      ownerOnly: true,
       permission: 'inventory:manage',
     });
     if (!auth.ok) return auth.response;
@@ -31,6 +31,8 @@ export async function POST(
       return apiError(400, 'VALIDATION_ERROR', 'Invalid batch ID');
     }
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
+
     const parsed = await parseJsonWithSchema(req, writeOffBatchSchema, {
       allowEmpty: true,
       fallbackMessage: 'Invalid write-off payload',
@@ -38,7 +40,11 @@ export async function POST(
     if (!parsed.ok) return parsed.response;
 
     const result = await writeOffBatch(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
+      {
+        id: auth.auth.user.id,
+        role: auth.auth.user.role,
+        shopId: scope.mode === 'single' ? scope.shopId : null,
+      },
       batchId,
       {
         ...parsed.data,
@@ -49,6 +55,25 @@ export async function POST(
     );
     if (!result.ok) {
       return apiError(result.status, result.code, result.error);
+    }
+
+    if (auth.auth.user.role !== 'owner') {
+      const { totalCostPaisa: _hiddenTotalCost, movement, ...rest } = result as Record<string, unknown>;
+      void _hiddenTotalCost;
+      const safeMovement =
+        movement && typeof movement === 'object'
+          ? (() => {
+              const {
+                unitCostSnapshotPaisa: _u,
+                totalCostPaisa: _t,
+                ...mRest
+              } = movement as Record<string, unknown>;
+              void _u;
+              void _t;
+              return mRest;
+            })()
+          : movement;
+      return jsonOk({ success: true, ...rest, movement: safeMovement }, result.status);
     }
 
     return jsonOk({ success: true, ...result }, result.status);

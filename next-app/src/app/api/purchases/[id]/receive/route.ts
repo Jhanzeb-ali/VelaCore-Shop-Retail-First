@@ -9,6 +9,7 @@ import {
   jsonOk,
   parseJsonWithSchema,
   parsePositiveIntId,
+  resolveRouteShopScope,
 } from '../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -20,7 +21,6 @@ export async function POST(
 ) {
   try {
     const auth = await authenticateRequest(req, {
-      ownerOnly: true,
       permission: 'purchases:manage',
     });
     if (!auth.ok) return auth.response;
@@ -31,6 +31,8 @@ export async function POST(
       return apiError(400, 'VALIDATION_ERROR', 'Invalid purchase ID');
     }
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
+
     const parsed = await parseJsonWithSchema(req, receivePurchaseSchema, {
       allowEmpty: true,
       fallbackMessage: 'Invalid receive options',
@@ -38,7 +40,11 @@ export async function POST(
     if (!parsed.ok) return parsed.response;
 
     const result = await receivePurchase(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
+      {
+        id: auth.auth.user.id,
+        role: auth.auth.user.role,
+        shopId: scope.mode === 'single' ? scope.shopId : null,
+      },
       id,
       parsed.data,
       getClientIp(req)

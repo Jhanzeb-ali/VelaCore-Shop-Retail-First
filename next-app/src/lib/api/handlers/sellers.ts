@@ -17,6 +17,8 @@ import {
   jsonOk,
   parseJsonWithSchema,
   parsePositiveIntId,
+  parseRawJson,
+  requireOwnerActionReauth,
 } from '../index.ts';
 
 export async function handleListSellersGet(req: NextRequest) {
@@ -29,11 +31,20 @@ export async function handleListSellersGet(req: NextRequest) {
     if (!auth.ok) return auth.response;
 
     const q = req.nextUrl.searchParams.get('q') ?? undefined;
-    const sellers = await listSellersWithStats(q);
+    const rawShopId = req.nextUrl.searchParams.get('shopId');
+    const shopId =
+      rawShopId && rawShopId.toLowerCase() !== 'all' ? parsePositiveIntId(rawShopId) : null;
+    const includeArchived = req.nextUrl.searchParams.get('includeArchived') === 'true';
+
+    const sellers = await listSellersWithStats({
+      searchQuery: q,
+      shopId,
+      includeArchived,
+    });
     return jsonOk({ success: true, data: { sellers }, sellers });
   } catch (error) {
     return handleApiError('Next.js list sellers error:', error, {
-      fallbackMessage: 'Failed to load seller accounts',
+      fallbackMessage: 'Failed to load shopkeeper accounts',
     });
   }
 }
@@ -47,7 +58,7 @@ export async function handleCreateSellerPost(req: NextRequest) {
     if (!auth.ok) return auth.response;
 
     const parsed = await parseJsonWithSchema(req, createSellerSchema, {
-      fallbackMessage: 'Invalid seller data',
+      fallbackMessage: 'Invalid shopkeeper data',
     });
     if (!parsed.ok) return parsed.response;
 
@@ -65,13 +76,13 @@ export async function handleCreateSellerPost(req: NextRequest) {
         success: true,
         data: { seller: result.seller },
         seller: result.seller,
-        message: 'Seller account created',
+        message: 'Shopkeeper account created',
       },
       201
     );
   } catch (error) {
     return handleApiError('Next.js create seller error:', error, {
-      fallbackMessage: 'Failed to create seller account',
+      fallbackMessage: 'Failed to create shopkeeper account',
     });
   }
 }
@@ -87,18 +98,18 @@ export async function handleGetSellerByIdGet(req: NextRequest, rawId: string) {
 
     const id = parsePositiveIntId(rawId);
     if (!id) {
-      return apiError(400, 'VALIDATION_ERROR', 'Invalid seller ID');
+      return apiError(400, 'VALIDATION_ERROR', 'Invalid shopkeeper ID');
     }
 
     const seller = await getSellerDetail(id);
     if (!seller) {
-      return apiError(404, 'NOT_FOUND', 'Seller account not found');
+      return apiError(404, 'NOT_FOUND', 'Shopkeeper account not found');
     }
 
     return jsonOk({ success: true, data: { seller }, seller });
   } catch (error) {
     return handleApiError('Next.js get seller error:', error, {
-      fallbackMessage: 'Failed to load seller details',
+      fallbackMessage: 'Failed to load shopkeeper details',
     });
   }
 }
@@ -113,13 +124,35 @@ export async function handleUpdateSellerPatch(req: NextRequest, rawId: string) {
 
     const id = parsePositiveIntId(rawId);
     if (!id) {
-      return apiError(400, 'VALIDATION_ERROR', 'Invalid seller ID');
+      return apiError(400, 'VALIDATION_ERROR', 'Invalid shopkeeper ID');
     }
 
-    const parsed = await parseJsonWithSchema(req, updateSellerSchema, {
-      fallbackMessage: 'Invalid seller update',
-    });
-    if (!parsed.ok) return parsed.response;
+    const rawRes = await parseRawJson(req);
+    if (!rawRes.ok) return rawRes.response;
+
+    const parsed = updateSellerSchema.safeParse(rawRes.data);
+    if (!parsed.success) {
+      return apiError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid shopkeeper update'
+      );
+    }
+
+    const sensitiveChange =
+      parsed.data.isActive === false ||
+      parsed.data.isArchived === true ||
+      Boolean(parsed.data.newPassword);
+
+    if (sensitiveChange) {
+      const reauth = await requireOwnerActionReauth(req, auth.auth, {
+        actionType: parsed.data.isArchived ? 'archive' : 'user_manage',
+        entityType: 'user',
+        entityId: id,
+        body: rawRes.data as Record<string, unknown>,
+      });
+      if (!reauth.ok) return reauth.response;
+    }
 
     const result = await updateSellerAccount(
       { id: auth.auth.user.id, role: auth.auth.user.role },
@@ -135,11 +168,11 @@ export async function handleUpdateSellerPatch(req: NextRequest, rawId: string) {
       success: true,
       data: { seller: result.seller },
       seller: result.seller,
-      message: 'Seller account updated',
+      message: 'Shopkeeper account updated',
     });
   } catch (error) {
     return handleApiError('Next.js update seller error:', error, {
-      fallbackMessage: 'Failed to update seller account',
+      fallbackMessage: 'Failed to update shopkeeper account',
     });
   }
 }

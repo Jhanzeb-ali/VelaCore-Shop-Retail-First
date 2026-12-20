@@ -17,7 +17,7 @@ export default function SellerError({
     <div className="py-12 flex items-center justify-center">
       <div className="rounded-xl border border-slate-200 bg-white p-8 text-center max-w-md w-full shadow-xs">
         <h2 className="font-display text-base font-semibold text-slate-900">
-          Failed to load Seller section
+          Failed to load Shopkeeper section
         </h2>
         <p className="mt-1.5 text-sm text-slate-500">
           An unexpected error occurred while displaying this section.

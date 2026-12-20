@@ -7,7 +7,8 @@ import {
   getClientIp,
   handleApiError,
   jsonOk,
-  parseJsonWithSchema,
+  parseRawJson,
+  resolveRouteShopScope,
 } from '../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -21,16 +22,44 @@ export async function POST(req: NextRequest) {
     });
     if (!auth.ok) return auth.response;
 
-    const parsed = await parseJsonWithSchema(req, cashMovementSchema, {
+    const raw = await parseRawJson(req, {
       style: 'legacy',
       omitCodeInLegacy: true,
-      fallbackMessage: 'Invalid cash movement',
     });
-    if (!parsed.ok) return parsed.response;
+    if (!raw.ok) return raw.response;
+
+    const rawBody =
+      raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data)
+        ? (raw.data as Record<string, unknown>)
+        : {};
+
+    const scope = await resolveRouteShopScope(req, auth.auth, {
+      body: rawBody,
+      requireSingleShopForWrite: true,
+    });
+    if (scope.mode !== 'single' || !scope.shopId) {
+      return apiError(
+        400,
+        'SHOP_REQUIRED_FOR_WRITE',
+        'Please select a specific active shop before recording a cash movement.',
+        'legacy'
+      );
+    }
+
+    const parsed = cashMovementSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return apiError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid cash movement',
+        'legacy',
+        { omitCodeInLegacy: true }
+      );
+    }
 
     const result = await recordCashBankMovement(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
-      parsed.data,
+      { id: auth.auth.user.id, role: auth.auth.user.role, shopId: scope.shopId },
+      { ...parsed.data, shopId: scope.shopId },
       getClientIp(req)
     );
     if (!result.ok) {

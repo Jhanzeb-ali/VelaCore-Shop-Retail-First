@@ -21,6 +21,7 @@ import { lockProductAndBalance } from './inventory.service.ts';
 import { normalizeCustomerPhone } from '../lib/validations/sales.ts';
 import { postRefundJournalInTx, postReturnJournalInTx } from './accounting.service.ts';
 import { triggerReturnCreatedNotificationSafe } from './notification-triggers.service.ts';
+import { assertShopActiveForWrite, ShopAccessError } from './shop-scope.service.ts';
 import type {
   RefundMethod,
   RefundStatus,
@@ -50,6 +51,7 @@ class ReturnAbortError extends Error {
 export interface ReturnActor {
   id: number;
   role: 'owner' | 'seller';
+  shopId?: number | null;
 }
 
 function sanitizeReturnItemsForRole<
@@ -75,12 +77,49 @@ function computeOrderPaymentStatusAfterReturn(params: {
   return 'unpaid';
 }
 
-export async function getReturnsDashboardSummary(actor: ReturnActor) {
+export async function getReturnsDashboardSummary(
+  actor: ReturnActor,
+  scope?: { shopId?: number | null; shopIds?: number[] | null; ownOnly?: boolean }
+) {
   const db = getRuntimeDb();
-  const { customers, orders, returns, users } = getRuntimeTables();
+  const { customers, orders, returns, shops, users } = getRuntimeTables();
   const todayBounds = getDateRangeBounds('today');
 
-  const baseCond = actor.role === 'seller' ? eq(returns.sellerId, actor.id) : undefined;
+  const conditions: SQL[] = [];
+  if (actor.role === 'seller') {
+    if (actor.shopId && scope?.shopId && scope.shopId !== actor.shopId) {
+      await writeAuditLog({
+        shopId: actor.shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'return',
+        entityId: 'summary',
+        newValues: { requestedShopId: scope.shopId, actorShopId: actor.shopId },
+      }).catch(() => {});
+      throw new ShopAccessError(
+        403,
+        'CROSS_SHOP_ACCESS_DENIED',
+        'Access denied: Shopkeepers can only view returns for their assigned shop.'
+      );
+    }
+    const effShopId = actor.shopId ?? scope?.shopId ?? null;
+    if (effShopId) {
+      conditions.push(eq(returns.shopId, effShopId));
+      if (scope?.ownOnly) {
+        conditions.push(eq(returns.sellerId, actor.id));
+      }
+    } else {
+      conditions.push(eq(returns.sellerId, actor.id));
+    }
+  } else if (scope?.shopId && scope.shopId > 0) {
+    conditions.push(eq(returns.shopId, scope.shopId));
+  } else if (scope?.shopIds && scope.shopIds.length > 0) {
+    conditions.push(inArray(returns.shopId, scope.shopIds));
+  }
+
+  const baseCond = conditions.length > 0 ? and(...conditions) : undefined;
 
   const [allRows, recentRows] = await Promise.all([
     db
@@ -97,6 +136,9 @@ export async function getReturnsDashboardSummary(actor: ReturnActor) {
     db
       .select({
         id: returns.id,
+        shopId: returns.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         returnNumber: returns.returnNumber,
         orderId: returns.orderId,
         orderNumber: orders.orderNumber,
@@ -113,6 +155,7 @@ export async function getReturnsDashboardSummary(actor: ReturnActor) {
         createdAt: returns.createdAt,
       })
       .from(returns)
+      .leftJoin(shops, eq(returns.shopId, shops.id))
       .innerJoin(orders, eq(returns.orderId, orders.id))
       .innerJoin(customers, eq(returns.customerId, customers.id))
       .innerJoin(users, eq(returns.sellerId, users.id))
@@ -171,7 +214,11 @@ export async function getReturnsDashboardSummary(actor: ReturnActor) {
   };
 }
 
-export async function lookupEligibleOrders(actor: ReturnActor, rawQuery: string) {
+export async function lookupEligibleOrders(
+  actor: ReturnActor,
+  rawQuery: string,
+  scope?: { shopId?: number | null; shopIds?: number[] | null; ownOnly?: boolean }
+) {
   const db = getRuntimeDb();
   const {
     customers,
@@ -181,6 +228,7 @@ export async function lookupEligibleOrders(actor: ReturnActor, rawQuery: string)
     returnItems,
     returns,
     saleBatchAllocations,
+    shops,
     users,
   } = getRuntimeTables();
   const query = rawQuery.trim();
@@ -205,14 +253,45 @@ export async function lookupEligibleOrders(actor: ReturnActor, rawQuery: string)
     or(...searchClauses)!,
   ];
 
-  // Role isolation: Sellers can only lookup and return their own orders
   if (actor.role === 'seller') {
-    conditions.push(eq(orders.sellerId, actor.id));
+    if (actor.shopId && scope?.shopId && scope.shopId !== actor.shopId) {
+      await writeAuditLog({
+        shopId: actor.shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'order',
+        entityId: 'return_lookup',
+        newValues: { requestedShopId: scope.shopId, actorShopId: actor.shopId },
+      }).catch(() => {});
+      throw new ShopAccessError(
+        403,
+        'CROSS_SHOP_ACCESS_DENIED',
+        'Access denied: Shopkeepers can only look up orders in their assigned shop.'
+      );
+    }
+    const effShopId = actor.shopId ?? scope?.shopId ?? null;
+    if (effShopId) {
+      conditions.push(eq(orders.shopId, effShopId));
+      if (scope?.ownOnly) {
+        conditions.push(eq(orders.sellerId, actor.id));
+      }
+    } else {
+      conditions.push(eq(orders.sellerId, actor.id));
+    }
+  } else if (scope?.shopId && scope.shopId > 0) {
+    conditions.push(eq(orders.shopId, scope.shopId));
+  } else if (scope?.shopIds && scope.shopIds.length > 0) {
+    conditions.push(inArray(orders.shopId, scope.shopIds));
   }
 
   const matchedOrders = await db
     .select({
       id: orders.id,
+      shopId: orders.shopId,
+      shopCode: shops.code,
+      shopName: shops.name,
       orderNumber: orders.orderNumber,
       invoiceNumber: orders.invoiceNumber,
       customerId: orders.customerId,
@@ -233,6 +312,7 @@ export async function lookupEligibleOrders(actor: ReturnActor, rawQuery: string)
       createdAt: orders.createdAt,
     })
     .from(orders)
+    .leftJoin(shops, eq(orders.shopId, shops.id))
     .innerJoin(customers, eq(orders.customerId, customers.id))
     .innerJoin(users, eq(orders.sellerId, users.id))
     .where(and(...conditions))
@@ -404,7 +484,11 @@ export async function lookupEligibleOrders(actor: ReturnActor, rawQuery: string)
   });
 }
 
-export async function getOrderReturnEligibility(actor: ReturnActor, orderId: number) {
+export async function getOrderReturnEligibility(
+  actor: ReturnActor,
+  orderId: number,
+  shopId?: number | null
+) {
   const db = getRuntimeDb();
   const {
     customers,
@@ -415,11 +499,15 @@ export async function getOrderReturnEligibility(actor: ReturnActor, orderId: num
     returnItems,
     returns,
     saleBatchAllocations,
+    shops,
     users,
   } = getRuntimeTables();
   const orderRows = await db
     .select({
       id: orders.id,
+      shopId: orders.shopId,
+      shopCode: shops.code,
+      shopName: shops.name,
       orderNumber: orders.orderNumber,
       invoiceNumber: orders.invoiceNumber,
       customerId: orders.customerId,
@@ -440,6 +528,7 @@ export async function getOrderReturnEligibility(actor: ReturnActor, orderId: num
       createdAt: orders.createdAt,
     })
     .from(orders)
+    .leftJoin(shops, eq(orders.shopId, shops.id))
     .innerJoin(customers, eq(orders.customerId, customers.id))
     .innerJoin(users, eq(orders.sellerId, users.id))
     .where(eq(orders.id, orderId))
@@ -450,12 +539,41 @@ export async function getOrderReturnEligibility(actor: ReturnActor, orderId: num
   }
 
   const order = orderRows[0];
-  if (actor.role === 'seller' && order.sellerId !== actor.id) {
+  if (actor.role === 'seller') {
+    const effShop = actor.shopId ?? shopId ?? null;
+    if (effShop) {
+      if (Number(order.shopId) !== effShop) {
+        await writeAuditLog({
+          shopId: effShop,
+          userId: actor.id,
+          userRole: actor.role,
+          action: 'CROSS_SHOP_ACCESS_DENIED',
+          actionResult: 'denied',
+          entityType: 'order',
+          entityId: orderId,
+          newValues: { recordShopId: order.shopId, actorShopId: effShop },
+        }).catch(() => {});
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'CROSS_SHOP_ACCESS_DENIED',
+          error: 'Access denied: Order belongs to another shop.',
+        };
+      }
+    } else if (order.sellerId !== actor.id) {
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'FORBIDDEN',
+        error: 'Forbidden: You can only view return eligibility for your own orders',
+      };
+    }
+  } else if (shopId && Number(order.shopId) !== shopId) {
     return {
       ok: false as const,
       status: 403,
-      code: 'FORBIDDEN',
-      error: 'Forbidden: You can only view return eligibility for your own orders',
+      code: 'CROSS_SHOP_ACCESS_DENIED',
+      error: 'Access denied: Order belongs to another shop.',
     };
   }
 
@@ -644,12 +762,17 @@ export async function getOrderReturnEligibility(actor: ReturnActor, orderId: num
   };
 }
 
-export async function listOrderReturns(actor: ReturnActor, orderId: number) {
+export async function listOrderReturns(
+  actor: ReturnActor,
+  orderId: number,
+  shopId?: number | null
+) {
   const db = getRuntimeDb();
   const { orderItems, orders, returnItems, returns, users } = getRuntimeTables();
   const orderRows = await db
     .select({
       id: orders.id,
+      shopId: orders.shopId,
       orderNumber: orders.orderNumber,
       invoiceNumber: orders.invoiceNumber,
       sellerId: orders.sellerId,
@@ -666,12 +789,41 @@ export async function listOrderReturns(actor: ReturnActor, orderId: number) {
   }
 
   const ord = orderRows[0];
-  if (actor.role === 'seller' && ord.sellerId !== actor.id) {
+  if (actor.role === 'seller') {
+    const effShop = actor.shopId ?? shopId ?? null;
+    if (effShop) {
+      if (Number(ord.shopId) !== effShop) {
+        await writeAuditLog({
+          shopId: effShop,
+          userId: actor.id,
+          userRole: actor.role,
+          action: 'CROSS_SHOP_ACCESS_DENIED',
+          actionResult: 'denied',
+          entityType: 'order',
+          entityId: orderId,
+          newValues: { recordShopId: ord.shopId, actorShopId: effShop },
+        }).catch(() => {});
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'CROSS_SHOP_ACCESS_DENIED',
+          error: 'Access denied: Order belongs to another shop.',
+        };
+      }
+    } else if (ord.sellerId !== actor.id) {
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'FORBIDDEN',
+        error: 'Forbidden: You can only view returns for your own orders',
+      };
+    }
+  } else if (shopId && Number(ord.shopId) !== shopId) {
     return {
       ok: false as const,
       status: 403,
-      code: 'FORBIDDEN',
-      error: 'Forbidden: You can only view returns for your own orders',
+      code: 'CROSS_SHOP_ACCESS_DENIED',
+      error: 'Access denied: Order belongs to another shop.',
     };
   }
 
@@ -738,6 +890,7 @@ export async function listOrderReturns(actor: ReturnActor, orderId: number) {
 }
 
 export interface CreateReturnInput {
+  shopId?: number | null;
   idempotencyKey?: string;
   orderId: number;
   reason: ReturnReason;
@@ -787,6 +940,14 @@ export async function createReturn(
       .where(eq(returns.idempotencyKey, input.idempotencyKey))
       .limit(1);
     if (existing.length > 0) {
+      if (actor.role === 'seller' && actor.shopId && Number(existing[0].shopId) !== actor.shopId) {
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'CROSS_SHOP_ACCESS_DENIED',
+          error: 'Access denied: Return record belongs to another shop.',
+        };
+      }
       const [items, linkedRefunds] = await Promise.all([
         db.select().from(returnItems).where(eq(returnItems.returnId, existing[0].id)),
         db.select().from(refunds).where(eq(refunds.returnId, existing[0].id)),
@@ -846,6 +1007,7 @@ export async function createReturn(
     const lockedOrderRows = await tx
       .select({
         id: orders.id,
+        shopId: orders.shopId,
         orderNumber: orders.orderNumber,
         invoiceNumber: orders.invoiceNumber,
         customerId: orders.customerId,
@@ -865,15 +1027,56 @@ export async function createReturn(
     }
 
     const ord = lockedOrderRows[0];
+    const orderShopId = Number(ord.shopId);
 
-    if (actor.role === 'seller' && ord.sellerId !== actor.id) {
+    if (actor.role === 'seller') {
+      if (!actor.shopId || actor.shopId <= 0) {
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'SHOP_NOT_ASSIGNED',
+          error: 'No active shop is assigned to this shopkeeper account.',
+        };
+      }
+      if (orderShopId !== actor.shopId || (input.shopId && input.shopId !== actor.shopId)) {
+        await writeAuditLog(
+          {
+            shopId: actor.shopId,
+            userId: actor.id,
+            userRole: actor.role,
+            action: 'CROSS_SHOP_ACCESS_DENIED',
+            actionResult: 'denied',
+            entityType: 'order',
+            entityId: input.orderId,
+            newValues: {
+              recordShopId: orderShopId,
+              requestedShopId: input.shopId ?? null,
+              actorShopId: actor.shopId,
+            },
+            ipAddress: ipAddress || null,
+          },
+          tx
+        ).catch(() => {});
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'CROSS_SHOP_ACCESS_DENIED',
+          error: 'Access denied: Order belongs to another shop.',
+        };
+      }
+    } else if (
+      (input.shopId && orderShopId !== input.shopId) ||
+      (actor.shopId && orderShopId !== actor.shopId)
+    ) {
       return {
         ok: false as const,
         status: 403,
-        code: 'FORBIDDEN',
-        error: 'Forbidden: Sellers can only process returns for their own sales',
+        code: 'CROSS_SHOP_ACCESS_DENIED',
+        error: 'Access denied: Order belongs to another shop.',
       };
     }
+
+    await assertShopActiveForWrite(tx, orderShopId, actor);
 
     if (ord.orderStatus === 'cancelled') {
       return {
@@ -1022,6 +1225,7 @@ export async function createReturn(
       const [settingsRow] = await tx
         .select({ supportedRefundMethods: shopSettings.supportedRefundMethods })
         .from(shopSettings)
+        .where(eq(shopSettings.shopId, orderShopId))
         .limit(1);
       if (
         settingsRow?.supportedRefundMethods?.length &&
@@ -1183,7 +1387,13 @@ export async function createReturn(
     const recentSellerReturns = await tx
       .select({ id: returns.id })
       .from(returns)
-      .where(and(eq(returns.sellerId, actor.id), gte(returns.createdAt, oneHourAgo)));
+      .where(
+        and(
+          eq(returns.shopId, orderShopId),
+          eq(returns.sellerId, actor.id),
+          gte(returns.createdAt, oneHourAgo)
+        )
+      );
 
     const flagReasons: string[] = [];
     if (recentSellerReturns.length >= 3) {
@@ -1199,7 +1409,9 @@ export async function createReturn(
     }
 
     const now = new Date();
-    const returnNumber = await nextSequenceCode(tx, 'RET', 'returns', 'return_number');
+    const returnNumber = await nextSequenceCode(tx, 'RET', 'returns', 'return_number', {
+      shopId: orderShopId,
+    });
 
     const initialRefundAmountPaisa = input.initialRefund ? input.initialRefund.amountPkr : 0;
     const initialRefundStatus: RefundStatus =
@@ -1212,6 +1424,7 @@ export async function createReturn(
     const [returnRecord] = await tx
       .insert(returns)
       .values({
+        shopId: orderShopId,
         returnNumber,
         idempotencyKey: input.idempotencyKey || null,
         orderId: input.orderId,
@@ -1336,6 +1549,7 @@ export async function createReturn(
 
             const nextRunningQty = runningQty + slice.quantity;
             await tx.insert(inventoryMovements).values({
+              shopId: orderShopId,
               productId: line.orderItem.productId,
               batchId: slice.batchId,
               batchNumberSnapshot: slice.batchNumber,
@@ -1398,6 +1612,7 @@ export async function createReturn(
             const [createdRetBatch] = await tx
               .insert(inventoryBatches)
               .values({
+                shopId: orderShopId,
                 batchNumber: `LEGACY-RET-${returnNumber}`,
                 productId: line.orderItem.productId,
                 manufacturingDate: null,
@@ -1418,6 +1633,7 @@ export async function createReturn(
           }
 
           await tx.insert(inventoryMovements).values({
+            shopId: orderShopId,
             productId: line.orderItem.productId,
             batchId: targetBatchId,
             batchNumberSnapshot: targetBatchNumber,
@@ -1472,6 +1688,7 @@ export async function createReturn(
             });
 
             await tx.insert(inventoryMovements).values({
+              shopId: orderShopId,
               productId: line.orderItem.productId,
               batchId: slice.batchId,
               batchNumberSnapshot: slice.batchNumber,
@@ -1491,6 +1708,7 @@ export async function createReturn(
           }
         } else {
           await tx.insert(inventoryMovements).values({
+            shopId: orderShopId,
             productId: line.orderItem.productId,
             movementType,
             quantityChange: 0,
@@ -1550,6 +1768,7 @@ export async function createReturn(
     );
 
     await postReturnJournalInTx(tx, {
+      shopId: orderShopId,
       returnId: returnRecord.id,
       returnNumber,
       invoiceNumber: ord.invoiceNumber,
@@ -1568,10 +1787,13 @@ export async function createReturn(
       const refIdemKey =
         input.initialRefund.idempotencyKey ||
         (input.idempotencyKey ? `${input.idempotencyKey}-rfd` : null);
-      const refundNumber = await nextSequenceCode(tx, 'RFD', 'refunds', 'refund_number');
+      const refundNumber = await nextSequenceCode(tx, 'RFD', 'refunds', 'refund_number', {
+        shopId: orderShopId,
+      });
       const [refundRow] = await tx
         .insert(refunds)
         .values({
+          shopId: orderShopId,
           refundNumber,
           returnId: returnRecord.id,
           orderId: input.orderId,
@@ -1593,9 +1815,12 @@ export async function createReturn(
 
       const isStoreCredit = input.initialRefund.refundMethod === 'store_credit';
       const isAdjustment = input.initialRefund.refundMethod === 'balance_adjustment';
-      const payNum = await nextSequenceCode(tx, 'PAY', 'payments', 'payment_number');
+      const payNum = await nextSequenceCode(tx, 'PAY', 'payments', 'payment_number', {
+        shopId: orderShopId,
+      });
 
       await tx.insert(payments).values({
+        shopId: orderShopId,
         paymentNumber: payNum,
         referenceType: 'return',
         referenceId: returnRecord.id,
@@ -1636,6 +1861,7 @@ export async function createReturn(
       );
 
       await postRefundJournalInTx(tx, {
+        shopId: orderShopId,
         refundId: refundRow.id,
         refundNumber,
         returnNumber,
@@ -1686,12 +1912,14 @@ export async function createReturn(
 
     await writeAuditLog(
       {
+        shopId: orderShopId,
         userId: actor.id,
         userRole: actor.role,
         action: 'RETURN_CREATED',
         entityType: 'return',
         entityId: returnRecord.id,
         newValues: {
+          shopId: orderShopId,
           returnNumber,
           orderId: input.orderId,
           invoiceNumber: ord.invoiceNumber,
@@ -1717,12 +1945,14 @@ export async function createReturn(
 
     await writeAuditLog(
       {
+        shopId: orderShopId,
         userId: actor.id,
         userRole: actor.role,
         action: 'RETURN_INVENTORY_MOVED',
         entityType: 'return',
         entityId: returnRecord.id,
         newValues: {
+          shopId: orderShopId,
           returnNumber,
           movements: movementSummaries,
         },
@@ -1735,12 +1965,14 @@ export async function createReturn(
       const rfd = createdRefunds[0];
       await writeAuditLog(
         {
+          shopId: orderShopId,
           userId: actor.id,
           userRole: actor.role,
           action: 'REFUND_RECORDED',
           entityType: 'refund',
           entityId: rfd.id,
           newValues: {
+            shopId: orderShopId,
             refundNumber: rfd.refundNumber,
             returnId: returnRecord.id,
             returnNumber,
@@ -1777,6 +2009,7 @@ export async function createReturn(
       Array.isArray(txRes._productIds)
     ) {
       await triggerReturnCreatedNotificationSafe({
+        shopId: txRes.returnRecord.shopId,
         returnId: txRes.returnRecord.id,
         returnNumber: txRes.returnRecord.returnNumber,
         invoiceNumber: txRes.returnRecord.invoiceNumber,
@@ -1794,6 +2027,9 @@ export async function createReturn(
     }
     return txRes;
   } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
     if (err instanceof ReturnAbortError) {
       return err.payload;
     }
@@ -1809,6 +2045,9 @@ export async function listReturns(
     start?: string;
     end?: string;
     sellerId?: number;
+    shopId?: number | null;
+    shopIds?: number[] | null;
+    ownOnly?: boolean;
     reason?: string;
     refundStatus: 'all' | RefundStatus;
     flagged?: boolean;
@@ -1817,13 +2056,47 @@ export async function listReturns(
   }
 ) {
   const db = getRuntimeDb();
-  const { customers, orders, returns, users } = getRuntimeTables();
+  const { customers, orders, returns, shops, users } = getRuntimeTables();
   const conditions: SQL[] = [];
 
   if (actor.role === 'seller') {
-    conditions.push(eq(returns.sellerId, actor.id));
-  } else if (params.sellerId) {
-    conditions.push(eq(returns.sellerId, params.sellerId));
+    if (actor.shopId && params.shopId && params.shopId !== actor.shopId) {
+      await writeAuditLog({
+        shopId: actor.shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'return',
+        entityId: 'list',
+        newValues: { requestedShopId: params.shopId, actorShopId: actor.shopId },
+      }).catch(() => {});
+      throw new ShopAccessError(
+        403,
+        'CROSS_SHOP_ACCESS_DENIED',
+        'Access denied: Shopkeepers can only view returns for their assigned shop.'
+      );
+    }
+    const effShopId = actor.shopId ?? params.shopId ?? null;
+    if (effShopId) {
+      conditions.push(eq(returns.shopId, effShopId));
+      if (params.ownOnly) {
+        conditions.push(eq(returns.sellerId, actor.id));
+      } else if (params.sellerId) {
+        conditions.push(eq(returns.sellerId, params.sellerId));
+      }
+    } else {
+      conditions.push(eq(returns.sellerId, actor.id));
+    }
+  } else {
+    if (params.shopId && params.shopId > 0) {
+      conditions.push(eq(returns.shopId, params.shopId));
+    } else if (params.shopIds && params.shopIds.length > 0) {
+      conditions.push(inArray(returns.shopId, params.shopIds));
+    }
+    if (params.sellerId) {
+      conditions.push(eq(returns.sellerId, params.sellerId));
+    }
   }
 
   if (params.preset && params.preset !== 'all') {
@@ -1880,6 +2153,9 @@ export async function listReturns(
     db
       .select({
         id: returns.id,
+        shopId: returns.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         returnNumber: returns.returnNumber,
         orderId: returns.orderId,
         orderNumber: orders.orderNumber,
@@ -1902,6 +2178,7 @@ export async function listReturns(
         updatedAt: returns.updatedAt,
       })
       .from(returns)
+      .leftJoin(shops, eq(returns.shopId, shops.id))
       .innerJoin(orders, eq(returns.orderId, orders.id))
       .innerJoin(users, eq(returns.sellerId, users.id))
       .innerJoin(customers, eq(returns.customerId, customers.id))
@@ -1964,7 +2241,11 @@ export async function listReturns(
   };
 }
 
-export async function getReturnDetail(actor: ReturnActor, returnId: number) {
+export async function getReturnDetail(
+  actor: ReturnActor,
+  returnId: number,
+  shopId?: number | null
+) {
   const db = getRuntimeDb();
   const {
     customers,
@@ -1976,11 +2257,15 @@ export async function getReturnDetail(actor: ReturnActor, returnId: number) {
     returnBatchAllocations,
     returnItems,
     returns,
+    shops,
     users,
   } = getRuntimeTables();
   const rows = await db
     .select({
       id: returns.id,
+      shopId: returns.shopId,
+      shopCode: shops.code,
+      shopName: shops.name,
       returnNumber: returns.returnNumber,
       orderId: returns.orderId,
       orderNumber: orders.orderNumber,
@@ -2006,6 +2291,7 @@ export async function getReturnDetail(actor: ReturnActor, returnId: number) {
       orderReturnedAmountPaisa: orders.returnedAmountPaisa,
     })
     .from(returns)
+    .leftJoin(shops, eq(returns.shopId, shops.id))
     .innerJoin(orders, eq(returns.orderId, orders.id))
     .innerJoin(users, eq(returns.sellerId, users.id))
     .innerJoin(customers, eq(returns.customerId, customers.id))
@@ -2017,12 +2303,41 @@ export async function getReturnDetail(actor: ReturnActor, returnId: number) {
   }
 
   const ret = rows[0];
-  if (actor.role === 'seller' && ret.sellerId !== actor.id) {
+  if (actor.role === 'seller') {
+    const effShop = actor.shopId ?? shopId ?? null;
+    if (effShop) {
+      if (Number(ret.shopId) !== effShop) {
+        await writeAuditLog({
+          shopId: effShop,
+          userId: actor.id,
+          userRole: actor.role,
+          action: 'CROSS_SHOP_ACCESS_DENIED',
+          actionResult: 'denied',
+          entityType: 'return',
+          entityId: returnId,
+          newValues: { recordShopId: ret.shopId, actorShopId: effShop },
+        }).catch(() => {});
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'CROSS_SHOP_ACCESS_DENIED',
+          error: 'Access denied: Return record belongs to another shop.',
+        };
+      }
+    } else if (ret.sellerId !== actor.id) {
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'FORBIDDEN',
+        error: 'Forbidden: You can only view your own return records',
+      };
+    }
+  } else if (shopId && Number(ret.shopId) !== shopId) {
     return {
       ok: false as const,
       status: 403,
-      code: 'FORBIDDEN',
-      error: 'Forbidden: You can only view your own return records',
+      code: 'CROSS_SHOP_ACCESS_DENIED',
+      error: 'Access denied: Return record belongs to another shop.',
     };
   }
 
@@ -2143,12 +2458,17 @@ export async function getReturnDetail(actor: ReturnActor, returnId: number) {
   };
 }
 
-export async function listReturnRefunds(actor: ReturnActor, returnId: number) {
+export async function listReturnRefunds(
+  actor: ReturnActor,
+  returnId: number,
+  shopId?: number | null
+) {
   const db = getRuntimeDb();
   const { refunds, returns, users } = getRuntimeTables();
   const retRows = await db
     .select({
       id: returns.id,
+      shopId: returns.shopId,
       returnNumber: returns.returnNumber,
       sellerId: returns.sellerId,
       totalRefundPaisa: returns.totalRefundPaisa,
@@ -2164,12 +2484,41 @@ export async function listReturnRefunds(actor: ReturnActor, returnId: number) {
   }
 
   const ret = retRows[0];
-  if (actor.role === 'seller' && ret.sellerId !== actor.id) {
+  if (actor.role === 'seller') {
+    const effShop = actor.shopId ?? shopId ?? null;
+    if (effShop) {
+      if (Number(ret.shopId) !== effShop) {
+        await writeAuditLog({
+          shopId: effShop,
+          userId: actor.id,
+          userRole: actor.role,
+          action: 'CROSS_SHOP_ACCESS_DENIED',
+          actionResult: 'denied',
+          entityType: 'return',
+          entityId: returnId,
+          newValues: { recordShopId: ret.shopId, actorShopId: effShop },
+        }).catch(() => {});
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'CROSS_SHOP_ACCESS_DENIED',
+          error: 'Access denied: Return record belongs to another shop.',
+        };
+      }
+    } else if (ret.sellerId !== actor.id) {
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'FORBIDDEN',
+        error: 'Forbidden: You can only view refunds for your own returns',
+      };
+    }
+  } else if (shopId && Number(ret.shopId) !== shopId) {
     return {
       ok: false as const,
       status: 403,
-      code: 'FORBIDDEN',
-      error: 'Forbidden: You can only view refunds for your own returns',
+      code: 'CROSS_SHOP_ACCESS_DENIED',
+      error: 'Access denied: Return record belongs to another shop.',
     };
   }
 
@@ -2251,7 +2600,8 @@ export async function recordReturnRefund(
 
   const amountPaisa = input.amountPkr;
 
-  return runInRuntimeTransaction(async (tx) => {
+  try {
+    return await runInRuntimeTransaction(async (tx) => {
     if (input.idempotencyKey) {
       const existingInTx = await tx
         .select()
@@ -2286,6 +2636,7 @@ export async function recordReturnRefund(
     const lockedReturnRows = await tx
       .select({
         id: returns.id,
+        shopId: returns.shopId,
         returnNumber: returns.returnNumber,
         orderId: returns.orderId,
         invoiceNumber: returns.invoiceNumber,
@@ -2304,15 +2655,49 @@ export async function recordReturnRefund(
     }
 
     const ret = lockedReturnRows[0];
+    const returnShopId = Number(ret.shopId);
 
-    if (actor.role === 'seller' && ret.sellerId !== actor.id) {
+    if (actor.role === 'seller') {
+      if (!actor.shopId || actor.shopId <= 0) {
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'SHOP_NOT_ASSIGNED',
+          error: 'No active shop is assigned to this shopkeeper account.',
+        };
+      }
+      if (returnShopId !== actor.shopId) {
+        await writeAuditLog(
+          {
+            shopId: actor.shopId,
+            userId: actor.id,
+            userRole: actor.role,
+            action: 'CROSS_SHOP_ACCESS_DENIED',
+            actionResult: 'denied',
+            entityType: 'return',
+            entityId: returnId,
+            newValues: { recordShopId: returnShopId, actorShopId: actor.shopId },
+            ipAddress: ipAddress || null,
+          },
+          tx
+        ).catch(() => {});
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'CROSS_SHOP_ACCESS_DENIED',
+          error: 'Access denied: Return record belongs to another shop.',
+        };
+      }
+    } else if (actor.shopId && returnShopId !== actor.shopId) {
       return {
         ok: false as const,
         status: 403,
-        code: 'FORBIDDEN',
-        error: 'Forbidden: Sellers can only process refunds for their own return records',
+        code: 'CROSS_SHOP_ACCESS_DENIED',
+        error: 'Access denied: Return record belongs to another shop.',
       };
     }
+
+    await assertShopActiveForWrite(tx, returnShopId, actor);
 
     const totalReturnValuePaisa = Number(ret.totalRefundPaisa);
     const alreadyRefundedPaisa = Number(ret.refundedAmountPaisa);
@@ -2341,6 +2726,7 @@ export async function recordReturnRefund(
     const [settingsRow] = await tx
       .select({ supportedRefundMethods: shopSettings.supportedRefundMethods })
       .from(shopSettings)
+      .where(eq(shopSettings.shopId, returnShopId))
       .limit(1);
     if (
       settingsRow?.supportedRefundMethods?.length &&
@@ -2368,11 +2754,14 @@ export async function recordReturnRefund(
     const ord = lockedOrderRows[0];
 
     const now = new Date();
-    const refundNumber = await nextSequenceCode(tx, 'RFD', 'refunds', 'refund_number');
+    const refundNumber = await nextSequenceCode(tx, 'RFD', 'refunds', 'refund_number', {
+      shopId: returnShopId,
+    });
 
     const [createdRefund] = await tx
       .insert(refunds)
       .values({
+        shopId: returnShopId,
         refundNumber,
         returnId: ret.id,
         orderId: ret.orderId,
@@ -2417,9 +2806,12 @@ export async function recordReturnRefund(
 
     const isStoreCredit = input.refundMethod === 'store_credit';
     const isAdjustment = input.refundMethod === 'balance_adjustment';
-    const payNum = await nextSequenceCode(tx, 'PAY', 'payments', 'payment_number');
+    const payNum = await nextSequenceCode(tx, 'PAY', 'payments', 'payment_number', {
+      shopId: returnShopId,
+    });
 
     await tx.insert(payments).values({
+      shopId: returnShopId,
       paymentNumber: payNum,
       referenceType: 'return',
       referenceId: ret.id,
@@ -2484,6 +2876,7 @@ export async function recordReturnRefund(
     });
 
     await postRefundJournalInTx(tx, {
+      shopId: returnShopId,
       refundId: createdRefund.id,
       refundNumber,
       returnNumber: ret.returnNumber,
@@ -2502,12 +2895,14 @@ export async function recordReturnRefund(
 
     await writeAuditLog(
       {
+        shopId: returnShopId,
         userId: actor.id,
         userRole: actor.role,
         action: 'REFUND_RECORDED',
         entityType: 'refund',
         entityId: createdRefund.id,
         newValues: {
+          shopId: returnShopId,
           refundNumber,
           returnId: ret.id,
           returnNumber: ret.returnNumber,
@@ -2526,6 +2921,7 @@ export async function recordReturnRefund(
     if (ret.refundStatus !== nextRefundStatus) {
       await writeAuditLog(
         {
+          shopId: returnShopId,
           userId: actor.id,
           userRole: actor.role,
           action: 'REFUND_STATUS_UPDATED',
@@ -2536,6 +2932,7 @@ export async function recordReturnRefund(
             refundedAmountPaisa: alreadyRefundedPaisa,
           },
           newValues: {
+            shopId: returnShopId,
             refundStatus: nextRefundStatus,
             refundedAmountPaisa: newRefundedTotal,
           },
@@ -2556,4 +2953,10 @@ export async function recordReturnRefund(
       deduplicated: false,
     };
   });
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
+    }
+    throw err;
+  }
 }

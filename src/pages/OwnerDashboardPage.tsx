@@ -8,10 +8,12 @@ import {
   Plus,
   RotateCcw,
   ShoppingCart,
+  Store,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import { useAuth } from '../context/AuthContext.tsx';
+import { useShopScope } from '../context/ShopScopeContext.tsx';
 import { DashboardSkeleton } from '../components/Loaders.tsx';
 import {
   FinancialTrendChart,
@@ -93,6 +95,27 @@ interface SummaryResponse {
     categories: Array<{ id: number; name: string }>;
     paymentMethods: string[];
   };
+  shopComparison?: Array<{
+    shopId: number;
+    shopCode: string;
+    shopName: string;
+    city: string | null;
+    area: string | null;
+    status: 'active' | 'inactive' | 'archived';
+    orderCount: number;
+    grossSalesPaisa: number;
+    returnsPaisa: number;
+    netSalesPaisa: number;
+    paymentsReceivedPaisa: number;
+    operatingExpensesPaisa: number;
+    retainedCogsPaisa: number;
+    estimatedGrossProfitPaisa: number;
+    estimatedOperatingNetPaisa: number;
+    averageOrderValuePaisa: number;
+    grossMarginPercent: number | null;
+    lowStockCount: number;
+    outOfStockCount: number;
+  }>;
 }
 
 interface SalesTrendsResponse {
@@ -218,6 +241,7 @@ export const OwnerDashboardPage: React.FC<{ onNavigate: (path: string) => void }
   onNavigate,
 }) => {
   const { settings, loading: authLoading } = useAuth();
+  const { isAllShopsMode, selectedShop, setSelectedShopId, shops } = useShopScope();
   const presetTouchedRef = useRef(false);
   const requestSeqRef = useRef(0);
   const [presetInitialized, setPresetInitialized] = useState<boolean>(() => !authLoading);
@@ -639,15 +663,15 @@ export const OwnerDashboardPage: React.FC<{ onNavigate: (path: string) => void }
 
         <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-5 gap-2.5 pt-2 border-t border-slate-100">
           <select
-            aria-label="Filter by Seller"
+            aria-label="Filter by Shopkeeper"
             value={sellerId}
             onChange={(e) => setSellerId(e.target.value)}
             className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-blue-600 focus:outline-none"
           >
-            <option value="">All Staff / Sellers</option>
+            <option value="">All Staff / Shopkeepers</option>
             {summary.filterOptions.sellers.map((s) => (
               <option key={s.id} value={s.id}>
-                {s.fullName} ({s.role})
+                {s.fullName} ({s.role === 'owner' ? 'Owner' : 'Shopkeeper'})
               </option>
             ))}
           </select>
@@ -703,6 +727,64 @@ export const OwnerDashboardPage: React.FC<{ onNavigate: (path: string) => void }
           )}
         </div>
       </div>
+
+      {/* Multi-Shop Portfolio Overview Strip (Visible in All Shops Combined mode) */}
+      {isAllShopsMode && shops.length > 0 && (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div
+            onClick={() => onNavigate('/owner/shops')}
+            className="rounded-xl border border-slate-200 bg-white p-3.5 cursor-pointer hover:border-blue-300 transition-colors"
+          >
+            <div className="text-xs font-medium text-slate-500 flex items-center justify-between">
+              <span>Total Registered Shops</span>
+              <Store className="h-3.5 w-3.5 text-blue-700" />
+            </div>
+            <div className="mt-1 font-mono text-xl font-semibold text-slate-900 tabular-nums">
+              {shops.length}
+            </div>
+            <div className="text-[11px] text-slate-500">All multi-shop branches</div>
+          </div>
+
+          <div
+            onClick={() => onNavigate('/owner/shops')}
+            className="rounded-xl border border-slate-200 bg-white p-3.5 cursor-pointer hover:border-blue-300 transition-colors"
+          >
+            <div className="text-xs font-medium text-slate-500">Active Shops</div>
+            <div className="mt-1 font-mono text-xl font-semibold text-emerald-700 tabular-nums">
+              {shops.filter((s) => s.status === 'active').length}
+            </div>
+            <div className="text-[11px] text-slate-500">Live &amp; accepting transactions</div>
+          </div>
+
+          <div
+            onClick={() => onNavigate('/owner/shops')}
+            className="rounded-xl border border-slate-200 bg-white p-3.5 cursor-pointer hover:border-blue-300 transition-colors"
+          >
+            <div className="text-xs font-medium text-slate-500">Inactive &amp; Archived Shops</div>
+            <div className="mt-1 font-mono text-xl font-semibold text-amber-700 tabular-nums">
+              {shops.filter((s) => s.status !== 'active').length}
+            </div>
+            <div className="text-[11px] text-slate-500 font-mono">
+              {shops.filter((s) => s.status === 'inactive').length} inactive ·{' '}
+              {shops.filter((s) => s.status === 'archived').length} archived
+            </div>
+          </div>
+
+          <div
+            onClick={() => onNavigate('/owner/purchases')}
+            className="rounded-xl border border-slate-200 bg-white p-3.5 cursor-pointer hover:border-blue-300 transition-colors"
+          >
+            <div className="text-xs font-medium text-slate-500 flex items-center justify-between">
+              <span>Combined Purchases (Period)</span>
+              <ArrowUpRight className="h-3.5 w-3.5 text-slate-400" />
+            </div>
+            <div className="mt-1 font-mono text-xl font-semibold text-blue-700 tabular-nums">
+              {formatPKR(profitSummary?.statement.inventoryPurchasedAssetPaisa ?? 0)}
+            </div>
+            <div className="text-[11px] text-slate-500">Inventory acquisitions across shops</div>
+          </div>
+        </div>
+      )}
 
       {/* Live Alerts & Notifications Panel */}
       <div className="rounded-xl border border-slate-200 bg-white p-4">
@@ -1141,12 +1223,143 @@ export const OwnerDashboardPage: React.FC<{ onNavigate: (path: string) => void }
         </div>
       )}
 
-      {/* Seller Performance Comparison Table */}
+      {/* Branch Performance Comparison (Visible in All Shops Combined mode) */}
+      {isAllShopsMode && (summary.shopComparison?.length ?? 0) > 0 && (
+        <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-4 border-b border-slate-200">
+            <div className="flex items-center gap-2">
+              <Store className="h-4 w-4 text-blue-700" />
+              <div>
+                <h2 className="font-display text-sm font-semibold text-slate-900">
+                  Branch Performance Comparison
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Side-by-side revenue, profit, expenses, and stock health across all shops for{' '}
+                  {summary.range.label}. Click a branch row to scope the workspace.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('/owner/shops')}
+              className="text-xs font-medium text-blue-700 hover:underline whitespace-nowrap"
+            >
+              Manage Shops
+            </button>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm text-left">
+              <thead className="bg-slate-50 text-xs font-medium text-slate-500 border-b border-slate-200">
+                <tr>
+                  <th className="px-5 py-3">Branch</th>
+                  <th className="px-4 py-3">Status</th>
+                  <th className="px-4 py-3 text-right">Orders</th>
+                  <th className="px-4 py-3 text-right">Net Sales</th>
+                  <th className="px-4 py-3 text-right">Collected</th>
+                  <th className="px-4 py-3 text-right">Gross Profit</th>
+                  <th className="px-4 py-3 text-right">Expenses</th>
+                  <th className="px-4 py-3 text-right">Est. Net</th>
+                  <th className="px-5 py-3 text-right">Stock Alerts</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {summary.shopComparison!.map((row) => (
+                  <tr
+                    key={row.shopId}
+                    onClick={() => setSelectedShopId(row.shopId)}
+                    className="hover:bg-slate-50/80 cursor-pointer"
+                  >
+                    <td className="px-5 py-3">
+                      <div className="font-medium text-blue-700">
+                        {row.shopCode} · {row.shopName}
+                      </div>
+                      {(row.city || row.area) && (
+                        <div className="text-[11px] text-slate-500">
+                          {[row.area, row.city].filter(Boolean).join(', ')}
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-xs">
+                      <span
+                        className={`font-medium capitalize ${
+                          row.status === 'active'
+                            ? 'text-emerald-700'
+                            : row.status === 'inactive'
+                            ? 'text-amber-700'
+                            : 'text-slate-500'
+                        }`}
+                      >
+                        {row.status}
+                      </span>
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono tabular-nums">{row.orderCount}</td>
+                    <td className="px-4 py-3 text-right font-mono font-semibold tabular-nums text-slate-900">
+                      {formatPKR(row.netSalesPaisa)}
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono tabular-nums text-emerald-700">
+                      {formatPKR(row.paymentsReceivedPaisa)}
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-800">
+                      {formatPKR(row.estimatedGrossProfitPaisa)}
+                      {row.grossMarginPercent !== null ? (
+                        <span className="text-[11px] text-slate-400"> ({row.grossMarginPercent}%)</span>
+                      ) : null}
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-600">
+                      {formatPKR(row.operatingExpensesPaisa)}
+                    </td>
+                    <td
+                      className={`px-4 py-3 text-right font-mono font-semibold tabular-nums ${
+                        row.estimatedOperatingNetPaisa >= 0 ? 'text-blue-700' : 'text-rose-700'
+                      }`}
+                    >
+                      {formatPKR(row.estimatedOperatingNetPaisa)}
+                    </td>
+                    <td className="px-5 py-3 text-right font-mono text-xs tabular-nums">
+                      <span className={row.outOfStockCount > 0 ? 'text-rose-700 font-semibold' : 'text-slate-500'}>
+                        {row.outOfStockCount} out
+                      </span>
+                      {' · '}
+                      <span className={row.lowStockCount > 0 ? 'text-amber-700 font-semibold' : 'text-slate-500'}>
+                        {row.lowStockCount} low
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {!isAllShopsMode && selectedShop && (
+        <div className="rounded-lg border border-blue-200 bg-blue-50/70 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-blue-950">
+          <div className="flex items-center gap-2">
+            <Store className="h-4 w-4 text-blue-700 shrink-0" />
+            <span>
+              Viewing branch analytics for{' '}
+              <strong>
+                {selectedShop.code} · {selectedShop.name}
+              </strong>
+              {selectedShop.city ? ` (${selectedShop.city})` : ''}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSelectedShopId('all')}
+            className="font-medium text-blue-700 hover:underline"
+          >
+            Switch to All Shops Combined
+          </button>
+        </div>
+      )}
+
+      {/* Shopkeeper Performance Comparison Table */}
       <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-4 border-b border-slate-200">
           <div>
             <h2 className="font-display text-sm font-semibold text-slate-900">
-              Seller Performance Comparison
+              Shopkeeper Performance Comparison
             </h2>
             <p className="text-xs text-slate-500">
               {sellerPerf?.attributionNote}
@@ -1157,7 +1370,7 @@ export const OwnerDashboardPage: React.FC<{ onNavigate: (path: string) => void }
             onClick={() => onNavigate('/owner/analytics/sellers')}
             className="text-xs font-medium text-blue-700 hover:underline"
           >
-            Deep Seller Analytics
+            Deep Shopkeeper Analytics
           </button>
         </div>
         <div className="overflow-x-auto">
@@ -1168,7 +1381,7 @@ export const OwnerDashboardPage: React.FC<{ onNavigate: (path: string) => void }
                 <th className="px-4 py-3 text-right">Orders</th>
                 <th className="px-4 py-3 text-right">Units</th>
                 <th className="px-4 py-3 text-right">Gross Sales</th>
-                <th className="px-4 py-3 text-right">Orig. Seller Returns</th>
+                <th className="px-4 py-3 text-right">Orig. Shopkeeper Returns</th>
                 <th className="px-4 py-3 text-right">Net Sales</th>
                 <th className="px-4 py-3 text-right">AOV</th>
                 <th className="px-4 py-3 text-right">Counter Processed</th>
@@ -1185,7 +1398,7 @@ export const OwnerDashboardPage: React.FC<{ onNavigate: (path: string) => void }
                   <td className="px-5 py-3">
                     <div className="font-medium text-blue-700">{s.fullName}</div>
                     <div className="text-[11px] text-slate-500 font-mono">
-                      @{s.username} · <span className="capitalize">{s.role}</span>
+                      @{s.username} · {s.role === 'owner' ? 'Owner' : 'Shopkeeper'}
                       {!s.isActive ? ' · Deactivated' : ''}
                     </div>
                   </td>

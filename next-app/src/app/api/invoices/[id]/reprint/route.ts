@@ -9,6 +9,7 @@ import {
   jsonOk,
   parseJsonWithSchema,
   parsePositiveIntId,
+  resolveRouteShopScope,
 } from '../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -30,6 +31,9 @@ export async function POST(
       });
     }
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
+    const shopId = scope.mode === 'single' ? scope.shopId : null;
+
     const parsed = await parseJsonWithSchema(req, reprintInvoiceSchema, {
       allowEmpty: true,
       fallbackMessage: 'Invalid reprint options',
@@ -39,13 +43,14 @@ export async function POST(
     if (!parsed.ok) return parsed.response;
 
     const result = await recordInvoiceReprint(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
+      { id: auth.auth.user.id, role: auth.auth.user.role, shopId },
       invoiceId,
       parsed.data,
-      getClientIp(req) ?? undefined
+      getClientIp(req) ?? undefined,
+      shopId
     );
     if (!result.ok) {
-      return apiError(result.status, 'REPRINT_ERROR', result.error, 'legacy', {
+      return apiError(result.status, result.code ?? 'REPRINT_ERROR', result.error, 'legacy', {
         omitCodeInLegacy: true,
       });
     }

@@ -10,6 +10,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
+import { useAuth } from '../context/AuthContext.tsx';
 import {
   formatDateKarachi,
   formatDateTimeKarachi,
@@ -17,6 +18,7 @@ import {
   makeIdempotencyKey,
 } from '../lib/format.ts';
 import { DetailPageSkeleton } from '../components/Loaders.tsx';
+import { OwnerPasswordConfirmModal } from '../components/OwnerPasswordConfirmModal.tsx';
 import {
   PURCHASE_PAYMENT_METHODS,
   PURCHASE_PAYMENT_METHOD_LABELS,
@@ -90,6 +92,10 @@ export const PurchaseDetailPage: React.FC<{
   purchaseId: number;
   onNavigate: (path: string) => void;
 }> = ({ purchaseId, onNavigate }) => {
+  const { user } = useAuth();
+  const isOwner = user?.role === 'owner';
+  const base = isOwner ? '/owner' : '/seller';
+
   const [data, setData] = useState<PurchaseDetailResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -112,7 +118,7 @@ export const PurchaseDetailPage: React.FC<{
   // Cancel modal state
   const [cancelModalOpen, setCancelModalOpen] = useState(false);
   const [cancelReason, setCancelReason] = useState('');
-  const [cancelling, setCancelling] = useState(false);
+  const [confirmCancelAuthOpen, setConfirmCancelAuthOpen] = useState(false);
 
   // Payment entry form state
   const [entryType, setEntryType] = useState<'payment' | 'reversal' | 'adjustment'>('payment');
@@ -234,27 +240,29 @@ export const PurchaseDetailPage: React.FC<{
     }
   };
 
-  const handleCancel = async (e: React.FormEvent) => {
+  const handleCancel = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!data || cancelling) return;
-    setCancelling(true);
-    setError(null);
-    try {
-      await apiFetch(`/api/purchases/${purchaseId}/cancel`, {
-        method: 'POST',
-        body: JSON.stringify({
-          reason: cancelReason.trim() || 'Cancelled by owner',
-        }),
-      });
-      setCancelModalOpen(false);
-      setSuccessMsg('Draft purchase cancelled. No inventory balances were modified.');
-      await loadDetail();
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to cancel draft purchase');
-      setCancelModalOpen(false);
-    } finally {
-      setCancelling(false);
+    if (!data) return;
+    if (!cancelReason.trim()) {
+      setError('Enter a cancellation reason.');
+      return;
     }
+    setCancelModalOpen(false);
+    setConfirmCancelAuthOpen(true);
+  };
+
+  const executeAuthorizedCancel = async (confirmationToken: string) => {
+    setError(null);
+    await apiFetch(`/api/purchases/${purchaseId}/cancel`, {
+      method: 'POST',
+      headers: { 'X-Owner-Action-Token': confirmationToken },
+      body: JSON.stringify({
+        reason: cancelReason.trim() || 'Cancelled by owner',
+      }),
+    });
+    setCancelReason('');
+    setSuccessMsg('Draft purchase cancelled. No inventory balances were modified.');
+    await loadDetail();
   };
 
   const handleRecordPayment = async (e: React.FormEvent) => {
@@ -309,7 +317,7 @@ export const PurchaseDetailPage: React.FC<{
       <div className="space-y-4">
         <button
           type="button"
-          onClick={() => onNavigate('/owner/purchases')}
+          onClick={() => onNavigate(`${base}/purchases`)}
           className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-slate-900"
         >
           <ArrowLeft className="h-4 w-4" />
@@ -333,7 +341,7 @@ export const PurchaseDetailPage: React.FC<{
         <div className="flex items-center gap-3">
           <button
             type="button"
-            onClick={() => onNavigate('/owner/purchases')}
+            onClick={() => onNavigate(`${base}/purchases`)}
             className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-slate-900"
           >
             <ArrowLeft className="h-4 w-4" />
@@ -371,20 +379,22 @@ export const PurchaseDetailPage: React.FC<{
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => onNavigate(`/owner/purchases/${purchase.id}/edit`)}
+              onClick={() => onNavigate(`${base}/purchases/${purchase.id}/edit`)}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
             >
               <Edit2 className="h-3.5 w-3.5" />
               Edit Draft
             </button>
-            <button
-              type="button"
-              onClick={() => setCancelModalOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs font-medium text-rose-700 hover:bg-rose-100"
-            >
-              <Ban className="h-3.5 w-3.5" />
-              Cancel Draft
-            </button>
+            {isOwner && (
+              <button
+                type="button"
+                onClick={() => setCancelModalOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs font-medium text-rose-700 hover:bg-rose-100"
+              >
+                <Ban className="h-3.5 w-3.5" />
+                Cancel Draft
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -577,7 +587,7 @@ export const PurchaseDetailPage: React.FC<{
                   <td className="px-5 py-3">
                     <button
                       type="button"
-                      onClick={() => onNavigate(`/owner/products/${item.productId}`)}
+                      onClick={() => onNavigate(`${base}/products/${item.productId}`)}
                       className="font-medium text-slate-900 hover:text-blue-700 text-left"
                     >
                       {item.productName}
@@ -1050,15 +1060,27 @@ export const PurchaseDetailPage: React.FC<{
               </button>
               <button
                 type="submit"
-                disabled={cancelling}
-                className="rounded-lg bg-rose-700 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-800 disabled:opacity-60"
+                className="rounded-lg bg-rose-700 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-800"
               >
-                {cancelling ? 'Cancelling...' : 'Confirm Cancellation'}
+                Continue to Password Verification
               </button>
             </div>
           </form>
         </div>
       )}
+
+      <OwnerPasswordConfirmModal
+        open={confirmCancelAuthOpen}
+        title={`Authorize Cancel Draft ${purchase.purchaseNumber}`}
+        description="Cancelling this draft purchase marks it void permanently without changing inventory."
+        actionLabel="Cancel Draft Purchase"
+        danger
+        actionType="void"
+        entityType="purchase"
+        entityId={purchaseId}
+        onConfirm={executeAuthorizedCancel}
+        onClose={() => setConfirmCancelAuthOpen(false)}
+      />
     </div>
   );
 };

@@ -12,6 +12,8 @@ import {
   X,
 } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
+import { useAuth } from '../context/AuthContext.tsx';
+import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
 import { formatDateKarachi, formatPKR } from '../lib/format.ts';
 import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
@@ -61,6 +63,11 @@ interface CustomersResponse {
 export const CustomersPage: React.FC<{ onNavigate: (path: string) => void }> = ({
   onNavigate,
 }) => {
+  const { user } = useAuth();
+  const isOwner = user?.role === 'owner';
+  const base = isOwner ? '/owner' : '/seller';
+  const { overrideShopId, setOverrideShopId, shopHeaders, needsSelection } = useTargetWriteShop();
+
   const [customers, setCustomers] = useState<CustomerRow[]>([]);
   const [allMergeCandidates, setAllMergeCandidates] = useState<CustomerRow[]>([]);
   const [cities, setCities] = useState<string[]>([]);
@@ -175,6 +182,10 @@ export const CustomersPage: React.FC<{ onNavigate: (path: string) => void }> = (
   const handleSaveCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
     if (savingForm) return;
+    if (!editing && needsSelection) {
+      setError('Please select a target branch before adding a customer.');
+      return;
+    }
     setSavingForm(true);
     setError(null);
     try {
@@ -194,12 +205,14 @@ export const CustomersPage: React.FC<{ onNavigate: (path: string) => void }> = (
       if (editing) {
         await apiFetch(`/api/customers/${editing.id}`, {
           method: 'PATCH',
+          headers: shopHeaders,
           body: JSON.stringify(payload),
         });
         setToast(`Updated customer "${editing.isWalkIn ? editing.name : formName.trim()}".`);
       } else {
         await apiFetch('/api/customers', {
           method: 'POST',
+          headers: shopHeaders,
           body: JSON.stringify(payload),
         });
         setToast(`Added customer "${formName.trim()}".`);
@@ -315,33 +328,39 @@ export const CustomersPage: React.FC<{ onNavigate: (path: string) => void }> = (
             ))}
           </div>
 
-          <button
-            type="button"
-            onClick={() => onNavigate('/owner/customers/reports')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-          >
-            <BarChart3 className="h-3.5 w-3.5 text-blue-700" />
-            Customer Insights &amp; Reports
-          </button>
+          {isOwner && (
+            <button
+              type="button"
+              onClick={() => onNavigate('/owner/customers/reports')}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <BarChart3 className="h-3.5 w-3.5 text-blue-700" />
+              Customer Insights &amp; Reports
+            </button>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => apiDownload(exportUrl('customers'), 'velacore-customers.csv')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
-          >
-            <Download className="h-3.5 w-3.5" />
-            Export CSV
-          </button>
-          <button
-            type="button"
-            onClick={openMergeModal}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
-          >
-            <GitMerge className="h-3.5 w-3.5 text-slate-600" />
-            Merge Duplicates
-          </button>
+          {isOwner && (
+            <>
+              <button
+                type="button"
+                onClick={() => apiDownload(exportUrl('customers'), 'velacore-customers.csv')}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Export CSV
+              </button>
+              <button
+                type="button"
+                onClick={openMergeModal}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                <GitMerge className="h-3.5 w-3.5 text-slate-600" />
+                Merge Duplicates
+              </button>
+            </>
+          )}
           <button
             type="button"
             onClick={openCreateModal}
@@ -484,7 +503,7 @@ export const CustomersPage: React.FC<{ onNavigate: (path: string) => void }> = (
                 customers.map((c) => (
                   <tr
                     key={c.id}
-                    onClick={() => onNavigate(`/owner/customers/${c.id}`)}
+                    onClick={() => onNavigate(`${base}/customers/${c.id}`)}
                     className="hover:bg-slate-50 cursor-pointer"
                   >
                     <td className="px-4 py-3 font-mono text-xs text-slate-600 whitespace-nowrap">
@@ -563,7 +582,7 @@ export const CustomersPage: React.FC<{ onNavigate: (path: string) => void }> = (
                           <Pencil className="h-3 w-3" />
                           Edit
                         </button>
-                        {!c.isWalkIn && !c.mergedIntoCustomerId && (
+                        {isOwner && !c.isWalkIn && !c.mergedIntoCustomerId && (
                           <button
                             type="button"
                             onClick={() =>
@@ -647,6 +666,15 @@ export const CustomersPage: React.FC<{ onNavigate: (path: string) => void }> = (
                 <X className="h-4 w-4" />
               </button>
             </div>
+
+            {!editing && (
+              <TargetShopBanner
+                compact
+                label="Customer Branch"
+                overrideShopId={overrideShopId}
+                setOverrideShopId={setOverrideShopId}
+              />
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>

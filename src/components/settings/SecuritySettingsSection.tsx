@@ -89,7 +89,7 @@ export const SecuritySettingsSection: React.FC<SecuritySettingsSectionProps> = (
       });
       setActionMsg(
         res.revokedCount > 0
-          ? `Revoked ${res.revokedCount} other active session(s) across Owner and Seller devices.`
+          ? `Revoked ${res.revokedCount} other active session(s) across Owner and Shopkeeper devices.`
           : 'No other active sessions were open.'
       );
       await loadSecurity();
@@ -143,7 +143,7 @@ export const SecuritySettingsSection: React.FC<SecuritySettingsSectionProps> = (
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
             >
               <ExternalLink className="h-3.5 w-3.5" />
-              Manage Sellers &amp; Resets
+              Manage Shopkeepers &amp; Resets
             </button>
           </div>
         </div>

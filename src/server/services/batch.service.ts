@@ -28,6 +28,7 @@ import {
   triggerInventoryAdjustmentNotificationSafe,
   triggerProductStockEvaluationsSafe,
 } from './notification-triggers.service.ts';
+import { assertShopActiveForWrite, ShopAccessError } from './shop-scope.service.ts';
 
 type TxExecutor = RuntimeDb;
 
@@ -54,6 +55,7 @@ export async function ensureLegacyStockBatches(force = false): Promise<number> {
 
     const missingRows = await executeRawRows<{
       product_id: number;
+      shop_id: number;
       sku: string;
       qty: number;
       wac_paisa: number | string;
@@ -61,6 +63,7 @@ export async function ensureLegacyStockBatches(force = false): Promise<number> {
       db,
       sql`
       SELECT p.id AS product_id,
+             p.shop_id AS shop_id,
              p.sku,
              CAST(COALESCE(ib.quantity_on_hand, p.current_qty) AS INTEGER) AS qty,
              CAST(COALESCE(ib.weighted_average_cost_paisa, p.purchase_price_paisa) AS INTEGER) AS wac_paisa
@@ -83,7 +86,8 @@ export async function ensureLegacyStockBatches(force = false): Promise<number> {
       for (const row of missingRows) {
         const pid = Number(row.product_id);
         const qty = Number(row.qty);
-        if (qty <= 0) continue;
+        const shopId = Number(row.shop_id);
+        if (qty <= 0 || !Number.isInteger(shopId) || shopId <= 0) continue;
 
         const existing = await tx
           .select({ id: inventoryBatches.id })
@@ -93,6 +97,7 @@ export async function ensureLegacyStockBatches(force = false): Promise<number> {
         if (existing.length > 0) continue;
 
         await tx.insert(inventoryBatches).values({
+          shopId,
           batchNumber: `LEGACY-${row.sku}`,
           productId: pid,
           manufacturingDate: null,
@@ -139,7 +144,11 @@ export interface ProductStockBreakdown {
 export async function getProductStockBreakdownMap(
   executor: RuntimeDb = getRuntimeDb(),
   productIds?: number[],
-  options?: { skipEnsureLegacy?: boolean }
+  options?: {
+    skipEnsureLegacy?: boolean;
+    shopId?: number | null;
+    shopIds?: number[] | null;
+  }
 ): Promise<Map<number, ProductStockBreakdown>> {
   if (!options?.skipEnsureLegacy) {
     await ensureLegacyStockBatches();
@@ -150,10 +159,18 @@ export async function getProductStockBreakdownMap(
     return new Map();
   }
 
+  const filterClauses: SQL[] = [];
+  if (productIds && productIds.length > 0) {
+    filterClauses.push(sql`${sqlInIntList(sql`b.product_id`, productIds)}`);
+  }
+  if (options?.shopId && options.shopId > 0) {
+    filterClauses.push(sql`b.shop_id = ${options.shopId}`);
+  } else if (options?.shopIds && options.shopIds.length > 0) {
+    filterClauses.push(sql`${sqlInIntList(sql`b.shop_id`, options.shopIds)}`);
+  }
+
   const filterSql =
-    productIds && productIds.length > 0
-      ? sql`WHERE ${sqlInIntList(sql`b.product_id`, productIds)}`
-      : sql``;
+    filterClauses.length > 0 ? sql`WHERE ${sql.join(filterClauses, sql` AND `)}` : sql``;
 
   const rows = await executeRawRows<{
     product_id: number;
@@ -244,6 +261,21 @@ export function sanitizeBatchForRole<
   return safe;
 }
 
+export function sanitizeMovementForRole<
+  T extends {
+    unitCostSnapshotPaisa?: number | null;
+    totalCostPaisa?: number | null;
+  },
+>(movement: T, role: string) {
+  if (role === 'owner') return movement;
+  const {
+    unitCostSnapshotPaisa: _unitCost,
+    totalCostPaisa: _totalCost,
+    ...safe
+  } = movement;
+  return safe;
+}
+
 export async function listBatches(params: {
   q?: string;
   productId?: number;
@@ -254,9 +286,12 @@ export async function listBatches(params: {
   page: number;
   pageSize: number;
   role: 'owner' | 'seller';
+  shopId?: number | null;
+  shopIds?: number[] | null;
+  posOnly?: boolean;
 }) {
   const db = getRuntimeDb();
-  const { categories, inventoryBatches, products, stockPurchases, suppliers } = getRuntimeTables();
+  const { categories, inventoryBatches, products, shops, stockPurchases, suppliers } = getRuntimeTables();
 
   await ensureLegacyStockBatches();
   const todayYmd = todayKarachiYmd();
@@ -266,11 +301,16 @@ export async function listBatches(params: {
   const plus90 = shiftKarachiDays(todayYmd, 90);
 
   const conditions: SQL[] = [];
+  if (params.shopId && params.shopId > 0) {
+    conditions.push(eq(inventoryBatches.shopId, params.shopId));
+  } else if (params.shopIds && params.shopIds.length > 0) {
+    conditions.push(inArray(inventoryBatches.shopId, params.shopIds));
+  }
   if (params.productId) conditions.push(eq(inventoryBatches.productId, params.productId));
   if (params.categoryId) conditions.push(eq(products.categoryId, params.categoryId));
   if (params.supplierId) conditions.push(eq(inventoryBatches.supplierId, params.supplierId));
 
-  if (params.role !== 'owner') {
+  if (params.posOnly) {
     conditions.push(eq(inventoryBatches.status, 'active'));
     conditions.push(sql`${inventoryBatches.remainingQuantity} > 0`);
     conditions.push(
@@ -346,6 +386,9 @@ export async function listBatches(params: {
     db
       .select({
         id: inventoryBatches.id,
+        shopId: inventoryBatches.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         batchNumber: inventoryBatches.batchNumber,
         productId: inventoryBatches.productId,
         productName: products.name,
@@ -379,6 +422,7 @@ export async function listBatches(params: {
         createdAt: inventoryBatches.createdAt,
       })
       .from(inventoryBatches)
+      .leftJoin(shops, eq(inventoryBatches.shopId, shops.id))
       .innerJoin(products, eq(inventoryBatches.productId, products.id))
       .leftJoin(categories, eq(products.categoryId, categories.id))
       .leftJoin(stockPurchases, eq(inventoryBatches.purchaseId, stockPurchases.id))
@@ -407,15 +451,15 @@ export async function listBatches(params: {
       const remainingCostValuePaisa = Number(
         BigInt(Math.max(0, r.remainingQuantity)) * BigInt(Math.max(0, r.unitCostSnapshotPaisa))
       );
-      return sanitizeBatchForRole(
-        {
-          ...r,
-          effectiveStatus,
-          daysUntilExpiry,
-          remainingCostValuePaisa,
-        },
-        params.role
-      );
+      const fullRow = {
+        ...r,
+        effectiveStatus,
+        daysUntilExpiry,
+        remainingCostValuePaisa,
+      };
+      return params.posOnly || params.role !== 'owner'
+        ? sanitizeBatchForRole(fullRow, 'seller')
+        : fullRow;
     }),
     pagination: {
       total,
@@ -426,13 +470,19 @@ export async function listBatches(params: {
   };
 }
 
-export async function getBatchDetail(batchId: number, role: 'owner' | 'seller') {
+export async function getBatchDetail(
+  batchId: number,
+  role: 'owner' | 'seller',
+  shopId?: number | null,
+  actor?: { id: number; role: string; ipAddress?: string | null }
+) {
   const db = getRuntimeDb();
   const {
     categories,
     inventoryBatches,
     inventoryMovements,
     products,
+    shops,
     stockPurchases,
     suppliers,
     users,
@@ -444,6 +494,9 @@ export async function getBatchDetail(batchId: number, role: 'owner' | 'seller') 
   const rows = await db
     .select({
       id: inventoryBatches.id,
+      shopId: inventoryBatches.shopId,
+      shopCode: shops.code,
+      shopName: shops.name,
       batchNumber: inventoryBatches.batchNumber,
       productId: inventoryBatches.productId,
       productName: products.name,
@@ -474,6 +527,7 @@ export async function getBatchDetail(batchId: number, role: 'owner' | 'seller') 
       createdAt: inventoryBatches.createdAt,
     })
     .from(inventoryBatches)
+    .leftJoin(shops, eq(inventoryBatches.shopId, shops.id))
     .innerJoin(products, eq(inventoryBatches.productId, products.id))
     .leftJoin(categories, eq(products.categoryId, categories.id))
     .leftJoin(stockPurchases, eq(inventoryBatches.purchaseId, stockPurchases.id))
@@ -483,8 +537,30 @@ export async function getBatchDetail(batchId: number, role: 'owner' | 'seller') 
 
   if (rows.length === 0) return null;
   const r = rows[0];
+
+  if (shopId && Number(r.shopId) !== shopId) {
+    if (actor?.role === 'seller') {
+      await writeAuditLog({
+        shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'CROSS_SHOP_ACCESS_DENIED',
+        actionResult: 'denied',
+        entityType: 'inventory_batch',
+        entityId: batchId,
+        newValues: { requestedId: batchId, recordShopId: r.shopId, actorShopId: shopId },
+        ipAddress: actor.ipAddress ?? null,
+      }).catch(() => {});
+    }
+    throw new ShopAccessError(
+      403,
+      'CROSS_SHOP_ACCESS_DENIED',
+      'Access denied: Batch belongs to another shop.'
+    );
+  }
+
   const effectiveStatus = getEffectiveBatchStatus(r.status, r.remainingQuantity, r.expiryDate, todayYmd);
-  if (role !== 'owner' && effectiveStatus !== 'active') {
+  if (role !== 'owner' && !shopId && effectiveStatus !== 'active') {
     return null;
   }
 
@@ -493,53 +569,80 @@ export async function getBatchDetail(batchId: number, role: 'owner' | 'seller') 
     BigInt(Math.max(0, r.remainingQuantity)) * BigInt(Math.max(0, r.unitCostSnapshotPaisa))
   );
 
-  const movements =
-    role === 'owner'
-      ? await db
-          .select({
-            id: inventoryMovements.id,
-            movementType: inventoryMovements.movementType,
-            quantityChange: inventoryMovements.quantityChange,
-            previousQty: inventoryMovements.previousQty,
-            newQty: inventoryMovements.newQty,
-            reason: inventoryMovements.reason,
-            notes: inventoryMovements.notes,
-            userName: users.fullName,
-            createdAt: inventoryMovements.createdAt,
-          })
-          .from(inventoryMovements)
-          .leftJoin(users, eq(inventoryMovements.userId, users.id))
-          .where(eq(inventoryMovements.batchId, batchId))
-          .orderBy(desc(inventoryMovements.createdAt), desc(inventoryMovements.id))
-          .limit(100)
-      : [];
+  const movements = await db
+    .select({
+      id: inventoryMovements.id,
+      movementType: inventoryMovements.movementType,
+      quantityChange: inventoryMovements.quantityChange,
+      previousQty: inventoryMovements.previousQty,
+      newQty: inventoryMovements.newQty,
+      reason: inventoryMovements.reason,
+      notes: inventoryMovements.notes,
+      userName: users.fullName,
+      createdAt: inventoryMovements.createdAt,
+    })
+    .from(inventoryMovements)
+    .leftJoin(users, eq(inventoryMovements.userId, users.id))
+    .where(eq(inventoryMovements.batchId, batchId))
+    .orderBy(desc(inventoryMovements.createdAt), desc(inventoryMovements.id))
+    .limit(100);
+
+  const fullBatch = {
+    ...r,
+    effectiveStatus,
+    daysUntilExpiry,
+    remainingCostValuePaisa,
+  };
 
   return {
-    batch: sanitizeBatchForRole(
-      {
-        ...r,
-        effectiveStatus,
-        daysUntilExpiry,
-        remainingCostValuePaisa,
-      },
-      role
-    ),
+    batch: role === 'owner' ? fullBatch : sanitizeBatchForRole(fullBatch, 'seller'),
     movements,
   };
 }
 
 export async function getActiveSaleableBatchesForProduct(
   productId: number,
-  role: 'owner' | 'seller'
+  role: 'owner' | 'seller',
+  shopId?: number | null,
+  actor?: { id: number; role: string; ipAddress?: string | null }
 ) {
   const db = getRuntimeDb();
-  const { inventoryBatches } = getRuntimeTables();
+  const { inventoryBatches, products } = getRuntimeTables();
+
+  if (shopId) {
+    const [prod] = await db
+      .select({ id: products.id, shopId: products.shopId })
+      .from(products)
+      .where(eq(products.id, productId))
+      .limit(1);
+    if (prod && Number(prod.shopId) !== shopId) {
+      if (actor?.role === 'seller') {
+        await writeAuditLog({
+          shopId,
+          userId: actor.id,
+          userRole: actor.role,
+          action: 'CROSS_SHOP_ACCESS_DENIED',
+          actionResult: 'denied',
+          entityType: 'product',
+          entityId: productId,
+          newValues: { requestedId: productId, recordShopId: prod.shopId, actorShopId: shopId },
+          ipAddress: actor.ipAddress ?? null,
+        }).catch(() => {});
+      }
+      throw new ShopAccessError(
+        403,
+        'CROSS_SHOP_ACCESS_DENIED',
+        'Access denied: Product belongs to another shop.'
+      );
+    }
+  }
 
   await ensureLegacyStockBatches();
   const todayYmd = todayKarachiYmd();
   const rows = await db
     .select({
       id: inventoryBatches.id,
+      shopId: inventoryBatches.shopId,
       batchNumber: inventoryBatches.batchNumber,
       manufacturingDate: inventoryBatches.manufacturingDate,
       expiryDate: inventoryBatches.expiryDate,
@@ -567,6 +670,7 @@ export async function getActiveSaleableBatchesForProduct(
     const daysUntilExpiry = b.expiryDate ? diffKarachiDays(todayYmd, b.expiryDate) : null;
     const base = {
       id: b.id,
+      shopId: b.shopId,
       batchNumber: b.batchNumber,
       manufacturingDate: b.manufacturingDate,
       expiryDate: b.expiryDate,
@@ -779,7 +883,7 @@ export async function allocateSaleBatchesFefoInTx(
 }
 
 export async function quarantineBatch(
-  actor: { id: number; role: string },
+  actor: { id: number; role: string; shopId?: number | null },
   batchId: number,
   input: {
     quantity?: number;
@@ -799,20 +903,59 @@ export async function quarantineBatch(
       .where(eq(inventoryMovements.idempotencyKey, input.idempotencyKey))
       .limit(1);
     if (dup.length > 0) {
-      return { ok: true as const, status: 200 as const, deduplicated: true, movement: dup[0] };
+      if (actor.shopId && Number(dup[0].shopId) !== actor.shopId) {
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'CROSS_SHOP_ACCESS_DENIED',
+          error: 'Access denied: Batch belongs to another shop.',
+        };
+      }
+      return {
+        ok: true as const,
+        status: 200 as const,
+        deduplicated: true,
+        movement: sanitizeMovementForRole(dup[0], actor.role),
+      };
     }
   }
 
-  const txRes = await runInRuntimeTransaction(async (tx) => {
-    const batchRows = await tx
-      .select()
-      .from(inventoryBatches)
-      .where(eq(inventoryBatches.id, batchId))
-      .limit(1);
-    if (batchRows.length === 0) {
-      return { ok: false as const, status: 404, code: 'BATCH_NOT_FOUND', error: 'Batch not found' };
-    }
-    const raw = batchRows[0];
+  try {
+    const txRes = await runInRuntimeTransaction(async (tx) => {
+      const batchRows = await tx
+        .select()
+        .from(inventoryBatches)
+        .where(eq(inventoryBatches.id, batchId))
+        .limit(1);
+      if (batchRows.length === 0) {
+        return { ok: false as const, status: 404, code: 'BATCH_NOT_FOUND', error: 'Batch not found' };
+      }
+      const raw = batchRows[0];
+      const recordShopId = Number(raw.shopId);
+
+      if (actor.shopId && recordShopId !== actor.shopId) {
+        if (actor.role === 'seller') {
+          await writeAuditLog({
+            shopId: actor.shopId,
+            userId: actor.id,
+            userRole: actor.role,
+            action: 'CROSS_SHOP_ACCESS_DENIED',
+            actionResult: 'denied',
+            entityType: 'inventory_batch',
+            entityId: batchId,
+            newValues: { recordShopId, actorShopId: actor.shopId },
+            ipAddress,
+          }).catch(() => {});
+        }
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'CROSS_SHOP_ACCESS_DENIED',
+          error: 'Access denied: Batch belongs to another shop.',
+        };
+      }
+
+      await assertShopActiveForWrite(tx, recordShopId, actor);
 
     const remainingQty = Number(raw.remainingQuantity);
     if (remainingQty <= 0 || raw.status === 'depleted' || raw.status === 'written_off') {
@@ -882,6 +1025,7 @@ export async function quarantineBatch(
       const [child] = await tx
         .insert(inventoryBatches)
         .values({
+          shopId: recordShopId,
           batchNumber: quarantinedBatchNumber,
           productId: Number(raw.productId),
           purchaseId: raw.purchaseId ? Number(raw.purchaseId) : null,
@@ -910,6 +1054,7 @@ export async function quarantineBatch(
     const [movement] = await tx
       .insert(inventoryMovements)
       .values({
+        shopId: recordShopId,
         productId: Number(raw.productId),
         batchId: quarantinedBatchId,
         batchNumberSnapshot: quarantinedBatchNumber,
@@ -930,6 +1075,7 @@ export async function quarantineBatch(
 
     await writeAuditLog(
       {
+        shopId: recordShopId,
         userId: actor.id,
         userRole: actor.role,
         action: 'BATCH_QUARANTINED',
@@ -937,6 +1083,7 @@ export async function quarantineBatch(
         entityId: quarantinedBatchId,
         previousValues: { batchId: Number(raw.id), status: raw.status, remainingQuantity: remainingQty },
         newValues: {
+          shopId: recordShopId,
           quarantinedBatchId,
           batchNumber: quarantinedBatchNumber,
           quarantinedQuantity: qty,
@@ -953,7 +1100,7 @@ export async function quarantineBatch(
       batchId: quarantinedBatchId,
       batchNumber: quarantinedBatchNumber,
       quarantinedQuantity: qty,
-      movement,
+      movement: sanitizeMovementForRole(movement, actor.role),
       deduplicated: false,
       _productId: Number(raw.productId),
     };
@@ -966,10 +1113,16 @@ export async function quarantineBatch(
     return clean;
   }
   return txRes;
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.status, code: err.code, error: err.message };
+    }
+    throw err;
+  }
 }
 
 export async function releaseBatchFromQuarantine(
-  actor: { id: number; role: string },
+  actor: { id: number; role: string; shopId?: number | null },
   batchId: number,
   input: {
     quantity?: number;
@@ -989,22 +1142,61 @@ export async function releaseBatchFromQuarantine(
       .where(eq(inventoryMovements.idempotencyKey, input.idempotencyKey))
       .limit(1);
     if (dup.length > 0) {
-      return { ok: true as const, status: 200 as const, deduplicated: true, movement: dup[0] };
+      if (actor.shopId && Number(dup[0].shopId) !== actor.shopId) {
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'CROSS_SHOP_ACCESS_DENIED',
+          error: 'Access denied: Batch belongs to another shop.',
+        };
+      }
+      return {
+        ok: true as const,
+        status: 200 as const,
+        deduplicated: true,
+        movement: sanitizeMovementForRole(dup[0], actor.role),
+      };
     }
   }
 
   const todayYmd = todayKarachiYmd();
 
-  const txRes = await runInRuntimeTransaction(async (tx) => {
-    const batchRows = await tx
-      .select()
-      .from(inventoryBatches)
-      .where(eq(inventoryBatches.id, batchId))
-      .limit(1);
-    if (batchRows.length === 0) {
-      return { ok: false as const, status: 404, code: 'BATCH_NOT_FOUND', error: 'Batch not found' };
-    }
-    const raw = batchRows[0];
+  try {
+    const txRes = await runInRuntimeTransaction(async (tx) => {
+      const batchRows = await tx
+        .select()
+        .from(inventoryBatches)
+        .where(eq(inventoryBatches.id, batchId))
+        .limit(1);
+      if (batchRows.length === 0) {
+        return { ok: false as const, status: 404, code: 'BATCH_NOT_FOUND', error: 'Batch not found' };
+      }
+      const raw = batchRows[0];
+      const recordShopId = Number(raw.shopId);
+
+      if (actor.shopId && recordShopId !== actor.shopId) {
+        if (actor.role === 'seller') {
+          await writeAuditLog({
+            shopId: actor.shopId,
+            userId: actor.id,
+            userRole: actor.role,
+            action: 'CROSS_SHOP_ACCESS_DENIED',
+            actionResult: 'denied',
+            entityType: 'inventory_batch',
+            entityId: batchId,
+            newValues: { recordShopId, actorShopId: actor.shopId },
+            ipAddress,
+          }).catch(() => {});
+        }
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'CROSS_SHOP_ACCESS_DENIED',
+          error: 'Access denied: Batch belongs to another shop.',
+        };
+      }
+
+      await assertShopActiveForWrite(tx, recordShopId, actor);
 
     if (raw.status !== 'quarantined') {
       return {
@@ -1068,6 +1260,7 @@ export async function releaseBatchFromQuarantine(
       const [released] = await tx
         .insert(inventoryBatches)
         .values({
+          shopId: recordShopId,
           batchNumber: releasedBatchNumber,
           productId: Number(raw.productId),
           purchaseId: raw.purchaseId ? Number(raw.purchaseId) : null,
@@ -1093,6 +1286,7 @@ export async function releaseBatchFromQuarantine(
     const [movement] = await tx
       .insert(inventoryMovements)
       .values({
+        shopId: recordShopId,
         productId: Number(raw.productId),
         batchId: releasedBatchId,
         batchNumberSnapshot: releasedBatchNumber,
@@ -1113,6 +1307,7 @@ export async function releaseBatchFromQuarantine(
 
     await writeAuditLog(
       {
+        shopId: recordShopId,
         userId: actor.id,
         userRole: actor.role,
         action: 'BATCH_RELEASED_FROM_QUARANTINE',
@@ -1120,6 +1315,7 @@ export async function releaseBatchFromQuarantine(
         entityId: releasedBatchId,
         previousValues: { batchId: Number(raw.id), status: 'quarantined', remainingQuantity: remainingQty },
         newValues: {
+          shopId: recordShopId,
           releasedBatchId,
           batchNumber: releasedBatchNumber,
           releasedQuantity: qty,
@@ -1136,7 +1332,7 @@ export async function releaseBatchFromQuarantine(
       batchId: releasedBatchId,
       batchNumber: releasedBatchNumber,
       releasedQuantity: qty,
-      movement,
+      movement: sanitizeMovementForRole(movement, actor.role),
       deduplicated: false,
       _productId: Number(raw.productId),
     };
@@ -1149,10 +1345,16 @@ export async function releaseBatchFromQuarantine(
     return clean;
   }
   return txRes;
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.status, code: err.code, error: err.message };
+    }
+    throw err;
+  }
 }
 
 export async function writeOffBatch(
-  actor: { id: number; role: string },
+  actor: { id: number; role: string; shopId?: number | null },
   batchId: number,
   input: {
     writeOffType: 'expired' | 'damaged' | 'lost';
@@ -1173,39 +1375,92 @@ export async function writeOffBatch(
       .where(eq(inventoryMovements.idempotencyKey, input.idempotencyKey))
       .limit(1);
     if (dup.length > 0) {
-      return { ok: true as const, status: 200 as const, deduplicated: true, movement: dup[0] };
+      if (actor.shopId && Number(dup[0].shopId) !== actor.shopId) {
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'CROSS_SHOP_ACCESS_DENIED',
+          error: 'Access denied: Batch belongs to another shop.',
+        };
+      }
+      return {
+        ok: true as const,
+        status: 200 as const,
+        deduplicated: true,
+        movement: sanitizeMovementForRole(dup[0], actor.role),
+      };
     }
   }
 
-  const txRes = await runInRuntimeTransaction(async (tx) => {
-    if (input.idempotencyKey) {
-      const dupTx = await tx
-        .select()
-        .from(inventoryMovements)
-        .where(eq(inventoryMovements.idempotencyKey, input.idempotencyKey))
-        .limit(1);
-      if (dupTx.length > 0) {
-        return { ok: true as const, status: 200 as const, deduplicated: true, movement: dupTx[0] };
+  try {
+    const txRes = await runInRuntimeTransaction(async (tx) => {
+      if (input.idempotencyKey) {
+        const dupTx = await tx
+          .select()
+          .from(inventoryMovements)
+          .where(eq(inventoryMovements.idempotencyKey, input.idempotencyKey))
+          .limit(1);
+        if (dupTx.length > 0) {
+          if (actor.shopId && Number(dupTx[0].shopId) !== actor.shopId) {
+            return {
+              ok: false as const,
+              status: 403,
+              code: 'CROSS_SHOP_ACCESS_DENIED',
+              error: 'Access denied: Batch belongs to another shop.',
+            };
+          }
+          return {
+            ok: true as const,
+            status: 200 as const,
+            deduplicated: true,
+            movement: sanitizeMovementForRole(dupTx[0], actor.role),
+          };
+        }
       }
-    }
 
-    const batchRows = await tx
-      .select({
-        id: inventoryBatches.id,
-        batchNumber: inventoryBatches.batchNumber,
-        productId: inventoryBatches.productId,
-        remainingQuantity: inventoryBatches.remainingQuantity,
-        writtenOffQty: inventoryBatches.writtenOffQty,
-        unitCostSnapshotPaisa: inventoryBatches.unitCostSnapshotPaisa,
-        status: inventoryBatches.status,
-      })
-      .from(inventoryBatches)
-      .where(eq(inventoryBatches.id, batchId))
-      .limit(1);
-    if (batchRows.length === 0) {
-      return { ok: false as const, status: 404, code: 'BATCH_NOT_FOUND', error: 'Batch not found' };
-    }
-    const raw = batchRows[0];
+      const batchRows = await tx
+        .select({
+          id: inventoryBatches.id,
+          shopId: inventoryBatches.shopId,
+          batchNumber: inventoryBatches.batchNumber,
+          productId: inventoryBatches.productId,
+          remainingQuantity: inventoryBatches.remainingQuantity,
+          writtenOffQty: inventoryBatches.writtenOffQty,
+          unitCostSnapshotPaisa: inventoryBatches.unitCostSnapshotPaisa,
+          status: inventoryBatches.status,
+        })
+        .from(inventoryBatches)
+        .where(eq(inventoryBatches.id, batchId))
+        .limit(1);
+      if (batchRows.length === 0) {
+        return { ok: false as const, status: 404, code: 'BATCH_NOT_FOUND', error: 'Batch not found' };
+      }
+      const raw = batchRows[0];
+      const recordShopId = Number(raw.shopId);
+
+      if (actor.shopId && recordShopId !== actor.shopId) {
+        if (actor.role === 'seller') {
+          await writeAuditLog({
+            shopId: actor.shopId,
+            userId: actor.id,
+            userRole: actor.role,
+            action: 'CROSS_SHOP_ACCESS_DENIED',
+            actionResult: 'denied',
+            entityType: 'inventory_batch',
+            entityId: batchId,
+            newValues: { recordShopId, actorShopId: actor.shopId },
+            ipAddress,
+          }).catch(() => {});
+        }
+        return {
+          ok: false as const,
+          status: 403,
+          code: 'CROSS_SHOP_ACCESS_DENIED',
+          error: 'Access denied: Batch belongs to another shop.',
+        };
+      }
+
+      await assertShopActiveForWrite(tx, recordShopId, actor);
 
     const remainingQty = Number(raw.remainingQuantity);
     if (raw.status === 'written_off' || raw.status === 'depleted' || remainingQty <= 0) {
@@ -1278,6 +1533,7 @@ export async function writeOffBatch(
     const [movement] = await tx
       .insert(inventoryMovements)
       .values({
+        shopId: recordShopId,
         productId: Number(raw.productId),
         batchId: Number(raw.id),
         batchNumberSnapshot: raw.batchNumber,
@@ -1297,6 +1553,7 @@ export async function writeOffBatch(
       .returning();
 
     await postInventoryAdjustmentJournalInTx(tx, {
+      shopId: recordShopId,
       movementId: movement.id,
       productName: locked.product.name,
       sku: locked.product.sku,
@@ -1310,6 +1567,7 @@ export async function writeOffBatch(
 
     await writeAuditLog(
       {
+        shopId: recordShopId,
         userId: actor.id,
         userRole: actor.role,
         action: 'BATCH_WRITTEN_OFF',
@@ -1322,6 +1580,7 @@ export async function writeOffBatch(
           status: raw.status,
         },
         newValues: {
+          shopId: recordShopId,
           writeOffType: input.writeOffType,
           writtenOffQty: qty,
           batchRemainingQty: nextBatchRemaining,
@@ -1369,14 +1628,31 @@ export async function writeOffBatch(
       reason: input.reason.trim(),
       batchNumber: txRes._batchNumber ?? null,
     });
-    const { _productId: _p, _productName: _pn, _sku: _s, _batchNumber: _bn, ...clean } = txRes;
+    const {
+      _productId: _p,
+      _productName: _pn,
+      _sku: _s,
+      _batchNumber: _bn,
+      totalCostPaisa: rawTotalCostPaisa,
+      movement: rawMovement,
+      ...rest
+    } = txRes;
     void _p;
     void _pn;
     void _s;
     void _bn;
-    return clean;
+    const sanitizedMovement = sanitizeMovementForRole(rawMovement, actor.role);
+    return actor.role === 'owner'
+      ? { ...rest, movement: sanitizedMovement, totalCostPaisa: rawTotalCostPaisa }
+      : { ...rest, movement: sanitizedMovement };
   }
   return txRes;
+  } catch (err) {
+    if (err instanceof ShopAccessError) {
+      return { ok: false as const, status: err.status, code: err.code, error: err.message };
+    }
+    throw err;
+  }
 }
 
 export async function getExpirySummaryAndList(params: {
@@ -1387,7 +1663,11 @@ export async function getExpirySummaryAndList(params: {
   status: string;
   page: number;
   pageSize: number;
+  role?: 'owner' | 'seller';
+  shopId?: number | null;
+  shopIds?: number[] | null;
 }) {
+  const isOwner = params.role === 'owner';
   const db = getRuntimeDb();
   await ensureLegacyStockBatches();
   const todayYmd = todayKarachiYmd();
@@ -1395,6 +1675,14 @@ export async function getExpirySummaryAndList(params: {
   const plus30 = shiftKarachiDays(todayYmd, 30);
   const plus60 = shiftKarachiDays(todayYmd, 60);
   const plus90 = shiftKarachiDays(todayYmd, 90);
+
+  const shopId = params.shopId && params.shopId > 0 ? params.shopId : null;
+  const shopIds = params.shopIds && params.shopIds.length > 0 ? params.shopIds : null;
+  const shopFilterSql = shopId
+    ? sql`AND b.shop_id = ${shopId}`
+    : shopIds
+    ? sql`AND ${sqlInIntList(sql`b.shop_id`, shopIds)}`
+    : sql``;
 
   const summaryRows = await executeRawRows<Record<string, number | string>>(
     db,
@@ -1422,6 +1710,7 @@ export async function getExpirySummaryAndList(params: {
       FROM inventory_batches b
       INNER JOIN products p ON p.id = b.product_id
       WHERE p.status = 'active'
+      ${shopFilterSql}
     `
   );
 
@@ -1435,27 +1724,35 @@ export async function getExpirySummaryAndList(params: {
     expiryWindow: params.window,
     page: params.page,
     pageSize: params.pageSize,
-    role: 'owner',
+    role: isOwner ? 'owner' : 'seller',
+    shopId,
+    shopIds,
   });
+
+  const baseSummary = {
+    expiredBatches: Number(sr.expired_batches || 0),
+    expiredUnits: Number(sr.expired_units || 0),
+    within7DaysBatches: Number(sr.exp7_batches || 0),
+    within7DaysUnits: Number(sr.exp7_units || 0),
+    within30DaysBatches: Number(sr.exp30_batches || 0),
+    within30DaysUnits: Number(sr.exp30_units || 0),
+    within60DaysBatches: Number(sr.exp60_batches || 0),
+    within60DaysUnits: Number(sr.exp60_units || 0),
+    within90DaysBatches: Number(sr.exp90_batches || 0),
+    within90DaysUnits: Number(sr.exp90_units || 0),
+    missingExpiryBatches: Number(sr.missing_expiry_batches || 0),
+  };
 
   return {
     todayYmd,
-    summary: {
-      expiredBatches: Number(sr.expired_batches || 0),
-      expiredUnits: Number(sr.expired_units || 0),
-      expiredCostPaisa: Number(sr.expired_cost_paisa || 0),
-      within7DaysBatches: Number(sr.exp7_batches || 0),
-      within7DaysUnits: Number(sr.exp7_units || 0),
-      within7DaysCostPaisa: Number(sr.exp7_cost_paisa || 0),
-      within30DaysBatches: Number(sr.exp30_batches || 0),
-      within30DaysUnits: Number(sr.exp30_units || 0),
-      within30DaysCostPaisa: Number(sr.exp30_cost_paisa || 0),
-      within60DaysBatches: Number(sr.exp60_batches || 0),
-      within60DaysUnits: Number(sr.exp60_units || 0),
-      within90DaysBatches: Number(sr.exp90_batches || 0),
-      within90DaysUnits: Number(sr.exp90_units || 0),
-      missingExpiryBatches: Number(sr.missing_expiry_batches || 0),
-    },
+    summary: isOwner
+      ? {
+          ...baseSummary,
+          expiredCostPaisa: Number(sr.expired_cost_paisa || 0),
+          within7DaysCostPaisa: Number(sr.exp7_cost_paisa || 0),
+          within30DaysCostPaisa: Number(sr.exp30_cost_paisa || 0),
+        }
+      : baseSummary,
     items: batchList.batches,
     pagination: batchList.pagination,
   };
@@ -1466,13 +1763,22 @@ export async function getReorderSuggestions(params: {
   categoryId?: number;
   supplierId?: number;
   urgency: 'all' | 'out_of_stock' | 'low_stock' | 'below_target';
+  shopId?: number | null;
+  shopIds?: number[] | null;
+  role?: 'owner' | 'seller';
 }) {
   const db = getRuntimeDb();
-  const { categories, inventoryBalances, products, suppliers } = getRuntimeTables();
+  const { categories, inventoryBalances, products, shops, suppliers } = getRuntimeTables();
+  const includeCostFields = params.role === 'owner';
 
   await ensureLegacyStockBatches();
 
+  const shopId = params.shopId && params.shopId > 0 ? params.shopId : null;
+  const shopIds = params.shopIds && params.shopIds.length > 0 ? params.shopIds : null;
+
   const conditions: SQL[] = [eq(products.status, 'active')];
+  if (shopId) conditions.push(eq(products.shopId, shopId));
+  else if (shopIds) conditions.push(inArray(products.shopId, shopIds));
   if (params.categoryId) conditions.push(eq(products.categoryId, params.categoryId));
   if (params.supplierId) conditions.push(eq(products.preferredSupplierId, params.supplierId));
   if (params.q && params.q.trim()) {
@@ -1486,10 +1792,19 @@ export async function getReorderSuggestions(params: {
     );
   }
 
+  const purchaseShopFilterSql = shopId
+    ? sql`AND sp.shop_id = ${shopId}`
+    : shopIds
+    ? sql`AND ${sqlInIntList(sql`sp.shop_id`, shopIds)}`
+    : sql``;
+
   const [prodRows, breakdownMap, lastPurchaseRows] = await Promise.all([
     db
       .select({
         id: products.id,
+        shopId: products.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         sku: products.sku,
         name: products.name,
         brand: products.brand,
@@ -1508,12 +1823,13 @@ export async function getReorderSuggestions(params: {
         wacPaisa: inventoryBalances.weightedAverageCostPaisa,
       })
       .from(products)
+      .leftJoin(shops, eq(products.shopId, shops.id))
       .leftJoin(categories, eq(products.categoryId, categories.id))
       .leftJoin(suppliers, eq(products.preferredSupplierId, suppliers.id))
       .leftJoin(inventoryBalances, eq(products.id, inventoryBalances.productId))
       .where(and(...conditions))
       .orderBy(asc(products.name)),
-    getProductStockBreakdownMap(),
+    getProductStockBreakdownMap(db, undefined, { shopId, shopIds }),
     executeRawRows<{
       product_id: number;
       last_purchase_price_paisa: number | string;
@@ -1548,6 +1864,7 @@ export async function getReorderSuggestions(params: {
           FROM stock_purchase_items spi
           INNER JOIN stock_purchases sp ON sp.id = spi.purchase_id
           WHERE sp.purchase_status = 'received'
+          ${purchaseShopFilterSql}
         ) ranked
         WHERE rn = 1
       `
@@ -1623,6 +1940,9 @@ export async function getReorderSuggestions(params: {
 
     suggestions.push({
       productId: p.id,
+      shopId: p.shopId,
+      shopCode: p.shopCode,
+      shopName: p.shopName,
       sku: p.sku,
       name: p.name,
       brand: p.brand,
@@ -1641,10 +1961,14 @@ export async function getReorderSuggestions(params: {
       preferredSupplierId: p.preferredSupplierId ?? lastPur?.lastSupplierId ?? null,
       preferredSupplierName: p.preferredSupplierName ?? lastPur?.lastSupplierName ?? null,
       preferredSupplierPhone: p.preferredSupplierPhone ?? null,
-      lastPurchasePricePaisa: lastPur?.lastPurchasePricePaisa ?? null,
-      lastPurchaseNumber: lastPur?.lastPurchaseNumber ?? null,
-      referenceUnitCostPaisa,
-      estimatedLineCostPaisa,
+      ...(includeCostFields
+        ? {
+            lastPurchasePricePaisa: lastPur?.lastPurchasePricePaisa ?? null,
+            lastPurchaseNumber: lastPur?.lastPurchaseNumber ?? null,
+            referenceUnitCostPaisa,
+            estimatedLineCostPaisa,
+          }
+        : {}),
       sellingPricePaisa: p.sellingPricePaisa,
     });
   }
@@ -1656,19 +1980,25 @@ export async function getReorderSuggestions(params: {
       lowStockCount,
       belowTargetCount,
       totalSuggestedUnits,
-      estimatedOrderCostPaisa: Number(estimatedOrderCostBigInt),
+      ...(includeCostFields
+        ? { estimatedOrderCostPaisa: Number(estimatedOrderCostBigInt) }
+        : {}),
     },
     suggestions,
   };
 }
 
-export async function getBatchAndInventoryReports() {
+export async function getBatchAndInventoryReports(params?: {
+  shopId?: number | null;
+  shopIds?: number[] | null;
+}) {
   const db = getRuntimeDb();
   const {
     inventoryBatches,
     products,
     returnItems,
     returns,
+    shops,
     stockCounts,
     stockPurchaseBatchAllocations,
     stockPurchaseItems,
@@ -1679,14 +2009,60 @@ export async function getBatchAndInventoryReports() {
 
   await ensureLegacyStockBatches();
   const todayYmd = todayKarachiYmd();
+  const shopId = params?.shopId && params.shopId > 0 ? params.shopId : null;
+  const shopIds = params?.shopIds && params.shopIds.length > 0 ? params.shopIds : null;
+
+  const batchShopCond: SQL | undefined = shopId
+    ? eq(inventoryBatches.shopId, shopId)
+    : shopIds
+    ? inArray(inventoryBatches.shopId, shopIds)
+    : undefined;
+  const returnsShopCond: SQL | undefined = shopId
+    ? eq(returns.shopId, shopId)
+    : shopIds
+    ? inArray(returns.shopId, shopIds)
+    : undefined;
+  const countsShopCond: SQL | undefined = shopId
+    ? eq(stockCounts.shopId, shopId)
+    : shopIds
+    ? inArray(stockCounts.shopId, shopIds)
+    : undefined;
+  const purchasesShopCond: SQL | undefined = shopId
+    ? eq(stockPurchases.shopId, shopId)
+    : shopIds
+    ? inArray(stockPurchases.shopId, shopIds)
+    : undefined;
+
+  const nonSaleableBaseCond = or(
+    inArray(inventoryBatches.status, ['quarantined', 'expired', 'written_off']),
+    sql`(${inventoryBatches.status} = 'active' AND ${inventoryBatches.remainingQuantity} > 0 AND ${inventoryBatches.expiryDate} IS NOT NULL AND ${inventoryBatches.expiryDate} < ${todayYmd})`
+  )!;
 
   const [stockByBatch, expiryReport, nonSaleableBatches, damagedExpiredReturns, recentCounts, batchPurchases] =
     await Promise.all([
-      listBatches({ status: 'non_depleted', expiryWindow: 'all', page: 1, pageSize: 200, role: 'owner' }),
-      getExpirySummaryAndList({ window: '90', status: 'non_depleted', page: 1, pageSize: 200 }),
+      listBatches({
+        status: 'non_depleted',
+        expiryWindow: 'all',
+        page: 1,
+        pageSize: 200,
+        role: 'owner',
+        shopId,
+        shopIds,
+      }),
+      getExpirySummaryAndList({
+        window: '90',
+        status: 'non_depleted',
+        page: 1,
+        pageSize: 200,
+        shopId,
+        shopIds,
+      }),
       db
         .select({
           id: inventoryBatches.id,
+          shopId: inventoryBatches.shopId,
+          shopCode: shops.code,
+          shopName: shops.name,
           batchNumber: inventoryBatches.batchNumber,
           productId: inventoryBatches.productId,
           productName: products.name,
@@ -1705,19 +2081,18 @@ export async function getBatchAndInventoryReports() {
           status: inventoryBatches.status,
         })
         .from(inventoryBatches)
+        .leftJoin(shops, eq(inventoryBatches.shopId, shops.id))
         .innerJoin(products, eq(inventoryBatches.productId, products.id))
         .leftJoin(suppliers, eq(inventoryBatches.supplierId, suppliers.id))
-        .where(
-          or(
-            inArray(inventoryBatches.status, ['quarantined', 'expired', 'written_off']),
-            sql`(${inventoryBatches.status} = 'active' AND ${inventoryBatches.remainingQuantity} > 0 AND ${inventoryBatches.expiryDate} IS NOT NULL AND ${inventoryBatches.expiryDate} < ${todayYmd})`
-          )!
-        )
+        .where(batchShopCond ? and(batchShopCond, nonSaleableBaseCond) : nonSaleableBaseCond)
         .orderBy(desc(inventoryBatches.updatedAt), desc(inventoryBatches.id))
         .limit(200),
       db
         .select({
           id: returnItems.id,
+          shopId: returns.shopId,
+          shopCode: shops.code,
+          shopName: shops.name,
           returnId: returns.id,
           returnNumber: returns.returnNumber,
           productId: returnItems.productId,
@@ -1730,12 +2105,20 @@ export async function getBatchAndInventoryReports() {
         })
         .from(returnItems)
         .innerJoin(returns, eq(returnItems.returnId, returns.id))
-        .where(inArray(returnItems.disposition, ['damaged', 'expired']))
+        .leftJoin(shops, eq(returns.shopId, shops.id))
+        .where(
+          returnsShopCond
+            ? and(returnsShopCond, inArray(returnItems.disposition, ['damaged', 'expired']))
+            : inArray(returnItems.disposition, ['damaged', 'expired'])
+        )
         .orderBy(desc(returns.createdAt))
         .limit(100),
       db
         .select({
           id: stockCounts.id,
+          shopId: stockCounts.shopId,
+          shopCode: shops.code,
+          shopName: shops.name,
           countNumber: stockCounts.countNumber,
           status: stockCounts.status,
           scopeType: stockCounts.scopeType,
@@ -1746,12 +2129,17 @@ export async function getBatchAndInventoryReports() {
           varianceUnits: sql<number>`COALESCE((SELECT CAST(SUM(ABS(sci.difference_quantity)) AS INTEGER) FROM stock_count_items sci WHERE sci.stock_count_id = ${stockCounts.id}), 0)`,
         })
         .from(stockCounts)
+        .leftJoin(shops, eq(stockCounts.shopId, shops.id))
         .leftJoin(users, eq(stockCounts.startedBy, users.id))
+        .where(countsShopCond)
         .orderBy(desc(stockCounts.createdAt))
         .limit(50),
       db
         .select({
           allocationId: stockPurchaseBatchAllocations.id,
+          shopId: stockPurchases.shopId,
+          shopCode: shops.code,
+          shopName: shops.name,
           purchaseId: stockPurchases.id,
           purchaseNumber: stockPurchases.purchaseNumber,
           purchaseDate: stockPurchases.purchaseDate,
@@ -1769,11 +2157,13 @@ export async function getBatchAndInventoryReports() {
         })
         .from(stockPurchaseBatchAllocations)
         .innerJoin(stockPurchases, eq(stockPurchaseBatchAllocations.purchaseId, stockPurchases.id))
+        .leftJoin(shops, eq(stockPurchases.shopId, shops.id))
         .innerJoin(
           stockPurchaseItems,
           eq(stockPurchaseBatchAllocations.purchaseItemId, stockPurchaseItems.id)
         )
         .innerJoin(products, eq(stockPurchaseBatchAllocations.productId, products.id))
+        .where(purchasesShopCond)
         .orderBy(desc(stockPurchases.purchaseDate), desc(stockPurchaseBatchAllocations.id))
         .limit(150),
     ]);

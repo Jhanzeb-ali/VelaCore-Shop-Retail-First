@@ -1,10 +1,11 @@
 import type { NextRequest } from 'next/server';
-import { desc, eq } from 'drizzle-orm';
+import { and, desc, eq, inArray, type SQL } from 'drizzle-orm';
 import { getRuntimeDb, getRuntimeTables } from '@velacore/db/runtime.ts';
 import {
   authenticateRequest,
   handleApiError,
   jsonOk,
+  resolveRouteShopScope,
 } from '../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -15,13 +16,27 @@ export async function GET(req: NextRequest) {
     const auth = await authenticateRequest(req, { checkCsrf: false });
     if (!auth.ok) return auth.response;
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
     const db = getRuntimeDb();
-    const { customers, payments, users } = getRuntimeTables();
+    const { customers, payments, shops, users } = getRuntimeTables();
     const typeFilter = String(req.nextUrl.searchParams.get('type') || 'all');
+
+    const conditions: SQL[] = [];
+    if (scope.mode === 'single') {
+      conditions.push(eq(payments.shopId, scope.shopId));
+    } else if (scope.shopIds.length > 0) {
+      conditions.push(inArray(payments.shopId, scope.shopIds));
+    }
+    if (typeFilter !== 'all') {
+      conditions.push(eq(payments.transactionType, typeFilter));
+    }
 
     const rows = await db
       .select({
         id: payments.id,
+        shopId: payments.shopId,
+        shopCode: shops.code,
+        shopName: shops.name,
         paymentNumber: payments.paymentNumber,
         referenceType: payments.referenceType,
         referenceId: payments.referenceId,
@@ -37,18 +52,14 @@ export async function GET(req: NextRequest) {
         createdAt: payments.createdAt,
       })
       .from(payments)
+      .leftJoin(shops, eq(payments.shopId, shops.id))
       .leftJoin(customers, eq(payments.customerId, customers.id))
       .leftJoin(users, eq(payments.sellerId, users.id))
-      .orderBy(desc(payments.createdAt))
+      .where(conditions.length > 0 ? and(...conditions) : undefined)
+      .orderBy(desc(payments.createdAt), desc(payments.id))
       .limit(300);
 
-    const filtered = rows.filter((r) => {
-      if (auth.auth.user.role === 'seller' && r.sellerId !== auth.auth.user.id) return false;
-      if (typeFilter !== 'all' && r.transactionType !== typeFilter) return false;
-      return true;
-    });
-
-    return jsonOk({ payments: filtered });
+    return jsonOk({ payments: rows });
   } catch (error) {
     return handleApiError('Next.js GET /api/payments error:', error, {
       fallbackMessage: 'Failed to load payment ledger',

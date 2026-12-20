@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertCircle, CheckCircle2, ChevronLeft, ChevronRight, Info } from 'lucide-react';
 import { apiFetch, apiPostDownload } from '../lib/api.ts';
 import { formatDateKarachi, formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
+import { useAuth } from '../context/AuthContext.tsx';
 import {
   ReportFilterBar,
   type ReportCategoryId,
@@ -23,7 +24,7 @@ const REPORT_TABS: ReportTabDef[] = [
   { id: 'refunds', label: 'Refunds', group: 'Sales & Customers' },
   { id: 'products', label: 'Products', group: 'Sales & Customers' },
   { id: 'categories', label: 'Categories', group: 'Sales & Customers' },
-  { id: 'sellers', label: 'Sellers', group: 'Sales & Customers' },
+  { id: 'sellers', label: 'Shopkeepers', group: 'Sales & Customers' },
   { id: 'customers', label: 'Customers', group: 'Sales & Customers' },
   { id: 'inventory', label: 'Stock & Valuation', group: 'Inventory & Stock' },
   { id: 'inventory-movements', label: 'Movements', group: 'Inventory & Stock' },
@@ -161,11 +162,31 @@ const KpiBox: React.FC<{
   );
 };
 
+const SHOPKEEPER_REPORT_IDS = new Set<ReportCategoryId>([
+  'sales',
+  'returns',
+  'refunds',
+  'products',
+  'customers',
+]);
+
 export const ReportsHubPage: React.FC<{
   initialCategory?: ReportCategoryId;
   onNavigate: (path: string) => void;
 }> = ({ initialCategory = 'sales', onNavigate }) => {
-  const [category, setCategory] = useState<ReportCategoryId>(initialCategory);
+  const { user } = useAuth();
+  const isOwner = user?.role === 'owner';
+  const base = isOwner ? '/owner' : '/seller';
+
+  const visibleTabs = useMemo(
+    () => (isOwner ? REPORT_TABS : REPORT_TABS.filter((t) => SHOPKEEPER_REPORT_IDS.has(t.id))),
+    [isOwner]
+  );
+
+  const safeInitialCategory: ReportCategoryId =
+    !isOwner && !SHOPKEEPER_REPORT_IDS.has(initialCategory) ? 'sales' : initialCategory;
+
+  const [category, setCategory] = useState<ReportCategoryId>(safeInitialCategory);
   const [filters, setFilters] = useState<ReportFiltersState>(() => readInitialFilters());
   const [page, setPage] = useState(1);
   const pageSize = 25;
@@ -184,9 +205,9 @@ export const ReportsHubPage: React.FC<{
   } | null>(null);
 
   useEffect(() => {
-    setCategory(initialCategory);
+    setCategory(!isOwner && !SHOPKEEPER_REPORT_IDS.has(initialCategory) ? 'sales' : initialCategory);
     setPage(1);
-  }, [initialCategory]);
+  }, [initialCategory, isOwner]);
 
   useEffect(() => {
     apiFetch<ReportFilterOptionsPayload>('/api/reports/options')
@@ -210,9 +231,9 @@ export const ReportsHubPage: React.FC<{
       if (nextFilters.supplierId) sp.set('supplierId', nextFilters.supplierId);
       if (nextFilters.paymentMethod) sp.set('paymentMethod', nextFilters.paymentMethod);
       if (nextFilters.q.trim()) sp.set('q', nextFilters.q.trim());
-      onNavigate(`/owner/reports/${nextCat}?${sp.toString()}`);
+      onNavigate(`${base}/reports/${nextCat}?${sp.toString()}`);
     },
-    [onNavigate]
+    [base, onNavigate]
   );
 
   const loadReport = useCallback(async () => {
@@ -348,7 +369,7 @@ export const ReportsHubPage: React.FC<{
       {/* Category Navigation Matrix */}
       <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2">
         <div className="flex flex-wrap items-center gap-1.5">
-          {REPORT_TABS.map((tab) => {
+          {visibleTabs.map((tab) => {
             const active = tab.id === category;
             return (
               <button
@@ -375,6 +396,7 @@ export const ReportsHubPage: React.FC<{
         options={options}
         appliedRangeText={appliedRangeText}
         exportingFormat={exportingFormat}
+        isOwner={isOwner}
         onChange={handleFiltersChange}
         onReset={handleReset}
         onExport={handleExport}
@@ -421,19 +443,19 @@ export const ReportsHubPage: React.FC<{
         <TableSectionSkeleton rows={6} columns={5} showKpis />
       ) : !data ? null : (
         <>
-          {category === 'sales' && <SalesSection data={data} onNavigate={onNavigate} />}
-          {category === 'returns' && <ReturnsSection data={data} onNavigate={onNavigate} />}
-          {category === 'refunds' && <RefundsSection data={data} onNavigate={onNavigate} />}
+          {category === 'sales' && <SalesSection data={data} base={base} onNavigate={onNavigate} />}
+          {category === 'returns' && <ReturnsSection data={data} base={base} onNavigate={onNavigate} />}
+          {category === 'refunds' && <RefundsSection data={data} base={base} onNavigate={onNavigate} />}
           {category === 'profit-loss' && <ProfitLossSection data={data} />}
-          {category === 'inventory' && <InventoryStockSection data={data} onNavigate={onNavigate} />}
+          {category === 'inventory' && <InventoryStockSection data={data} base={base} onNavigate={onNavigate} />}
           {category === 'inventory-movements' && <MovementsSection data={data} />}
-          {category === 'expiry' && <ExpirySection data={data} onNavigate={onNavigate} />}
-          {category === 'products' && <ProductPerfSection data={data} onNavigate={onNavigate} />}
+          {category === 'expiry' && <ExpirySection data={data} base={base} onNavigate={onNavigate} />}
+          {category === 'products' && <ProductPerfSection data={data} base={base} onNavigate={onNavigate} />}
           {category === 'categories' && <CategoryPerfSection data={data} />}
           {category === 'sellers' && <SellerPerfSection data={data} onNavigate={onNavigate} />}
-          {category === 'customers' && <CustomerSection data={data} onNavigate={onNavigate} />}
-          {category === 'suppliers' && <SupplierSection data={data} onNavigate={onNavigate} />}
-          {category === 'purchases' && <PurchaseSection data={data} onNavigate={onNavigate} />}
+          {category === 'customers' && <CustomerSection data={data} base={base} onNavigate={onNavigate} />}
+          {category === 'suppliers' && <SupplierSection data={data} base={base} onNavigate={onNavigate} />}
+          {category === 'purchases' && <PurchaseSection data={data} base={base} onNavigate={onNavigate} />}
           {category === 'expenses' && <ExpenseSection data={data} />}
           {category === 'payments' && <PaymentCashSection data={data} />}
           {category === 'receivables' && <ReceivablesSection data={data} onNavigate={onNavigate} />}
@@ -475,7 +497,7 @@ export const ReportsHubPage: React.FC<{
 };
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const SalesSection: React.FC<{ data: any; onNavigate: (p: string) => void }> = ({ data, onNavigate }) => (
+const SalesSection: React.FC<{ data: any; base: string; onNavigate: (p: string) => void }> = ({ data, base, onNavigate }) => (
   <div className="space-y-5">
     <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
       <KpiBox label="Gross Sales" value={formatPKR(data.summary.grossSalesPaisa)} sub={`${data.summary.orderCount} orders · ${data.summary.unitsSold} units`} />
@@ -495,7 +517,7 @@ const SalesSection: React.FC<{ data: any; onNavigate: (p: string) => void }> = (
               <th className="px-4 py-2.5">Invoice / Order</th>
               <th className="px-4 py-2.5">Date (PKT)</th>
               <th className="px-4 py-2.5">Customer</th>
-              <th className="px-4 py-2.5">Seller</th>
+              <th className="px-4 py-2.5">Shopkeeper</th>
               <th className="px-4 py-2.5">Method / Status</th>
               <th className="px-4 py-2.5 text-right">Grand Total</th>
               <th className="px-4 py-2.5 text-right">Returned</th>
@@ -508,7 +530,7 @@ const SalesSection: React.FC<{ data: any; onNavigate: (p: string) => void }> = (
             ) : (
               // eslint-disable-next-line @typescript-eslint/no-explicit-any
               data.orders.map((o: any) => (
-                <tr key={o.id} onClick={() => onNavigate(`/owner/orders/${o.id}`)} className="hover:bg-slate-50 cursor-pointer">
+                <tr key={o.id} onClick={() => onNavigate(`${base}/orders/${o.id}`)} className="hover:bg-slate-50 cursor-pointer">
                   <td className="px-4 py-2.5 font-mono text-xs text-blue-700 font-medium">{o.invoiceNumber}</td>
                   <td className="px-4 py-2.5 font-mono text-xs text-slate-500">{formatDateTimeKarachi(o.soldAt)}</td>
                   <td className="px-4 py-2.5 text-slate-800">{o.customerName}</td>
@@ -528,7 +550,7 @@ const SalesSection: React.FC<{ data: any; onNavigate: (p: string) => void }> = (
 );
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const ReturnsSection: React.FC<{ data: any; onNavigate: (p: string) => void }> = ({ data, onNavigate }) => (
+const ReturnsSection: React.FC<{ data: any; base: string; onNavigate: (p: string) => void }> = ({ data, base, onNavigate }) => (
   <div className="space-y-5">
     <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
       <KpiBox label="Return Transactions" value={String(data.summary.returnCount)} sub={`${data.summary.totalUnitsReturned} units returned`} />
@@ -544,7 +566,7 @@ const ReturnsSection: React.FC<{ data: any; onNavigate: (p: string) => void }> =
               <th className="px-4 py-2.5">Return #</th>
               <th className="px-4 py-2.5">Invoice #</th>
               <th className="px-4 py-2.5">Date (PKT)</th>
-              <th className="px-4 py-2.5">Orig Seller / Processed By</th>
+              <th className="px-4 py-2.5">Orig Shopkeeper / Processed By</th>
               <th className="px-4 py-2.5">Reason / Status</th>
               <th className="px-4 py-2.5 text-right">Units</th>
               <th className="px-4 py-2.5 text-right">Return Total</th>
@@ -557,7 +579,7 @@ const ReturnsSection: React.FC<{ data: any; onNavigate: (p: string) => void }> =
             ) : (
               // eslint-disable-next-line @typescript-eslint/no-explicit-any
               data.returns.map((r: any) => (
-                <tr key={r.id} onClick={() => onNavigate(`/owner/returns/${r.id}`)} className="hover:bg-slate-50 cursor-pointer">
+                <tr key={r.id} onClick={() => onNavigate(`${base}/returns/${r.id}`)} className="hover:bg-slate-50 cursor-pointer">
                   <td className="px-4 py-2.5 font-mono text-xs font-medium text-blue-700">{r.returnNumber}</td>
                   <td className="px-4 py-2.5 font-mono text-xs text-slate-600">{r.invoiceNumber}</td>
                   <td className="px-4 py-2.5 font-mono text-xs text-slate-500">{formatDateTimeKarachi(r.createdAt)}</td>
@@ -577,7 +599,7 @@ const ReturnsSection: React.FC<{ data: any; onNavigate: (p: string) => void }> =
 );
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const RefundsSection: React.FC<{ data: any; onNavigate: (p: string) => void }> = ({ data, onNavigate }) => (
+const RefundsSection: React.FC<{ data: any; base: string; onNavigate: (p: string) => void }> = ({ data, base, onNavigate }) => (
   <div className="space-y-5">
     <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
       <KpiBox label="Refund Payouts" value={String(data.summary.refundCount)} sub="Settled refund ledger entries" />
@@ -605,7 +627,7 @@ const RefundsSection: React.FC<{ data: any; onNavigate: (p: string) => void }> =
             ) : (
               // eslint-disable-next-line @typescript-eslint/no-explicit-any
               data.refunds.map((rf: any) => (
-                <tr key={rf.id} onClick={() => onNavigate(`/owner/returns/${rf.returnId}`)} className="hover:bg-slate-50 cursor-pointer">
+                <tr key={rf.id} onClick={() => onNavigate(`${base}/returns/${rf.returnId}`)} className="hover:bg-slate-50 cursor-pointer">
                   <td className="px-4 py-2.5 font-mono text-xs font-medium text-blue-700">{rf.refundNumber}</td>
                   <td className="px-4 py-2.5 font-mono text-xs text-slate-600">{rf.returnNumber}</td>
                   <td className="px-4 py-2.5 text-slate-800">{rf.customerName}</td>
@@ -686,7 +708,7 @@ const Row: React.FC<{ label: string; value: string; bold?: boolean; positive?: b
 );
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const InventoryStockSection: React.FC<{ data: any; onNavigate: (p: string) => void }> = ({ data, onNavigate }) => (
+const InventoryStockSection: React.FC<{ data: any; base: string; onNavigate: (p: string) => void }> = ({ data, base, onNavigate }) => (
   <div className="space-y-5">
     <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
       <KpiBox label="Active SKUs / Units" value={`${data.summary.activeProducts} / ${data.summary.totalUnits}`} sub={`Saleable: ${data.summary.saleableUnits} · Exp/Quar: ${data.summary.expiredUnits + data.summary.quarantinedUnits}`} />
@@ -714,7 +736,7 @@ const InventoryStockSection: React.FC<{ data: any; onNavigate: (p: string) => vo
             ) : (
               // eslint-disable-next-line @typescript-eslint/no-explicit-any
               data.items.map((item: any) => (
-                <tr key={item.id} onClick={() => onNavigate(`/owner/products/${item.id}`)} className="hover:bg-slate-50 cursor-pointer">
+                <tr key={item.id} onClick={() => onNavigate(`${base}/products/${item.id}`)} className="hover:bg-slate-50 cursor-pointer">
                   <td className="px-4 py-2.5">
                     <div className="font-medium text-slate-900">{item.name}</div>
                     <div className="font-mono text-xs text-slate-400">{item.sku}</div>
@@ -786,7 +808,7 @@ const MovementsSection: React.FC<{ data: any }> = ({ data }) => (
 );
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const ExpirySection: React.FC<{ data: any; onNavigate: (p: string) => void }> = ({ data, onNavigate }) => (
+const ExpirySection: React.FC<{ data: any; base: string; onNavigate: (p: string) => void }> = ({ data, base, onNavigate }) => (
   <div className="space-y-5">
     <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
       <KpiBox label="Expired Stock" value={`${data.summary.expiredBatches} batches / ${data.summary.expiredUnits} u`} sub={formatPKR(data.summary.expiredCostPaisa)} tone="negative" />
@@ -814,7 +836,7 @@ const ExpirySection: React.FC<{ data: any; onNavigate: (p: string) => void }> = 
             ) : (
               // eslint-disable-next-line @typescript-eslint/no-explicit-any
               data.items.map((b: any) => (
-                <tr key={b.id} onClick={() => onNavigate(`/owner/products/${b.productId}`)} className="hover:bg-slate-50 cursor-pointer">
+                <tr key={b.id} onClick={() => onNavigate(`${base}/products/${b.productId}`)} className="hover:bg-slate-50 cursor-pointer">
                   <td className="px-4 py-2.5 font-mono text-xs font-medium text-blue-700">{b.batchNumber}</td>
                   <td className="px-4 py-2.5">{b.productName}</td>
                   <td className="px-4 py-2.5 text-slate-600">{b.supplierName || '—'}</td>
@@ -833,7 +855,7 @@ const ExpirySection: React.FC<{ data: any; onNavigate: (p: string) => void }> = 
 );
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const ProductPerfSection: React.FC<{ data: any; onNavigate: (p: string) => void }> = ({ data, onNavigate }) => (
+const ProductPerfSection: React.FC<{ data: any; base: string; onNavigate: (p: string) => void }> = ({ data, base, onNavigate }) => (
   <div className="space-y-5">
     <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
       <KpiBox label="Catalog Evaluated" value={String(data.summary.totalProducts)} sub={`Zero-sale: ${data.summary.zeroSaleProducts}`} />
@@ -862,7 +884,7 @@ const ProductPerfSection: React.FC<{ data: any; onNavigate: (p: string) => void 
             ) : (
               // eslint-disable-next-line @typescript-eslint/no-explicit-any
               data.products.map((p: any) => (
-                <tr key={p.id} onClick={() => onNavigate(`/owner/products/${p.id}`)} className="hover:bg-slate-50 cursor-pointer">
+                <tr key={p.id} onClick={() => onNavigate(`${base}/products/${p.id}`)} className="hover:bg-slate-50 cursor-pointer">
                   <td className="px-4 py-2.5">
                     <div className="font-medium text-slate-900">{p.name}</div>
                     <div className="font-mono text-xs text-slate-400">{p.sku}</div>
@@ -931,7 +953,7 @@ const SellerPerfSection: React.FC<{ data: any; onNavigate: (p: string) => void }
     <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
       <KpiBox label="Total Orders Sold" value={String(data.summary.totalOrders)} sub={`${data.summary.staffCount} staff accounts`} />
       <KpiBox label="Gross Sales" value={formatPKR(data.summary.totalGrossSalesPaisa)} />
-      <KpiBox label="Net Sales (Orig Seller)" value={formatPKR(data.summary.totalNetSalesPaisa)} sub={`Orig returns: ${formatPKR(data.summary.totalOriginalReturnsPaisa)}`} tone="accent" />
+      <KpiBox label="Net Sales (Orig Shopkeeper)" value={formatPKR(data.summary.totalNetSalesPaisa)} sub={`Orig returns: ${formatPKR(data.summary.totalOriginalReturnsPaisa)}`} tone="accent" />
       <KpiBox label="Counter Returns Handled" value={formatPKR(data.summary.totalReturnsProcessedPaisa)} sub={`Refunds paid: ${formatPKR(data.summary.totalRefundsDisbursedPaisa)}`} />
     </div>
     <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
@@ -955,7 +977,7 @@ const SellerPerfSection: React.FC<{ data: any; onNavigate: (p: string) => void }
               <tr key={s.sellerId} onClick={() => onNavigate(`/owner/analytics/sellers/${s.sellerId}`)} className="hover:bg-slate-50 cursor-pointer">
                 <td className="px-4 py-2.5">
                   <div className="font-medium text-slate-900">{s.fullName}</div>
-                  <div className="text-xs text-slate-400">@{s.username} · {s.role}</div>
+                  <div className="text-xs text-slate-400">@{s.username} · {s.role === 'owner' ? 'Owner' : 'Shopkeeper'}</div>
                 </td>
                 <td className="px-4 py-2.5 text-right font-mono tabular-nums">{s.ordersCount}</td>
                 <td className="px-4 py-2.5 text-right font-mono tabular-nums">{formatPKR(s.grossSalesPaisa)}</td>
@@ -974,7 +996,7 @@ const SellerPerfSection: React.FC<{ data: any; onNavigate: (p: string) => void }
 );
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const CustomerSection: React.FC<{ data: any; onNavigate: (p: string) => void }> = ({ data, onNavigate }) => (
+const CustomerSection: React.FC<{ data: any; base: string; onNavigate: (p: string) => void }> = ({ data, base, onNavigate }) => (
   <div className="space-y-5">
     <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
       <KpiBox label="Customers" value={String(data.summary.totalCustomers)} sub={`Buying: ${data.summary.periodBuyingCustomers} · Dormant: ${data.summary.dormantCustomersCount}`} />
@@ -998,7 +1020,7 @@ const CustomerSection: React.FC<{ data: any; onNavigate: (p: string) => void }> 
           <tbody className="divide-y divide-slate-100">
             {/* eslint-disable-next-line @typescript-eslint/no-explicit-any */}
             {data.customers.map((c: any) => (
-              <tr key={c.id} onClick={() => onNavigate(`/owner/customers/${c.id}`)} className="hover:bg-slate-50 cursor-pointer">
+              <tr key={c.id} onClick={() => onNavigate(`${base}/customers/${c.id}`)} className="hover:bg-slate-50 cursor-pointer">
                 <td className="px-4 py-2.5">
                   <div className="font-medium text-slate-900">{c.name}</div>
                   <div className="font-mono text-xs text-slate-400">{c.customerCode || `#${c.id}`} · {c.status}</div>
@@ -1018,7 +1040,7 @@ const CustomerSection: React.FC<{ data: any; onNavigate: (p: string) => void }> 
 );
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const SupplierSection: React.FC<{ data: any; onNavigate: (p: string) => void }> = ({ data, onNavigate }) => (
+const SupplierSection: React.FC<{ data: any; base: string; onNavigate: (p: string) => void }> = ({ data, base, onNavigate }) => (
   <div className="space-y-5">
     <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
       <KpiBox label="Suppliers" value={String(data.summary.totalSuppliers)} sub={`Active: ${data.summary.activeSuppliers}`} />
@@ -1042,7 +1064,7 @@ const SupplierSection: React.FC<{ data: any; onNavigate: (p: string) => void }> 
           <tbody className="divide-y divide-slate-100">
             {/* eslint-disable-next-line @typescript-eslint/no-explicit-any */}
             {data.suppliers.map((s: any) => (
-              <tr key={s.id} onClick={() => onNavigate(`/owner/suppliers/${s.id}`)} className="hover:bg-slate-50 cursor-pointer">
+              <tr key={s.id} onClick={() => onNavigate(`${base}/suppliers/${s.id}`)} className="hover:bg-slate-50 cursor-pointer">
                 <td className="px-4 py-2.5">
                   <div className="font-medium text-slate-900">{s.name}</div>
                   <div className="font-mono text-xs text-slate-400">{s.supplierCode || `#${s.id}`} · {s.status}</div>
@@ -1062,7 +1084,7 @@ const SupplierSection: React.FC<{ data: any; onNavigate: (p: string) => void }> 
 );
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const PurchaseSection: React.FC<{ data: any; onNavigate: (p: string) => void }> = ({ data, onNavigate }) => (
+const PurchaseSection: React.FC<{ data: any; base: string; onNavigate: (p: string) => void }> = ({ data, base, onNavigate }) => (
   <div className="space-y-5">
     <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
       <KpiBox label="Purchase Orders" value={String(data.summary.purchaseCount)} sub={`Received: ${data.summary.receivedCount} · Draft: ${data.summary.draftCount}`} />
@@ -1090,7 +1112,7 @@ const PurchaseSection: React.FC<{ data: any; onNavigate: (p: string) => void }> 
             ) : (
               // eslint-disable-next-line @typescript-eslint/no-explicit-any
               data.purchases.map((p: any) => (
-                <tr key={p.id} onClick={() => onNavigate(`/owner/purchases/${p.id}`)} className="hover:bg-slate-50 cursor-pointer">
+                <tr key={p.id} onClick={() => onNavigate(`${base}/purchases/${p.id}`)} className="hover:bg-slate-50 cursor-pointer">
                   <td className="px-4 py-2.5 font-mono text-xs font-medium text-blue-700">{p.purchaseNumber}</td>
                   <td className="px-4 py-2.5">{p.supplierName}</td>
                   <td className="px-4 py-2.5 font-mono text-xs text-slate-500">{formatDateTimeKarachi(p.purchaseDate)}</td>

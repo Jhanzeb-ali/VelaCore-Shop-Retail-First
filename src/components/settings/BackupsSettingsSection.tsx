@@ -15,6 +15,7 @@ import { apiDownload, apiFetch } from '../../lib/api.ts';
 import { formatDateTimeKarachi } from '../../lib/format.ts';
 import type { BackupRecord, BackupsListResponse } from './types.ts';
 import { TableRowsSkeleton } from '../Loaders.tsx';
+import { OwnerPasswordConfirmModal } from '../OwnerPasswordConfirmModal.tsx';
 
 interface BackupsSettingsSectionProps {
   autoBackupEnabled: boolean;
@@ -49,8 +50,8 @@ export const BackupsSettingsSection: React.FC<BackupsSettingsSectionProps> = ({
   const [creating, setCreating] = useState(false);
   const [cleaningUp, setCleaningUp] = useState(false);
   const [verifyingId, setVerifyingId] = useState<number | null>(null);
-  const [deletingId, setDeletingId] = useState<number | null>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  const [deleteAuthTarget, setDeleteAuthTarget] = useState<BackupRecord | null>(null);
+  const [restoreAuthOpen, setRestoreAuthOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
@@ -60,7 +61,6 @@ export const BackupsSettingsSection: React.FC<BackupsSettingsSectionProps> = ({
     'dry_run' | 'isolated_schema_verify' | 'controlled_apply'
   >('dry_run');
   const [confirmPhrase, setConfirmPhrase] = useState('');
-  const [runningRestore, setRunningRestore] = useState(false);
   const [restoreResult, setRestoreResult] = useState<Record<string, unknown> | null>(null);
 
   const loadBackups = useCallback(async () => {
@@ -136,20 +136,17 @@ export const BackupsSettingsSection: React.FC<BackupsSettingsSectionProps> = ({
     }
   };
 
-  const handleDeleteBackup = async (bkp: BackupRecord) => {
-    setDeletingId(bkp.id);
+  const executeAuthorizedDeleteBackup = async (confirmationToken: string) => {
+    if (!deleteAuthTarget) return;
     setError(null);
     setStatusMsg(null);
-    try {
-      await apiFetch(`/api/owner/backups/${bkp.id}`, { method: 'DELETE' });
-      setStatusMsg(`Backup ${bkp.backupNumber} and its stored object were safely deleted.`);
-      setConfirmDeleteId(null);
-      await loadBackups();
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to delete backup');
-    } finally {
-      setDeletingId(null);
-    }
+    await apiFetch(`/api/owner/backups/${deleteAuthTarget.id}`, {
+      method: 'DELETE',
+      headers: { 'X-Owner-Action-Token': confirmationToken },
+    });
+    setStatusMsg(`Backup ${deleteAuthTarget.backupNumber} and its stored object were safely deleted.`);
+    setDeleteAuthTarget(null);
+    await loadBackups();
   };
 
   const handleCleanupRetention = async () => {
@@ -172,10 +169,16 @@ export const BackupsSettingsSection: React.FC<BackupsSettingsSectionProps> = ({
     }
   };
 
-  const handleExecuteRestoreTest = async (e: React.FormEvent) => {
+  const handleExecuteRestoreTest = (e: React.FormEvent) => {
     e.preventDefault();
     if (!restoreTarget) return;
-    setRunningRestore(true);
+    setError(null);
+    setRestoreResult(null);
+    setRestoreAuthOpen(true);
+  };
+
+  const executeAuthorizedRestoreTest = async (confirmationToken: string) => {
+    if (!restoreTarget) return;
     setError(null);
     setRestoreResult(null);
     try {
@@ -183,6 +186,7 @@ export const BackupsSettingsSection: React.FC<BackupsSettingsSectionProps> = ({
         `/api/owner/backups/${restoreTarget.id}/restore`,
         {
           method: 'POST',
+          headers: { 'X-Owner-Action-Token': confirmationToken },
           body: JSON.stringify({
             mode: restoreMode,
             confirmationPhrase: confirmPhrase.trim() || undefined,
@@ -194,8 +198,7 @@ export const BackupsSettingsSection: React.FC<BackupsSettingsSectionProps> = ({
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Restore workflow error');
       await loadBackups();
-    } finally {
-      setRunningRestore(false);
+      throw err;
     }
   };
 
@@ -474,34 +477,14 @@ export const BackupsSettingsSection: React.FC<BackupsSettingsSectionProps> = ({
                             <RotateCcw className="h-3 w-3" />
                             Test / Restore
                           </button>
-                          {confirmDeleteId === b.id ? (
-                            <span className="inline-flex items-center gap-1">
-                              <button
-                                type="button"
-                                disabled={deletingId === b.id}
-                                onClick={() => handleDeleteBackup(b)}
-                                className="rounded bg-rose-700 px-2 py-1 text-[11px] font-medium text-white hover:bg-rose-800 disabled:opacity-50"
-                              >
-                                {deletingId === b.id ? 'Deleting...' : 'Confirm'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteId(null)}
-                                className="rounded border border-slate-200 px-1.5 py-1 text-[11px] text-slate-600 hover:bg-slate-50"
-                              >
-                                Cancel
-                              </button>
-                            </span>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteId(b.id)}
-                              className="rounded border border-rose-200 px-2 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-50"
-                              title="Delete backup"
-                            >
-                              Delete
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            onClick={() => setDeleteAuthTarget(b)}
+                            className="rounded border border-rose-200 px-2 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-50"
+                            title="Delete backup"
+                          >
+                            Delete
+                          </button>
                         </div>
                       )}
                     </td>
@@ -729,16 +712,41 @@ export const BackupsSettingsSection: React.FC<BackupsSettingsSectionProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={runningRestore}
-                  className="rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-60"
+                  className="rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800"
                 >
-                  {runningRestore ? 'Running Verification...' : 'Execute Workflow'}
+                  Authorize &amp; Run Workflow
                 </button>
               </div>
             </form>
           </div>
         </div>
       )}
+
+      <OwnerPasswordConfirmModal
+        open={Boolean(deleteAuthTarget)}
+        title={`Delete Backup ${deleteAuthTarget?.backupNumber || ''}`}
+        description="Deleting this backup permanently removes its stored snapshot archive from Cloudflare R2."
+        actionLabel="Delete Backup"
+        danger
+        actionType="delete"
+        entityType="database_backup"
+        entityId={deleteAuthTarget?.id ?? null}
+        onConfirm={executeAuthorizedDeleteBackup}
+        onClose={() => setDeleteAuthTarget(null)}
+      />
+
+      <OwnerPasswordConfirmModal
+        open={restoreAuthOpen && Boolean(restoreTarget)}
+        title={`Authorize Restore Workflow: ${restoreTarget?.backupNumber || ''}`}
+        description={`Confirm Owner password to run ${restoreMode.replace(/_/g, ' ')} on backup ${restoreTarget?.backupNumber || ''}.`}
+        actionLabel="Execute Restore Workflow"
+        danger={restoreMode === 'controlled_apply'}
+        actionType="security_action"
+        entityType="database_backup"
+        entityId={restoreTarget?.id ?? null}
+        onConfirm={executeAuthorizedRestoreTest}
+        onClose={() => setRestoreAuthOpen(false)}
+      />
     </div>
   );
 };

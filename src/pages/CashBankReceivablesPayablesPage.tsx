@@ -3,6 +3,7 @@ import { ArrowRightLeft, CheckCircle2, Download, Info, Plus } from 'lucide-react
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatDateTimeKarachi, formatPKR, makeIdempotencyKey } from '../lib/format.ts';
 import { DashboardSkeleton, TableSectionSkeleton } from '../components/Loaders.tsx';
+import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
 
 interface CashBankResponse {
   bookBalanceDisclaimer: string;
@@ -44,6 +45,7 @@ interface CashBankResponse {
 }
 
 export const CashBankPage: React.FC = () => {
+  const { shopHeaders, needsSelection, overrideShopId, setOverrideShopId } = useTargetWriteShop();
   const [data, setData] = useState<CashBankResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
@@ -79,12 +81,17 @@ export const CashBankPage: React.FC = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (needsSelection) {
+      setError('Select a specific active shop branch before recording a cash or bank entry.');
+      return;
+    }
     setError(null);
     setBanner(null);
     setSubmitting(true);
     try {
       await apiFetch('/api/accounting/cash-bank/movements', {
         method: 'POST',
+        ...(shopHeaders ? { headers: shopHeaders } : {}),
         body: JSON.stringify({
           movementType,
           accountCode,
@@ -174,6 +181,12 @@ export const CashBankPage: React.FC = () => {
           <h2 className="font-display text-base font-semibold text-slate-900">
             Record Cash / Bank Movement
           </h2>
+          <TargetShopBanner
+            compact
+            label="Ledger Account Branch"
+            overrideShopId={overrideShopId}
+            setOverrideShopId={setOverrideShopId}
+          />
 
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">Movement Type</label>
@@ -298,7 +311,7 @@ export const CashBankPage: React.FC = () => {
 
           <button
             type="submit"
-            disabled={submitting}
+            disabled={submitting || needsSelection}
             className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-blue-700 py-2.5 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-50"
           >
             {movementType === 'account_transfer' ? (

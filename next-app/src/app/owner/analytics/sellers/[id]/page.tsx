@@ -17,7 +17,7 @@ export default async function OwnerSellerAnalyticsDetailRoute({
   if (sellerId === null) notFound();
 
   return (
-    <OwnerPageGuard pageTitle="Seller Performance Detail">
+    <OwnerPageGuard pageTitle="Shopkeeper Performance Detail">
       <SellerAnalyticsView sellerId={sellerId} />
     </OwnerPageGuard>
   );

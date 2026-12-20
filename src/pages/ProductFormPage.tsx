@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowLeft, Trash2, Upload } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
+import { useAuth } from '../context/AuthContext.tsx';
+import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
 import { PRODUCT_UNITS, type ProductUnit, parsePkrToPaisaStrict } from '../shared/catalog.ts';
 
 interface CategoryOption {
@@ -28,6 +30,12 @@ interface FieldErrors {
 export const ProductFormPage: React.FC<{
   onNavigate: (path: string) => void;
 }> = ({ onNavigate }) => {
+  const { user } = useAuth();
+  const isOwner = user?.role === 'owner';
+  const base = isOwner ? '/owner' : '/seller';
+  const { overrideShopId, setOverrideShopId, shopHeaders, needsSelection, effectiveShopId } =
+    useTargetWriteShop();
+
   const [categories, setCategories] = useState<CategoryOption[]>([]);
   const [suppliers, setSuppliers] = useState<SupplierOption[]>([]);
   const [sku, setSku] = useState('');
@@ -55,20 +63,27 @@ export const ProductFormPage: React.FC<{
 
   useEffect(() => {
     Promise.all([
-      apiFetch<{ categories: CategoryOption[] }>('/api/categories?status=active'),
-      apiFetch<{ suppliers: SupplierOption[] }>('/api/suppliers?status=active'),
+      apiFetch<{ categories: CategoryOption[] }>('/api/categories?status=active', {
+        headers: shopHeaders,
+      }),
+      apiFetch<{ suppliers: SupplierOption[] }>('/api/suppliers?status=active', {
+        headers: shopHeaders,
+      }),
     ])
       .then(([catRes, supRes]) => {
         setCategories(catRes.categories);
         setSuppliers(supRes.suppliers);
       })
       .catch(() => {});
-  }, []);
+  }, [effectiveShopId, shopHeaders]);
 
   const cleanupTempUpload = async (key: string) => {
     if (!key) return;
     try {
-      await apiFetch(`/api/products/images/${encodeURIComponent(key)}`, { method: 'DELETE' });
+      await apiFetch(`/api/products/images/${encodeURIComponent(key)}`, {
+        method: 'DELETE',
+        headers: shopHeaders,
+      });
     } catch {
       // ignore cleanup errors
     }
@@ -107,6 +122,7 @@ export const ProductFormPage: React.FC<{
         '/api/products/upload-image',
         {
           method: 'POST',
+          headers: shopHeaders,
           body: JSON.stringify({
             fileName: file.name,
             mimeType: file.type,
@@ -177,6 +193,10 @@ export const ProductFormPage: React.FC<{
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting || uploading) return;
+    if (needsSelection) {
+      setError('Please select a target branch shop first.');
+      return;
+    }
     setError(null);
     if (!validateForm()) return;
 
@@ -184,6 +204,7 @@ export const ProductFormPage: React.FC<{
     try {
       const res = await apiFetch<{ product: { id: number } }>('/api/products', {
         method: 'POST',
+        headers: shopHeaders,
         body: JSON.stringify({
           sku: sku.trim(),
           barcode: barcode.trim() || null,
@@ -205,7 +226,7 @@ export const ProductFormPage: React.FC<{
           imageStorageKey: imageStorageKey || null,
         }),
       });
-      onNavigate(`/owner/products/${res.product.id}`);
+      onNavigate(`${base}/products/${res.product.id}`);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to create product');
     } finally {
@@ -217,7 +238,7 @@ export const ProductFormPage: React.FC<{
     if (imageStorageKey) {
       await cleanupTempUpload(imageStorageKey);
     }
-    onNavigate('/owner/products');
+    onNavigate(`${base}/products`);
   };
 
   return (
@@ -230,6 +251,12 @@ export const ProductFormPage: React.FC<{
         <ArrowLeft className="h-4 w-4" />
         Back to Products
       </button>
+
+      <TargetShopBanner
+        label="Target Product Branch"
+        overrideShopId={overrideShopId}
+        setOverrideShopId={setOverrideShopId}
+      />
 
       <form
         onSubmit={handleSubmit}
@@ -529,7 +556,7 @@ export const ProductFormPage: React.FC<{
           </button>
           <button
             type="submit"
-            disabled={submitting || uploading}
+            disabled={submitting || uploading || needsSelection}
             className="rounded-lg bg-blue-700 px-5 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-60"
           >
             {submitting ? 'Saving Product...' : 'Save Product'}

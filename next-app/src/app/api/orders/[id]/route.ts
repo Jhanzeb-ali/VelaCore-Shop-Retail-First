@@ -6,6 +6,7 @@ import {
   handleApiError,
   jsonOk,
   parsePositiveIntId,
+  resolveRouteShopScope,
 } from '../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -25,12 +26,16 @@ export async function GET(
       return apiError(400, 'VALIDATION_ERROR', 'Invalid order ID', 'orders');
     }
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
+    const shopId = scope.mode === 'single' ? scope.shopId : null;
+
     const result = await getOrderDetail(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
-      id
+      { id: auth.auth.user.id, role: auth.auth.user.role, shopId },
+      id,
+      shopId
     );
     if (!result.ok) {
-      return apiError(result.status, 'ORDER_ERROR', result.error, 'orders');
+      return apiError(result.status, result.code ?? 'ORDER_ERROR', result.error, 'orders');
     }
 
     return jsonOk({

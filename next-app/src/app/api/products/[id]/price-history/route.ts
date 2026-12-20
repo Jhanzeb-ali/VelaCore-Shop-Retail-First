@@ -6,6 +6,8 @@ import {
   handleApiError,
   jsonOk,
   parsePositiveIntId,
+  resolveRouteShopScope,
+  toShopScopedActor,
 } from '../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -29,7 +31,12 @@ export async function GET(
       return apiError(400, 'VALIDATION_ERROR', 'Invalid product ID');
     }
 
-    const result = await getProductPriceHistory(id);
+    const scope = await resolveRouteShopScope(req, auth.auth);
+    const result = await getProductPriceHistory(
+      id,
+      scope.mode === 'single' ? scope.shopId : null,
+      toShopScopedActor(auth.auth)
+    );
     if (!result) {
       return apiError(404, 'NOT_FOUND', 'Product not found');
     }

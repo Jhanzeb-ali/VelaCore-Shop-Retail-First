@@ -9,6 +9,7 @@ import {
   jsonOk,
   parseJsonWithSchema,
   parsePositiveIntId,
+  resolveRouteShopScope,
 } from '../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -32,6 +33,8 @@ export async function POST(
       });
     }
 
+    const scope = await resolveRouteShopScope(req, auth.auth);
+
     const parsed = await parseJsonWithSchema(req, createCustomerNoteSchema, {
       fallbackMessage: 'Invalid note payload',
       style: 'legacy',
@@ -40,7 +43,12 @@ export async function POST(
     if (!parsed.ok) return parsed.response;
 
     const result = await addCustomerNote(
-      { id: auth.auth.user.id, role: auth.auth.user.role },
+      {
+        id: auth.auth.user.id,
+        role: auth.auth.user.role,
+        shopId: scope.mode === 'single' ? scope.shopId : null,
+        ipAddress: auth.auth.ipAddress ?? null,
+      },
       id,
       parsed.data,
       getClientIp(req)

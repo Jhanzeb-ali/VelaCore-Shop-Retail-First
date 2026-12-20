@@ -33,7 +33,54 @@ const sqliteNowMs = sql`(CAST(unixepoch('subsec') * 1000 AS INTEGER))`;
 // TIER 1: INDEPENDENT ROOT TABLES
 // ============================================================================
 
-// 1. Users (Owner & Sellers)
+// 1. Shops (Branches / Storefronts managed by central Owner)
+export const shops = sqliteTable(
+  'shops',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    code: text('code').notNull().unique(), // e.g. 'SHP-001'
+    name: text('name').notNull(),
+    normalizedName: text('normalized_name'),
+    city: text('city'),
+    area: text('area'),
+    address: text('address').notNull().default(''),
+    phone: text('phone'),
+    email: text('email'),
+    status: text('status').notNull().default('active'), // 'active' | 'inactive' | 'archived'
+    isPrimary: integer('is_primary', { mode: 'boolean' }).notNull().default(false),
+    notes: text('notes'),
+    createdByUserId: integer('created_by_user_id'),
+    archivedAt: integer('archived_at', { mode: 'timestamp_ms' }),
+    createdAt: integer('created_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
+    updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
+  },
+  (table) => [
+    uniqueIndex('shops_normalized_name_uidx').on(table.normalizedName),
+    index('shops_status_idx').on(table.status),
+    index('shops_city_idx').on(table.city),
+  ]
+);
+
+// 2. Platform Settings (Global Owner-level security, backup & app configuration)
+export const platformSettings = sqliteTable('platform_settings', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  appName: text('app_name').notNull().default('VelaCore'),
+  loginWelcomeSubtitle: text('login_welcome_subtitle'),
+  currency: text('currency').notNull().default('PKR'),
+  timezone: text('timezone').notNull().default('Asia/Karachi'),
+  currencyDisplayFormat: text('currency_display_format').notNull().default('Rs.'),
+  dateFormat: text('date_format').notNull().default('DD MMM YYYY'),
+  themePreference: text('theme_preference').notNull().default('light'),
+  defaultDashboardPreset: text('default_dashboard_preset').notNull().default('today'),
+  sessionTimeoutMinutes: integer('session_timeout_minutes').notNull().default(720),
+  maxLoginAttempts: integer('max_login_attempts').notNull().default(5),
+  autoBackupEnabled: integer('auto_backup_enabled', { mode: 'boolean' }).notNull().default(false),
+  autoBackupFrequency: text('auto_backup_frequency').notNull().default('daily'), // 'daily' | 'weekly'
+  backupRetentionDays: integer('backup_retention_days').notNull().default(30),
+  updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
+});
+
+// 3. Users (Owner & Shopkeepers — DB role remains 'owner' | 'seller')
 export const users = sqliteTable(
   'users',
   {
@@ -43,7 +90,8 @@ export const users = sqliteTable(
     email: text('email').unique(),
     fullName: text('full_name').notNull(),
     phone: text('phone'),
-    role: text('role').notNull().default('seller'), // 'owner' | 'seller'
+    role: text('role').notNull().default('seller'), // 'owner' | 'seller' (Shopkeeper)
+    assignedShopId: integer('assigned_shop_id').references(() => shops.id),
     passwordHash: text('password_hash'),
     mustChangePassword: integer('must_change_password', { mode: 'boolean' }).notNull().default(false),
     passwordUpdatedAt: integer('password_updated_at', { mode: 'timestamp_ms' }),
@@ -51,12 +99,14 @@ export const users = sqliteTable(
     failedLoginAttempts: integer('failed_login_attempts').notNull().default(0),
     lockedUntil: integer('locked_until', { mode: 'timestamp_ms' }),
     lastLoginAt: integer('last_login_at', { mode: 'timestamp_ms' }),
+    archivedAt: integer('archived_at', { mode: 'timestamp_ms' }),
     createdAt: integer('created_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
     updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
   },
   (table) => [
     index('users_role_idx').on(table.role),
     index('users_active_idx').on(table.isActive),
+    index('users_assigned_shop_idx').on(table.assignedShopId),
   ]
 );
 
@@ -72,14 +122,17 @@ export const authRateLimits = sqliteTable(
   (table) => [index('auth_rate_limits_reset_idx').on(table.resetAt)]
 );
 
-// 3. Categories
+// 3. Categories (Shop-scoped)
 export const categories = sqliteTable(
   'categories',
   {
     id: integer('id').primaryKey({ autoIncrement: true }),
-    name: text('name').notNull().unique(),
+    shopId: integer('shop_id')
+      .references(() => shops.id)
+      .notNull(),
+    name: text('name').notNull(),
     normalizedName: text('normalized_name'),
-    slug: text('slug').notNull().unique(),
+    slug: text('slug').notNull(),
     description: text('description'),
     status: text('status').notNull().default('active'), // 'active' | 'archived'
     isActive: integer('is_active', { mode: 'boolean' }).notNull().default(true),
@@ -87,17 +140,22 @@ export const categories = sqliteTable(
     updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
   },
   (table) => [
-    uniqueIndex('categories_normalized_name_uidx').on(table.normalizedName),
+    uniqueIndex('categories_shop_slug_uidx').on(table.shopId, table.slug),
+    uniqueIndex('categories_shop_normalized_name_uidx').on(table.shopId, table.normalizedName),
+    index('categories_shop_status_idx').on(table.shopId, table.status),
     index('categories_status_idx').on(table.status),
     index('categories_name_idx').on(table.name),
   ]
 );
 
-// 4. Suppliers
+// 4. Suppliers (Shop-scoped)
 export const suppliers = sqliteTable(
   'suppliers',
   {
     id: integer('id').primaryKey({ autoIncrement: true }),
+    shopId: integer('shop_id')
+      .references(() => shops.id)
+      .notNull(),
     supplierCode: text('supplier_code'),
     name: text('name').notNull(),
     normalizedName: text('normalized_name'),
@@ -115,8 +173,9 @@ export const suppliers = sqliteTable(
     updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
   },
   (table) => [
-    uniqueIndex('suppliers_code_uidx').on(table.supplierCode),
-    uniqueIndex('suppliers_normalized_name_uidx').on(table.normalizedName),
+    uniqueIndex('suppliers_shop_code_uidx').on(table.shopId, table.supplierCode),
+    uniqueIndex('suppliers_shop_normalized_name_uidx').on(table.shopId, table.normalizedName),
+    index('suppliers_shop_status_idx').on(table.shopId, table.status),
     index('suppliers_normalized_phone_idx').on(table.normalizedPhone),
     index('suppliers_status_idx').on(table.status),
     index('suppliers_name_idx').on(table.name),
@@ -124,11 +183,14 @@ export const suppliers = sqliteTable(
   ]
 );
 
-// 5. Customers
+// 5. Customers (Shop-scoped, each shop has its own CUS-WALKIN)
 export const customers = sqliteTable(
   'customers',
   {
     id: integer('id').primaryKey({ autoIncrement: true }),
+    shopId: integer('shop_id')
+      .references(() => shops.id)
+      .notNull(),
     customerCode: text('customer_code'),
     name: text('name').notNull(),
     phone: text('phone'),
@@ -147,9 +209,11 @@ export const customers = sqliteTable(
     updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
   },
   (table) => [
-    uniqueIndex('customers_code_uidx').on(table.customerCode),
+    uniqueIndex('customers_shop_code_uidx').on(table.shopId, table.customerCode),
     index('customers_phone_idx').on(table.phone),
-    uniqueIndex('customers_normalized_phone_uidx').on(table.normalizedPhone),
+    uniqueIndex('customers_shop_normalized_phone_uidx').on(table.shopId, table.normalizedPhone),
+    index('customers_shop_status_idx').on(table.shopId, table.status),
+    index('customers_shop_walkin_idx').on(table.shopId, table.isWalkIn),
     index('customers_status_idx').on(table.status),
     index('customers_city_idx').on(table.city),
     index('customers_name_idx').on(table.name),
@@ -179,64 +243,71 @@ export const chartOfAccounts = sqliteTable(
   ]
 );
 
-// 7. Shop Settings
-export const shopSettings = sqliteTable('shop_settings', {
-  id: integer('id').primaryKey({ autoIncrement: true }),
-  appName: text('app_name').notNull().default('VelaCore'),
-  shopName: text('shop_name').notNull().default('VelaCore Retail Store'),
-  shopLogoUrl: text('shop_logo_url'),
-  contactNumber: text('contact_number').notNull().default('+92 300 0000000'),
-  shopEmail: text('shop_email'),
-  shopAddress: text('shop_address').notNull().default('Karachi, Pakistan'),
-  currency: text('currency').notNull().default('PKR'),
-  timezone: text('timezone').notNull().default('Asia/Karachi'),
-  invoiceFooter: text('invoice_footer').notNull().default('Thank you for shopping with us!'),
-  returnPolicy: text('return_policy')
-    .notNull()
-    .default('Valid returns accepted within 7 days with original invoice.'),
-  thankYouMessage: text('thank_you_message')
-    .notNull()
-    .default('Thank you for shopping with VelaCore!'),
-  defaultInvoiceLayout: text('default_invoice_layout').notNull().default('classic'), // 'classic' | 'compact' | 'modern'
-  thermalPaperWidth: text('thermal_paper_width').notNull().default('80mm'), // '58mm' | '80mm' | 'A4'
-  showSkuOnInvoice: integer('show_sku_on_invoice', { mode: 'boolean' }).notNull().default(true),
-  showSellerOnInvoice: integer('show_seller_on_invoice', { mode: 'boolean' }).notNull().default(true),
-  defaultLowStockLevel: integer('default_low_stock_level').notNull().default(5),
-  sellerMaxDiscountPercent: integer('seller_max_discount_percent').notNull().default(0),
-  allowSellerPriceOverride: integer('allow_seller_price_override', { mode: 'boolean' }).notNull().default(false),
-  paymentMethods: text('payment_methods', { mode: 'json' })
-    .$type<string[]>()
-    .notNull()
-    .default(['Cash', 'Bank Transfer', 'Digital Payment']),
-  defaultDashboardPreset: text('default_dashboard_preset').notNull().default('today'),
-  themePreference: text('theme_preference').notNull().default('light'), // 'light' | 'dark' | 'system'
-  loginWelcomeSubtitle: text('login_welcome_subtitle'),
-  currencyDisplayFormat: text('currency_display_format').notNull().default('Rs.'), // 'Rs.' | 'PKR'
-  dateFormat: text('date_format').notNull().default('DD MMM YYYY'),
-  showReturnPolicyOnInvoice: integer('show_return_policy_on_invoice', { mode: 'boolean' }).notNull().default(true),
-  allowNegativeStock: integer('allow_negative_stock', { mode: 'boolean' }).notNull().default(false),
-  batchTrackingDefault: integer('batch_tracking_default', { mode: 'boolean' }).notNull().default(true),
-  expiryTrackingDefault: integer('expiry_tracking_default', { mode: 'boolean' }).notNull().default(true),
-  stockCountDiscrepancyNoteRequired: integer('stock_count_discrepancy_note_required', { mode: 'boolean' })
-    .notNull()
-    .default(true),
-  defaultPaymentMethod: text('default_payment_method').notNull().default('Cash'),
-  customerSelectionOptional: integer('customer_selection_optional', { mode: 'boolean' }).notNull().default(true),
-  defaultWalkInCustomerEnabled: integer('default_walk_in_customer_enabled', { mode: 'boolean' }).notNull().default(true),
-  autoPrintReceipt: integer('auto_print_receipt', { mode: 'boolean' }).notNull().default(false),
-  posSearchMode: text('pos_search_mode').notNull().default('instant'), // 'instant' | 'barcode_priority'
-  supportedRefundMethods: text('supported_refund_methods', { mode: 'json' })
-    .$type<string[]>()
-    .notNull()
-    .default(['cash', 'bank_transfer', 'digital', 'store_credit', 'balance_adjustment']),
-  refundReminderHours: integer('refund_reminder_hours').notNull().default(24),
-  sessionTimeoutMinutes: integer('session_timeout_minutes').notNull().default(720),
-  maxLoginAttempts: integer('max_login_attempts').notNull().default(5),
-  autoBackupEnabled: integer('auto_backup_enabled', { mode: 'boolean' }).notNull().default(false),
-  autoBackupFrequency: text('auto_backup_frequency').notNull().default('daily'), // 'daily' | 'weekly'
-  backupRetentionDays: integer('backup_retention_days').notNull().default(30),
-  updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
-});
+// 7. Shop Settings (1 row per shop_id for shop branding, receipts, POS & policies)
+export const shopSettings = sqliteTable(
+  'shop_settings',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    shopId: integer('shop_id')
+      .references(() => shops.id)
+      .notNull(),
+    appName: text('app_name').notNull().default('VelaCore'),
+    shopName: text('shop_name').notNull().default('VelaCore Retail Store'),
+    shopLogoUrl: text('shop_logo_url'),
+    contactNumber: text('contact_number').notNull().default('+92 300 0000000'),
+    shopEmail: text('shop_email'),
+    shopAddress: text('shop_address').notNull().default('Karachi, Pakistan'),
+    currency: text('currency').notNull().default('PKR'),
+    timezone: text('timezone').notNull().default('Asia/Karachi'),
+    invoiceFooter: text('invoice_footer').notNull().default('Thank you for shopping with us!'),
+    returnPolicy: text('return_policy')
+      .notNull()
+      .default('Valid returns accepted within 7 days with original invoice.'),
+    thankYouMessage: text('thank_you_message')
+      .notNull()
+      .default('Thank you for shopping with VelaCore!'),
+    defaultInvoiceLayout: text('default_invoice_layout').notNull().default('classic'), // 'classic' | 'compact' | 'modern'
+    thermalPaperWidth: text('thermal_paper_width').notNull().default('80mm'), // '58mm' | '80mm' | 'A4'
+    showSkuOnInvoice: integer('show_sku_on_invoice', { mode: 'boolean' }).notNull().default(true),
+    showSellerOnInvoice: integer('show_seller_on_invoice', { mode: 'boolean' }).notNull().default(true),
+    defaultLowStockLevel: integer('default_low_stock_level').notNull().default(5),
+    sellerMaxDiscountPercent: integer('seller_max_discount_percent').notNull().default(0),
+    allowSellerPriceOverride: integer('allow_seller_price_override', { mode: 'boolean' }).notNull().default(false),
+    paymentMethods: text('payment_methods', { mode: 'json' })
+      .$type<string[]>()
+      .notNull()
+      .default(['Cash', 'Bank Transfer', 'Digital Payment']),
+    defaultDashboardPreset: text('default_dashboard_preset').notNull().default('today'),
+    themePreference: text('theme_preference').notNull().default('light'), // 'light' | 'dark' | 'system'
+    loginWelcomeSubtitle: text('login_welcome_subtitle'),
+    currencyDisplayFormat: text('currency_display_format').notNull().default('Rs.'), // 'Rs.' | 'PKR'
+    dateFormat: text('date_format').notNull().default('DD MMM YYYY'),
+    showReturnPolicyOnInvoice: integer('show_return_policy_on_invoice', { mode: 'boolean' }).notNull().default(true),
+    allowNegativeStock: integer('allow_negative_stock', { mode: 'boolean' }).notNull().default(false),
+    batchTrackingDefault: integer('batch_tracking_default', { mode: 'boolean' }).notNull().default(true),
+    expiryTrackingDefault: integer('expiry_tracking_default', { mode: 'boolean' }).notNull().default(true),
+    stockCountDiscrepancyNoteRequired: integer('stock_count_discrepancy_note_required', { mode: 'boolean' })
+      .notNull()
+      .default(true),
+    defaultPaymentMethod: text('default_payment_method').notNull().default('Cash'),
+    customerSelectionOptional: integer('customer_selection_optional', { mode: 'boolean' }).notNull().default(true),
+    defaultWalkInCustomerEnabled: integer('default_walk_in_customer_enabled', { mode: 'boolean' }).notNull().default(true),
+    autoPrintReceipt: integer('auto_print_receipt', { mode: 'boolean' }).notNull().default(false),
+    posSearchMode: text('pos_search_mode').notNull().default('instant'), // 'instant' | 'barcode_priority'
+    supportedRefundMethods: text('supported_refund_methods', { mode: 'json' })
+      .$type<string[]>()
+      .notNull()
+      .default(['cash', 'bank_transfer', 'digital', 'store_credit', 'balance_adjustment']),
+    refundReminderHours: integer('refund_reminder_hours').notNull().default(24),
+    sessionTimeoutMinutes: integer('session_timeout_minutes').notNull().default(720),
+    maxLoginAttempts: integer('max_login_attempts').notNull().default(5),
+    autoBackupEnabled: integer('auto_backup_enabled', { mode: 'boolean' }).notNull().default(false),
+    autoBackupFrequency: text('auto_backup_frequency').notNull().default('daily'), // 'daily' | 'weekly'
+    backupRetentionDays: integer('backup_retention_days').notNull().default(30),
+    updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
+  },
+  (table) => [uniqueIndex('shop_settings_shop_uidx').on(table.shopId)]
+);
 
 // ============================================================================
 // TIER 2: DIRECT ROOT CHILDREN
@@ -251,6 +322,7 @@ export const sessions = sqliteTable(
     userId: integer('user_id')
       .references(() => users.id, { onDelete: 'cascade' })
       .notNull(),
+    activeShopId: integer('active_shop_id').references(() => shops.id),
     userAgent: text('user_agent'),
     ipAddress: text('ip_address'),
     expiresAt: integer('expires_at', { mode: 'timestamp_ms' }).notNull(),
@@ -264,30 +336,62 @@ export const sessions = sqliteTable(
   ]
 );
 
-// 9. Uploaded Assets (R2 metadata; dataBase64 retained nullable for legacy read-only compatibility)
-export const uploadedAssets = sqliteTable('uploaded_assets', {
-  id: integer('id').primaryKey({ autoIncrement: true }),
-  storageKey: text('storage_key').notNull().unique(),
-  fileName: text('file_name').notNull(),
-  mimeType: text('mime_type').notNull(),
-  sizeBytes: integer('size_bytes').notNull(),
-  checksumSha256: text('checksum_sha256'),
-  dataBase64: text('data_base64'),
-  r2Url: text('r2_url'),
-  uploadedBy: integer('uploaded_by')
-    .references(() => users.id)
-    .notNull(),
-  createdAt: integer('created_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
-});
+// 8b. Owner Action Confirmations (Short-lived single-use server-side password re-auth tokens)
+export const ownerActionConfirmations = sqliteTable(
+  'owner_action_confirmations',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    tokenHash: text('token_hash').notNull().unique(),
+    ownerUserId: integer('owner_user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    actionType: text('action_type').notNull(), // 'delete' | 'void' | 'edit' | 'archive' | 'shop_manage' | 'user_manage'
+    entityType: text('entity_type').notNull(),
+    entityId: text('entity_id'),
+    shopId: integer('shop_id').references(() => shops.id),
+    ipAddress: text('ip_address'),
+    expiresAt: integer('expires_at', { mode: 'timestamp_ms' }).notNull(),
+    usedAt: integer('used_at', { mode: 'timestamp_ms' }),
+    createdAt: integer('created_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
+  },
+  (table) => [
+    index('owner_action_conf_owner_idx').on(table.ownerUserId),
+    index('owner_action_conf_expires_idx').on(table.expiresAt),
+  ]
+);
 
-// 10. Products
+// 9. Uploaded Assets (R2 metadata; shop-scoped for strict tenant isolation)
+export const uploadedAssets = sqliteTable(
+  'uploaded_assets',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    shopId: integer('shop_id').references(() => shops.id),
+    storageKey: text('storage_key').notNull().unique(),
+    fileName: text('file_name').notNull(),
+    mimeType: text('mime_type').notNull(),
+    sizeBytes: integer('size_bytes').notNull(),
+    checksumSha256: text('checksum_sha256'),
+    dataBase64: text('data_base64'),
+    r2Url: text('r2_url'),
+    uploadedBy: integer('uploaded_by')
+      .references(() => users.id)
+      .notNull(),
+    createdAt: integer('created_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
+  },
+  (table) => [index('uploaded_assets_shop_idx').on(table.shopId)]
+);
+
+// 10. Products (Shop-scoped)
 export const products = sqliteTable(
   'products',
   {
     id: integer('id').primaryKey({ autoIncrement: true }),
-    sku: text('sku').notNull().unique(),
+    shopId: integer('shop_id')
+      .references(() => shops.id)
+      .notNull(),
+    sku: text('sku').notNull(),
     normalizedSku: text('normalized_sku'),
-    barcode: text('barcode').unique(),
+    barcode: text('barcode'),
     normalizedBarcode: text('normalized_barcode'),
     name: text('name').notNull(),
     categoryId: integer('category_id').references(() => categories.id),
@@ -310,8 +414,12 @@ export const products = sqliteTable(
     updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
   },
   (table) => [
-    uniqueIndex('products_normalized_sku_uidx').on(table.normalizedSku),
-    uniqueIndex('products_normalized_barcode_uidx').on(table.normalizedBarcode),
+    uniqueIndex('products_shop_sku_uidx').on(table.shopId, table.sku),
+    uniqueIndex('products_shop_normalized_sku_uidx').on(table.shopId, table.normalizedSku),
+    uniqueIndex('products_shop_barcode_uidx').on(table.shopId, table.barcode),
+    uniqueIndex('products_shop_normalized_barcode_uidx').on(table.shopId, table.normalizedBarcode),
+    index('products_shop_status_idx').on(table.shopId, table.status),
+    index('products_shop_category_idx').on(table.shopId, table.categoryId),
     index('products_name_idx').on(table.name),
     index('products_category_idx').on(table.categoryId),
     index('products_status_idx').on(table.status),
@@ -341,13 +449,14 @@ export const supplierNotes = sqliteTable(
   ]
 );
 
-// 12. Expense Categories
+// 12. Expense Categories (NULL shop_id = global defaults, non-null = shop custom)
 export const expenseCategories = sqliteTable(
   'expense_categories',
   {
     id: integer('id').primaryKey({ autoIncrement: true }),
+    shopId: integer('shop_id').references(() => shops.id),
     name: text('name').notNull(),
-    normalizedName: text('normalized_name').notNull().unique(),
+    normalizedName: text('normalized_name').notNull(),
     accountId: integer('account_id')
       .references(() => chartOfAccounts.id)
       .notNull(),
@@ -357,7 +466,11 @@ export const expenseCategories = sqliteTable(
     createdAt: integer('created_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
     updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
   },
-  (table) => [index('expense_categories_status_idx').on(table.status)]
+  (table) => [
+    uniqueIndex('expense_categories_shop_norm_uidx').on(table.shopId, table.normalizedName),
+    index('expense_categories_shop_status_idx').on(table.shopId, table.status),
+    index('expense_categories_status_idx').on(table.status),
+  ]
 );
 
 // 13. Audit Logs
@@ -365,9 +478,11 @@ export const auditLogs = sqliteTable(
   'audit_logs',
   {
     id: integer('id').primaryKey({ autoIncrement: true }),
+    shopId: integer('shop_id').references(() => shops.id),
     userId: integer('user_id').references(() => users.id),
     userRole: text('user_role').notNull(),
     action: text('action').notNull(),
+    actionResult: text('action_result').notNull().default('allowed'), // 'allowed' | 'denied' | 'failed'
     entityType: text('entity_type').notNull(),
     entityId: text('entity_id'),
     previousValues: text('previous_values', { mode: 'json' }).$type<unknown>(),
@@ -376,6 +491,7 @@ export const auditLogs = sqliteTable(
     createdAt: integer('created_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
   },
   (table) => [
+    index('audit_logs_shop_created_idx').on(table.shopId, table.createdAt),
     index('audit_logs_created_at_idx').on(table.createdAt),
     index('audit_logs_entity_idx').on(table.entityType, table.entityId),
   ]
@@ -386,6 +502,7 @@ export const notifications = sqliteTable(
   'notifications',
   {
     id: integer('id').primaryKey({ autoIncrement: true }),
+    shopId: integer('shop_id').references(() => shops.id),
     recipientUserId: integer('recipient_user_id')
       .references(() => users.id, { onDelete: 'cascade' })
       .notNull(),
@@ -404,6 +521,7 @@ export const notifications = sqliteTable(
     createdAt: integer('created_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
   },
   (table) => [
+    index('notifications_shop_created_idx').on(table.shopId, table.createdAt),
     index('notifications_recipient_read_created_idx').on(
       table.recipientUserId,
       table.isRead,
@@ -415,44 +533,51 @@ export const notifications = sqliteTable(
   ]
 );
 
-// 15. Shop Notification Settings
-export const shopNotificationSettings = sqliteTable('shop_notification_settings', {
-  id: integer('id').primaryKey({ autoIncrement: true }),
-  lowStockAlertEnabled: integer('low_stock_alert_enabled', { mode: 'boolean' }).notNull().default(true),
-  lowStockThresholdOverride: integer('low_stock_threshold_override'),
-  expiryAlertDaysJson: text('expiry_alert_days_json', { mode: 'json' })
-    .$type<number[]>()
-    .notNull()
-    .default([7, 30, 60, 90]),
-  expiryAlertsEnabled: integer('expiry_alerts_enabled', { mode: 'boolean' }).notNull().default(true),
-  pendingRefundAlertHours: integer('pending_refund_alert_hours').notNull().default(24),
-  pendingRefundAlertsEnabled: integer('pending_refund_alerts_enabled', { mode: 'boolean' }).notNull().default(true),
-  customerBalanceThresholdPaisa: integer('customer_balance_threshold_paisa', { mode: 'number' })
-    .notNull()
-    .default(500000),
-  customerOverdueDays: integer('customer_overdue_days').notNull().default(14),
-  customerBalanceAlertsEnabled: integer('customer_balance_alerts_enabled', { mode: 'boolean' }).notNull().default(true),
-  supplierPaymentAlertDays: integer('supplier_payment_alert_days').notNull().default(7),
-  supplierBalanceThresholdPaisa: integer('supplier_balance_threshold_paisa', { mode: 'number' })
-    .notNull()
-    .default(500000),
-  supplierAlertsEnabled: integer('supplier_alerts_enabled', { mode: 'boolean' }).notNull().default(true),
-  largeAdjustmentThresholdUnits: integer('large_adjustment_threshold_units').notNull().default(20),
-  largeStockLossThresholdPaisa: integer('large_stock_loss_threshold_paisa', { mode: 'number' })
-    .notNull()
-    .default(500000),
-  dailySummaryEnabled: integer('daily_summary_enabled', { mode: 'boolean' }).notNull().default(true),
-  weeklySummaryEnabled: integer('weekly_summary_enabled', { mode: 'boolean' }).notNull().default(true),
-  dailySummaryTimeKarachi: text('daily_summary_time_karachi').notNull().default('21:00'),
-  weeklySummaryDayOfWeek: integer('weekly_summary_day_of_week').notNull().default(0),
-  retentionDays: integer('retention_days').notNull().default(90),
-  optionalChannelsJson: text('optional_channels_json', { mode: 'json' })
-    .$type<{ emailEnabled: boolean; smsEnabled: boolean; whatsappEnabled: boolean }>()
-    .notNull()
-    .default({ emailEnabled: false, smsEnabled: false, whatsappEnabled: false }),
-  updatedBy: integer('updated_by').references(() => users.id),
-  updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
-});
+// 15. Shop Notification Settings (1 row per shop_id)
+export const shopNotificationSettings = sqliteTable(
+  'shop_notification_settings',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    shopId: integer('shop_id')
+      .references(() => shops.id)
+      .notNull(),
+    lowStockAlertEnabled: integer('low_stock_alert_enabled', { mode: 'boolean' }).notNull().default(true),
+    lowStockThresholdOverride: integer('low_stock_threshold_override'),
+    expiryAlertDaysJson: text('expiry_alert_days_json', { mode: 'json' })
+      .$type<number[]>()
+      .notNull()
+      .default([7, 30, 60, 90]),
+    expiryAlertsEnabled: integer('expiry_alerts_enabled', { mode: 'boolean' }).notNull().default(true),
+    pendingRefundAlertHours: integer('pending_refund_alert_hours').notNull().default(24),
+    pendingRefundAlertsEnabled: integer('pending_refund_alerts_enabled', { mode: 'boolean' }).notNull().default(true),
+    customerBalanceThresholdPaisa: integer('customer_balance_threshold_paisa', { mode: 'number' })
+      .notNull()
+      .default(500000),
+    customerOverdueDays: integer('customer_overdue_days').notNull().default(14),
+    customerBalanceAlertsEnabled: integer('customer_balance_alerts_enabled', { mode: 'boolean' }).notNull().default(true),
+    supplierPaymentAlertDays: integer('supplier_payment_alert_days').notNull().default(7),
+    supplierBalanceThresholdPaisa: integer('supplier_balance_threshold_paisa', { mode: 'number' })
+      .notNull()
+      .default(500000),
+    supplierAlertsEnabled: integer('supplier_alerts_enabled', { mode: 'boolean' }).notNull().default(true),
+    largeAdjustmentThresholdUnits: integer('large_adjustment_threshold_units').notNull().default(20),
+    largeStockLossThresholdPaisa: integer('large_stock_loss_threshold_paisa', { mode: 'number' })
+      .notNull()
+      .default(500000),
+    dailySummaryEnabled: integer('daily_summary_enabled', { mode: 'boolean' }).notNull().default(true),
+    weeklySummaryEnabled: integer('weekly_summary_enabled', { mode: 'boolean' }).notNull().default(true),
+    dailySummaryTimeKarachi: text('daily_summary_time_karachi').notNull().default('21:00'),
+    weeklySummaryDayOfWeek: integer('weekly_summary_day_of_week').notNull().default(0),
+    retentionDays: integer('retention_days').notNull().default(90),
+    optionalChannelsJson: text('optional_channels_json', { mode: 'json' })
+      .$type<{ emailEnabled: boolean; smsEnabled: boolean; whatsappEnabled: boolean }>()
+      .notNull()
+      .default({ emailEnabled: false, smsEnabled: false, whatsappEnabled: false }),
+    updatedBy: integer('updated_by').references(() => users.id),
+    updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
+  },
+  (table) => [uniqueIndex('shop_notif_settings_shop_uidx').on(table.shopId)]
+);
 
 // 16. User Notification Preferences (Non-autoincrement PK -> users.id)
 export const userNotificationPreferences = sqliteTable('user_notification_preferences', {
@@ -554,11 +679,14 @@ export const customerNotes = sqliteTable(
   ]
 );
 
-// 20. Inventory Balances
+// 20. Inventory Balances (Shop-scoped)
 export const inventoryBalances = sqliteTable(
   'inventory_balances',
   {
     id: integer('id').primaryKey({ autoIncrement: true }),
+    shopId: integer('shop_id')
+      .references(() => shops.id)
+      .notNull(),
     productId: integer('product_id')
       .references(() => products.id)
       .notNull(),
@@ -569,14 +697,20 @@ export const inventoryBalances = sqliteTable(
     openingStockInitialized: integer('opening_stock_initialized', { mode: 'boolean' }).notNull().default(false),
     updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
   },
-  (table) => [uniqueIndex('inventory_balances_product_uidx').on(table.productId)]
+  (table) => [
+    uniqueIndex('inventory_balances_product_uidx').on(table.productId),
+    index('inventory_balances_shop_idx').on(table.shopId),
+  ]
 );
 
-// 21. Product Price History
+// 21. Product Price History (Shop-scoped)
 export const productPriceHistory = sqliteTable(
   'product_price_history',
   {
     id: integer('id').primaryKey({ autoIncrement: true }),
+    shopId: integer('shop_id')
+      .references(() => shops.id)
+      .notNull(),
     productId: integer('product_id')
       .references(() => products.id)
       .notNull(),
@@ -593,7 +727,10 @@ export const productPriceHistory = sqliteTable(
     reason: text('reason'),
     createdAt: integer('created_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
   },
-  (table) => [index('price_history_product_idx').on(table.productId)]
+  (table) => [
+    index('price_history_product_idx').on(table.productId),
+    index('price_history_shop_idx').on(table.shopId, table.productId),
+  ]
 );
 
 // 22. Product Alert States (Non-autoincrement PK -> products.id)
@@ -664,11 +801,14 @@ export const databaseRestoreLogs = sqliteTable(
 // TIER 4: PURCHASING & BATCH INVENTORY
 // ============================================================================
 
-// 26. Stock Purchases
+// 26. Stock Purchases (Shop-scoped)
 export const stockPurchases = sqliteTable(
   'stock_purchases',
   {
     id: integer('id').primaryKey({ autoIncrement: true }),
+    shopId: integer('shop_id')
+      .references(() => shops.id)
+      .notNull(),
     purchaseNumber: text('purchase_number').notNull().unique(),
     supplierId: integer('supplier_id').references(() => suppliers.id),
     supplierName: text('supplier_name'),
@@ -699,6 +839,8 @@ export const stockPurchases = sqliteTable(
     updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
   },
   (table) => [
+    index('stock_purchases_shop_date_idx').on(table.shopId, table.purchaseDate),
+    index('stock_purchases_shop_status_idx').on(table.shopId, table.purchaseStatus),
     index('stock_purchases_date_idx').on(table.purchaseDate),
     index('stock_purchases_supplier_idx').on(table.supplierId),
     index('stock_purchases_status_idx').on(table.purchaseStatus),
@@ -731,11 +873,14 @@ export const stockPurchaseItems = sqliteTable(
   (table) => [index('stock_purchase_items_purchase_idx').on(table.purchaseId)]
 );
 
-// 28. Purchase Payments
+// 28. Purchase Payments (Shop-scoped)
 export const purchasePayments = sqliteTable(
   'purchase_payments',
   {
     id: integer('id').primaryKey({ autoIncrement: true }),
+    shopId: integer('shop_id')
+      .references(() => shops.id)
+      .notNull(),
     paymentNumber: text('payment_number').notNull().unique(),
     purchaseId: integer('purchase_id')
       .references(() => stockPurchases.id)
@@ -753,17 +898,21 @@ export const purchasePayments = sqliteTable(
     createdAt: integer('created_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
   },
   (table) => [
+    index('purchase_payments_shop_paid_idx').on(table.shopId, table.paidAt),
     index('purchase_payments_purchase_idx').on(table.purchaseId),
     index('purchase_payments_paid_at_idx').on(table.paidAt),
     uniqueIndex('purchase_payments_idempotency_uidx').on(table.idempotencyKey),
   ]
 );
 
-// 29. Inventory Batches
+// 29. Inventory Batches (Shop-scoped)
 export const inventoryBatches = sqliteTable(
   'inventory_batches',
   {
     id: integer('id').primaryKey({ autoIncrement: true }),
+    shopId: integer('shop_id')
+      .references(() => shops.id)
+      .notNull(),
     batchNumber: text('batch_number').notNull(),
     productId: integer('product_id')
       .references(() => products.id)
@@ -794,6 +943,7 @@ export const inventoryBatches = sqliteTable(
     updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
   },
   (table) => [
+    index('inv_batches_shop_status_expiry_idx').on(table.shopId, table.status, table.expiryDate),
     index('inv_batches_product_number_idx').on(table.productId, table.batchNumber),
     index('inv_batches_product_status_idx').on(table.productId, table.status),
     index('inv_batches_status_expiry_idx').on(table.status, table.expiryDate),
@@ -832,11 +982,14 @@ export const stockPurchaseBatchAllocations = sqliteTable(
   ]
 );
 
-// 31. Inventory Movements
+// 31. Inventory Movements (Shop-scoped)
 export const inventoryMovements = sqliteTable(
   'inventory_movements',
   {
     id: integer('id').primaryKey({ autoIncrement: true }),
+    shopId: integer('shop_id')
+      .references(() => shops.id)
+      .notNull(),
     productId: integer('product_id')
       .references(() => products.id)
       .notNull(),
@@ -861,6 +1014,7 @@ export const inventoryMovements = sqliteTable(
     createdAt: integer('created_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
   },
   (table) => [
+    index('inv_movements_shop_created_idx').on(table.shopId, table.createdAt),
     index('inv_movements_product_idx').on(table.productId),
     index('inv_movements_batch_idx').on(table.batchId),
     index('inv_movements_created_at_idx').on(table.createdAt),
@@ -869,11 +1023,14 @@ export const inventoryMovements = sqliteTable(
   ]
 );
 
-// 32. Stock Counts
+// 32. Stock Counts (Shop-scoped)
 export const stockCounts = sqliteTable(
   'stock_counts',
   {
     id: integer('id').primaryKey({ autoIncrement: true }),
+    shopId: integer('shop_id')
+      .references(() => shops.id)
+      .notNull(),
     countNumber: text('count_number').notNull().unique(),
     status: text('status').notNull().default('in_progress'), // 'draft' | 'in_progress' | 'completed' | 'cancelled'
     scopeType: text('scope_type').notNull().default('full'), // 'full' | 'category' | 'custom'
@@ -893,6 +1050,7 @@ export const stockCounts = sqliteTable(
     updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
   },
   (table) => [
+    index('stock_counts_shop_status_idx').on(table.shopId, table.status),
     index('stock_counts_status_idx').on(table.status),
     index('stock_counts_started_at_idx').on(table.startedAt),
     uniqueIndex('stock_counts_idempotency_uidx').on(table.idempotencyKey),
@@ -935,11 +1093,14 @@ export const stockCountItems = sqliteTable(
 // TIER 5: SALES, RETURNS, REFUNDS, PAYMENTS, INVOICES
 // ============================================================================
 
-// 34. Orders
+// 34. Orders (Shop-scoped)
 export const orders = sqliteTable(
   'orders',
   {
     id: integer('id').primaryKey({ autoIncrement: true }),
+    shopId: integer('shop_id')
+      .references(() => shops.id)
+      .notNull(),
     orderNumber: text('order_number').notNull().unique(),
     invoiceNumber: text('invoice_number').notNull().unique(),
     idempotencyKey: text('idempotency_key').unique(),
@@ -973,6 +1134,8 @@ export const orders = sqliteTable(
     updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
   },
   (table) => [
+    index('orders_shop_sold_at_idx').on(table.shopId, table.soldAt),
+    index('orders_shop_status_sold_idx').on(table.shopId, table.orderStatus, table.soldAt),
     index('orders_seller_idx').on(table.sellerId),
     index('orders_customer_idx').on(table.customerId),
     index('orders_created_at_idx').on(table.createdAt),
@@ -1049,11 +1212,14 @@ export const saleBatchAllocations = sqliteTable(
   ]
 );
 
-// 37. Returns
+// 37. Returns (Shop-scoped)
 export const returns = sqliteTable(
   'returns',
   {
     id: integer('id').primaryKey({ autoIncrement: true }),
+    shopId: integer('shop_id')
+      .references(() => shops.id)
+      .notNull(),
     returnNumber: text('return_number').notNull().unique(),
     idempotencyKey: text('idempotency_key').unique(),
     orderId: integer('order_id')
@@ -1079,6 +1245,7 @@ export const returns = sqliteTable(
     updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
   },
   (table) => [
+    index('returns_shop_created_idx').on(table.shopId, table.createdAt),
     index('returns_order_idx').on(table.orderId),
     index('returns_seller_idx').on(table.sellerId),
     index('returns_created_at_idx').on(table.createdAt),
@@ -1154,11 +1321,14 @@ export const returnBatchAllocations = sqliteTable(
   ]
 );
 
-// 40. Refunds
+// 40. Refunds (Shop-scoped)
 export const refunds = sqliteTable(
   'refunds',
   {
     id: integer('id').primaryKey({ autoIncrement: true }),
+    shopId: integer('shop_id')
+      .references(() => shops.id)
+      .notNull(),
     refundNumber: text('refund_number').notNull().unique(),
     returnId: integer('return_id')
       .references(() => returns.id, { onDelete: 'cascade' })
@@ -1182,6 +1352,7 @@ export const refunds = sqliteTable(
     createdAt: integer('created_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
   },
   (table) => [
+    index('refunds_shop_refunded_idx').on(table.shopId, table.refundedAt),
     index('refunds_return_idx').on(table.returnId),
     index('refunds_order_idx').on(table.orderId),
     index('refunds_processed_by_idx').on(table.processedByUserId),
@@ -1189,11 +1360,14 @@ export const refunds = sqliteTable(
   ]
 );
 
-// 41. Payments
+// 41. Payments (Shop-scoped)
 export const payments = sqliteTable(
   'payments',
   {
     id: integer('id').primaryKey({ autoIncrement: true }),
+    shopId: integer('shop_id')
+      .references(() => shops.id)
+      .notNull(),
     paymentNumber: text('payment_number').notNull().unique(),
     referenceType: text('reference_type').notNull(), // 'order' | 'return' | 'adjustment'
     referenceId: integer('reference_id').notNull(),
@@ -1217,6 +1391,8 @@ export const payments = sqliteTable(
     createdAt: integer('created_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
   },
   (table) => [
+    index('payments_shop_received_idx').on(table.shopId, table.receivedAt),
+    index('payments_shop_tx_received_idx').on(table.shopId, table.transactionType, table.receivedAt),
     index('payments_order_idx').on(table.orderId),
     index('payments_return_idx').on(table.returnId),
     index('payments_created_at_idx').on(table.createdAt),
@@ -1230,11 +1406,14 @@ export const payments = sqliteTable(
   ]
 );
 
-// 42. Invoices
+// 42. Invoices (Shop-scoped)
 export const invoices = sqliteTable(
   'invoices',
   {
     id: integer('id').primaryKey({ autoIncrement: true }),
+    shopId: integer('shop_id')
+      .references(() => shops.id)
+      .notNull(),
     invoiceNumber: text('invoice_number').notNull().unique(),
     orderId: integer('order_id')
       .references(() => orders.id)
@@ -1278,17 +1457,21 @@ export const invoices = sqliteTable(
   },
   (table) => [
     uniqueIndex('invoices_order_uidx').on(table.orderId),
+    index('invoices_shop_issued_idx').on(table.shopId, table.issuedAt),
     index('invoices_seller_idx').on(table.sellerId),
     index('invoices_issued_at_idx').on(table.issuedAt),
     index('invoices_status_idx').on(table.invoiceStatus),
   ]
 );
 
-// 43. Payment Receipts
+// 43. Payment Receipts (Shop-scoped)
 export const paymentReceipts = sqliteTable(
   'payment_receipts',
   {
     id: integer('id').primaryKey({ autoIncrement: true }),
+    shopId: integer('shop_id')
+      .references(() => shops.id)
+      .notNull(),
     receiptNumber: text('receipt_number').notNull().unique(),
     paymentId: integer('payment_id')
       .references(() => payments.id)
@@ -1319,6 +1502,7 @@ export const paymentReceipts = sqliteTable(
   },
   (table) => [
     uniqueIndex('payment_receipts_payment_uidx').on(table.paymentId),
+    index('payment_receipts_shop_received_idx').on(table.shopId, table.receivedAt),
     index('payment_receipts_order_idx').on(table.orderId),
     index('payment_receipts_seller_idx').on(table.sellerId),
     index('payment_receipts_received_at_idx').on(table.receivedAt),
@@ -1329,11 +1513,14 @@ export const paymentReceipts = sqliteTable(
 // TIER 6: ACCOUNTING & EXPENSES
 // ============================================================================
 
-// 44. Expenses
+// 44. Expenses (Shop-scoped)
 export const expenses = sqliteTable(
   'expenses',
   {
     id: integer('id').primaryKey({ autoIncrement: true }),
+    shopId: integer('shop_id')
+      .references(() => shops.id)
+      .notNull(),
     expenseNumber: text('expense_number').notNull().unique(),
     category: text('category').notNull(),
     categoryId: integer('category_id').references(() => expenseCategories.id),
@@ -1361,6 +1548,8 @@ export const expenses = sqliteTable(
     updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
   },
   (table) => [
+    index('expenses_shop_date_idx').on(table.shopId, table.expenseDate),
+    index('expenses_shop_status_idx').on(table.shopId, table.status),
     index('expenses_date_idx').on(table.expenseDate),
     index('expenses_status_idx').on(table.status),
     index('expenses_category_idx').on(table.categoryId),
@@ -1368,11 +1557,14 @@ export const expenses = sqliteTable(
   ]
 );
 
-// 45. Expense Payments
+// 45. Expense Payments (Shop-scoped)
 export const expensePayments = sqliteTable(
   'expense_payments',
   {
     id: integer('id').primaryKey({ autoIncrement: true }),
+    shopId: integer('shop_id')
+      .references(() => shops.id)
+      .notNull(),
     paymentNumber: text('payment_number').notNull().unique(),
     expenseId: integer('expense_id')
       .references(() => expenses.id)
@@ -1393,17 +1585,21 @@ export const expensePayments = sqliteTable(
     createdAt: integer('created_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
   },
   (table) => [
+    index('exp_pay_shop_paid_idx').on(table.shopId, table.paidAt),
     index('exp_pay_expense_idx').on(table.expenseId),
     index('exp_pay_paid_at_idx').on(table.paidAt),
     uniqueIndex('exp_pay_idempotency_uidx').on(table.idempotencyKey),
   ]
 );
 
-// 46. Double-Entry Journal Entries Header
+// 46. Double-Entry Journal Entries Header (Shop-scoped)
 export const journalEntries = sqliteTable(
   'journal_entries',
   {
     id: integer('id').primaryKey({ autoIncrement: true }),
+    shopId: integer('shop_id')
+      .references(() => shops.id)
+      .notNull(),
     entryNumber: text('entry_number').notNull().unique(),
     entryDate: integer('entry_date', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
     description: text('description').notNull(),
@@ -1424,6 +1620,8 @@ export const journalEntries = sqliteTable(
   (table) => [
     uniqueIndex('je_source_uidx').on(table.sourceType, table.sourceId, table.sourceEvent),
     uniqueIndex('je_idempotency_uidx').on(table.idempotencyKey),
+    index('je_shop_date_idx').on(table.shopId, table.entryDate),
+    index('je_shop_status_date_idx').on(table.shopId, table.status, table.entryDate),
     index('je_entry_date_idx').on(table.entryDate),
     index('je_status_entry_date_idx').on(table.status, table.entryDate),
     index('je_source_lookup_idx').on(table.sourceType, table.sourceId),
@@ -1455,11 +1653,14 @@ export const journalEntryLines = sqliteTable(
   ]
 );
 
-// 48. Cash & Bank Movements
+// 48. Cash & Bank Movements (Shop-scoped)
 export const cashAccountMovements = sqliteTable(
   'cash_account_movements',
   {
     id: integer('id').primaryKey({ autoIncrement: true }),
+    shopId: integer('shop_id')
+      .references(() => shops.id)
+      .notNull(),
     movementNumber: text('movement_number').notNull().unique(),
     accountId: integer('account_id')
       .references(() => chartOfAccounts.id)
@@ -1482,6 +1683,7 @@ export const cashAccountMovements = sqliteTable(
     createdAt: integer('created_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
   },
   (table) => [
+    index('cash_mov_shop_date_idx').on(table.shopId, table.movementDate),
     index('cash_mov_account_idx').on(table.accountId),
     index('cash_mov_date_idx').on(table.movementDate),
     uniqueIndex('cash_mov_idempotency_uidx').on(table.idempotencyKey),
@@ -1763,6 +1965,8 @@ export const databaseRestoreLogsRelations = relations(databaseRestoreLogs, ({ on
 }));
 
 export const sqliteBusinessTables = {
+  shops,
+  platformSettings,
   users,
   authRateLimits,
   categories,
@@ -1771,6 +1975,7 @@ export const sqliteBusinessTables = {
   chartOfAccounts,
   shopSettings,
   sessions,
+  ownerActionConfirmations,
   uploadedAssets,
   products,
   supplierNotes,
@@ -1846,6 +2051,8 @@ export const sqliteBusinessSchema = {
 };
 
 export const SQLITE_BUSINESS_TABLE_NAMES = [
+  'shops',
+  'platform_settings',
   'users',
   'auth_rate_limits',
   'categories',
@@ -1854,6 +2061,7 @@ export const SQLITE_BUSINESS_TABLE_NAMES = [
   'chart_of_accounts',
   'shop_settings',
   'sessions',
+  'owner_action_confirmations',
   'uploaded_assets',
   'products',
   'supplier_notes',

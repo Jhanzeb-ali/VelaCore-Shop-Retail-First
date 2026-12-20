@@ -47,7 +47,7 @@ export const TURSO_SCHEMA_MIGRATIONS: readonly TursoSchemaMigrationDefinition[] 
   {
     version: EXPECTED_SCHEMA_VERSION,
     versionKey: EXPECTED_SCHEMA_VERSION_KEY,
-    description: `Complete VelaCore Turso schema (${ALL_EXPECTED_SCHEMA_TABLES.length} tables, ${ALL_EXPECTED_SCHEMA_INDEXES.length} indexes)`,
+    description: `Complete VelaCore Multi-Shop Turso schema (${ALL_EXPECTED_SCHEMA_TABLES.length} tables, ${ALL_EXPECTED_SCHEMA_INDEXES.length} indexes)`,
     ddlStatements: [...TURSO_FOUNDATION_DDL_STATEMENTS, ...SQLITE_BUSINESS_DDL_STATEMENTS],
     expectedTables: ALL_EXPECTED_SCHEMA_TABLES,
     expectedIndexes: ALL_EXPECTED_SCHEMA_INDEXES,
@@ -56,6 +56,361 @@ export const TURSO_SCHEMA_MIGRATIONS: readonly TursoSchemaMigrationDefinition[] 
 ];
 
 export const SCHEMA_MIGRATION_LOCK_KEY = 'schema_migration:velacore_schema';
+
+const REBUILD_FOR_SHOP_UNIQUE_TABLES = [
+  'categories',
+  'suppliers',
+  'customers',
+  'shop_settings',
+  'products',
+  'expense_categories',
+  'shop_notification_settings',
+] as const;
+
+const LEGACY_GLOBAL_UNIQUE_INDEXES_BY_TABLE: Record<string, readonly string[]> = {
+  categories: ['categories_name_unique', 'categories_slug_unique', 'categories_normalized_name_uidx'],
+  suppliers: ['suppliers_code_uidx', 'suppliers_normalized_name_uidx'],
+  customers: ['customers_code_uidx', 'customers_normalized_phone_uidx'],
+  products: [
+    'products_sku_unique',
+    'products_barcode_unique',
+    'products_normalized_sku_uidx',
+    'products_normalized_barcode_uidx',
+  ],
+  expense_categories: ['expense_categories_normalized_name_unique'],
+};
+
+const ALTER_ADD_SHOP_ID_TABLES = [
+  'inventory_balances',
+  'product_price_history',
+  'stock_purchases',
+  'purchase_payments',
+  'inventory_batches',
+  'inventory_movements',
+  'stock_counts',
+  'orders',
+  'returns',
+  'refunds',
+  'payments',
+  'invoices',
+  'payment_receipts',
+  'expenses',
+  'expense_payments',
+  'journal_entries',
+  'cash_account_movements',
+] as const;
+
+const NULLABLE_SHOP_ID_TABLES = ['uploaded_assets', 'audit_logs', 'notifications'] as const;
+
+function quoteSqlIdent(name: string): string {
+  return `"${name.replace(/"/g, '""')}"`;
+}
+
+function findCreateTableDdl(tableName: string): string {
+  const prefix = `CREATE TABLE IF NOT EXISTS \`${tableName}\``;
+  const stmt = SQLITE_BUSINESS_DDL_STATEMENTS.find((s) => s.startsWith(prefix));
+  if (!stmt) {
+    throw new Error(`Missing DDL statement for table "${tableName}" in SQLITE_BUSINESS_DDL_STATEMENTS.`);
+  }
+  return stmt;
+}
+
+function findIndexDdlsForTable(tableName: string): string[] {
+  const needle = ` ON \`${tableName}\` `;
+  return SQLITE_BUSINESS_DDL_STATEMENTS.filter((s) => s.includes(needle));
+}
+
+async function getTableColumnsSet(client: Client, tableName: string): Promise<Set<string>> {
+  const res = await client.execute(`PRAGMA table_info(${quoteSqlIdent(tableName)})`);
+  const cols = new Set<string>();
+  for (const row of res.rows) {
+    const rec = row as Record<string, unknown>;
+    if (rec.name) cols.add(String(rec.name));
+  }
+  return cols;
+}
+
+async function getExistingTableSet(client: Client): Promise<Set<string>> {
+  const res = await client.execute(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+  );
+  const set = new Set<string>();
+  for (const row of res.rows) {
+    const name = String((row as Record<string, unknown>).name || '');
+    if (name) set.add(name);
+  }
+  return set;
+}
+
+async function getExistingIndexSet(client: Client): Promise<Set<string>> {
+  const res = await client.execute(
+    "SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'"
+  );
+  const set = new Set<string>();
+  for (const row of res.rows) {
+    const name = String((row as Record<string, unknown>).name || '');
+    if (name) set.add(name);
+  }
+  return set;
+}
+
+/**
+ * Safely upgrades an existing v1/v2 single-shop Turso database to v3 (`v003_multi_shop`)
+ * preserving all rows, IDs, accounting entries, and settings while creating Primary Shop #1
+ * (`SHP-001`) and `platform_settings`, rebuilding tables with global UNIQUE constraints, and
+ * backfilling `shop_id = 1`.
+ */
+async function upgradeLegacySingleShopToMultiShopV3(client: Client): Promise<boolean> {
+  const existingTables = await getExistingTableSet(client);
+  const hasLegacyBusinessTables =
+    existingTables.has('users') || existingTables.has('shop_settings') || existingTables.has('products');
+
+  if (!hasLegacyBusinessTables) {
+    return false;
+  }
+
+  const existingIndexes = await getExistingIndexSet(client);
+  let needsUpgrade = !existingTables.has('shops') || !existingTables.has('platform_settings');
+
+  if (!needsUpgrade) {
+    for (const t of [...REBUILD_FOR_SHOP_UNIQUE_TABLES, ...ALTER_ADD_SHOP_ID_TABLES]) {
+      if (existingTables.has(t)) {
+        const cols = await getTableColumnsSet(client, t);
+        if (!cols.has('shop_id')) {
+          needsUpgrade = true;
+          break;
+        }
+      }
+    }
+  }
+  if (!needsUpgrade) {
+    for (const legacyIdxs of Object.values(LEGACY_GLOBAL_UNIQUE_INDEXES_BY_TABLE)) {
+      if (legacyIdxs.some((idx) => existingIndexes.has(idx))) {
+        needsUpgrade = true;
+        break;
+      }
+    }
+  }
+
+  if (!needsUpgrade) {
+    return false;
+  }
+
+  // Ensure new v3 root/security tables exist first
+  await client.execute(findCreateTableDdl('shops'));
+  for (const idxStmt of findIndexDdlsForTable('shops')) {
+    await client.execute(idxStmt);
+  }
+  await client.execute(findCreateTableDdl('platform_settings'));
+  await client.execute(findCreateTableDdl('owner_action_confirmations'));
+  for (const idxStmt of findIndexDdlsForTable('owner_action_confirmations')) {
+    await client.execute(idxStmt);
+  }
+
+  // Seed Primary Shop #1 and Platform Settings from existing shop_settings row if shops is empty
+  const existingShopRes = await client.execute('SELECT id FROM shops WHERE id = 1 LIMIT 1');
+  let legacySettingsRow: Record<string, unknown> | undefined;
+  if (existingTables.has('shop_settings')) {
+    const sRes = await client.execute('SELECT * FROM shop_settings ORDER BY id ASC LIMIT 1');
+    legacySettingsRow = sRes.rows[0] as Record<string, unknown> | undefined;
+  }
+
+  if (existingShopRes.rows.length === 0) {
+    const shopName = String(legacySettingsRow?.shop_name || 'Main Store').trim() || 'Main Store';
+    const normalizedShopName = shopName.toLowerCase().replace(/\s+/g, ' ');
+    const shopAddress = String(legacySettingsRow?.shop_address || 'Karachi, Pakistan');
+    const shopPhone = legacySettingsRow?.contact_number ? String(legacySettingsRow.contact_number) : null;
+    const shopEmail = legacySettingsRow?.shop_email ? String(legacySettingsRow.shop_email) : null;
+    const nowMs = Date.now();
+
+    await client.execute({
+      sql: `
+        INSERT INTO shops (
+          id, code, name, normalized_name, city, area, address, phone, email,
+          status, is_primary, notes, created_at, updated_at
+        )
+        VALUES (1, 'SHP-001', ?, ?, NULL, NULL, ?, ?, ?, 'active', 1, 'Migrated Primary Shop', ?, ?)
+      `,
+      args: [shopName, normalizedShopName, shopAddress, shopPhone, shopEmail, nowMs, nowMs],
+    });
+  }
+
+  const existingPlatformRes = await client.execute('SELECT id FROM platform_settings LIMIT 1');
+  if (existingPlatformRes.rows.length === 0) {
+    const nowMs = Date.now();
+    await client.execute({
+      sql: `
+        INSERT INTO platform_settings (
+          id, app_name, login_welcome_subtitle, currency, timezone, currency_display_format,
+          date_format, theme_preference, default_dashboard_preset, session_timeout_minutes,
+          max_login_attempts, auto_backup_enabled, auto_backup_frequency, backup_retention_days, updated_at
+        )
+        VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `,
+      args: [
+        String(legacySettingsRow?.app_name || 'VelaCore'),
+        legacySettingsRow?.login_welcome_subtitle ? String(legacySettingsRow.login_welcome_subtitle) : null,
+        String(legacySettingsRow?.currency || 'PKR'),
+        String(legacySettingsRow?.timezone || 'Asia/Karachi'),
+        String(legacySettingsRow?.currency_display_format || 'Rs.'),
+        String(legacySettingsRow?.date_format || 'DD MMM YYYY'),
+        String(legacySettingsRow?.theme_preference || 'light'),
+        String(legacySettingsRow?.default_dashboard_preset || 'today'),
+        Number(legacySettingsRow?.session_timeout_minutes ?? 720),
+        Number(legacySettingsRow?.max_login_attempts ?? 5),
+        Number(legacySettingsRow?.auto_backup_enabled ?? 0),
+        String(legacySettingsRow?.auto_backup_frequency || 'daily'),
+        Number(legacySettingsRow?.backup_retention_days ?? 30),
+        nowMs,
+      ],
+    });
+  }
+
+  await client.execute('PRAGMA foreign_keys = OFF');
+  try {
+    // 1. Update users table
+    if (existingTables.has('users')) {
+      const userCols = await getTableColumnsSet(client, 'users');
+      if (!userCols.has('assigned_shop_id')) {
+        await client.execute('ALTER TABLE `users` ADD COLUMN `assigned_shop_id` integer REFERENCES `shops`(`id`)');
+      }
+      if (!userCols.has('archived_at')) {
+        await client.execute('ALTER TABLE `users` ADD COLUMN `archived_at` integer');
+      }
+      await client.execute("UPDATE `users` SET `assigned_shop_id` = 1 WHERE `role` != 'owner' AND `assigned_shop_id` IS NULL");
+    }
+
+    // 2. Update sessions
+    if (existingTables.has('sessions')) {
+      const sessCols = await getTableColumnsSet(client, 'sessions');
+      if (!sessCols.has('active_shop_id')) {
+        await client.execute('ALTER TABLE `sessions` ADD COLUMN `active_shop_id` integer REFERENCES `shops`(`id`)');
+      }
+    }
+
+    // 3. Rebuild tables requiring shop-scoped UNIQUE constraints
+    for (const tableName of REBUILD_FOR_SHOP_UNIQUE_TABLES) {
+      if (!existingTables.has(tableName)) continue;
+      const cols = await getTableColumnsSet(client, tableName);
+      const legacyIdxs = LEGACY_GLOBAL_UNIQUE_INDEXES_BY_TABLE[tableName] ?? [];
+      const hasLegacyIdx = legacyIdxs.some((idx) => existingIndexes.has(idx));
+      if (cols.has('shop_id') && !hasLegacyIdx) continue;
+
+      const tempName = `${tableName}__v3_new`;
+      await client.execute(`DROP TABLE IF EXISTS ${quoteSqlIdent(tempName)}`);
+      const targetDdl = findCreateTableDdl(tableName).replace(
+        `CREATE TABLE IF NOT EXISTS \`${tableName}\``,
+        `CREATE TABLE ${quoteSqlIdent(tempName)}`
+      );
+      await client.execute(targetDdl);
+
+      const targetCols = await getTableColumnsSet(client, tempName);
+      const commonCols = [...cols].filter((c) => c !== 'shop_id' && targetCols.has(c));
+
+      if (tableName === 'expense_categories') {
+        // Default system expense categories stay global (shop_id = NULL); custom ones keep or get NULL unless specified
+        const insertCols = commonCols.map(quoteSqlIdent).join(', ');
+        await client.execute(
+          `INSERT INTO ${quoteSqlIdent(tempName)} (${insertCols}) SELECT ${insertCols} FROM ${quoteSqlIdent(tableName)}`
+        );
+      } else {
+        const selectExpr = commonCols.map(quoteSqlIdent).join(', ');
+        const insertCols = ['`shop_id`', ...commonCols.map(quoteSqlIdent)].join(', ');
+        const shopExpr = cols.has('shop_id') ? 'COALESCE(`shop_id`, 1)' : '1';
+        await client.execute(
+          `INSERT INTO ${quoteSqlIdent(tempName)} (${insertCols}) SELECT ${shopExpr}, ${selectExpr} FROM ${quoteSqlIdent(tableName)}`
+        );
+      }
+
+      await client.execute(`DROP TABLE ${quoteSqlIdent(tableName)}`);
+      await client.execute(`ALTER TABLE ${quoteSqlIdent(tempName)} RENAME TO ${quoteSqlIdent(tableName)}`);
+    }
+
+    // 4. Add nullable shop_id + action_result where needed and backfill existing single-shop rows to shop 1
+    for (const tableName of NULLABLE_SHOP_ID_TABLES) {
+      if (!existingTables.has(tableName)) continue;
+      const cols = await getTableColumnsSet(client, tableName);
+      if (!cols.has('shop_id')) {
+        await client.execute(
+          `ALTER TABLE ${quoteSqlIdent(tableName)} ADD COLUMN \`shop_id\` integer REFERENCES \`shops\`(\`id\`)`
+        );
+      }
+      if (tableName === 'audit_logs' && !cols.has('action_result')) {
+        await client.execute(
+          "ALTER TABLE `audit_logs` ADD COLUMN `action_result` text DEFAULT 'allowed' NOT NULL"
+        );
+      }
+      await client.execute(`UPDATE ${quoteSqlIdent(tableName)} SET \`shop_id\` = 1 WHERE \`shop_id\` IS NULL`);
+    }
+
+    // 5. Add NOT NULL DEFAULT 1 shop_id to remaining shop-owned tables
+    for (const tableName of ALTER_ADD_SHOP_ID_TABLES) {
+      if (!existingTables.has(tableName)) continue;
+      const cols = await getTableColumnsSet(client, tableName);
+      if (!cols.has('shop_id')) {
+        await client.execute(
+          `ALTER TABLE ${quoteSqlIdent(tableName)} ADD COLUMN \`shop_id\` integer DEFAULT 1 NOT NULL REFERENCES \`shops\`(\`id\`)`
+        );
+      } else {
+        await client.execute(`UPDATE ${quoteSqlIdent(tableName)} SET \`shop_id\` = 1 WHERE \`shop_id\` IS NULL`);
+      }
+    }
+  } finally {
+    await client.execute('PRAGMA foreign_keys = ON');
+  }
+
+  return true;
+}
+
+async function verifyMultiShopIntegrity(client: Client): Promise<void> {
+  const fkCheck = await client.execute('PRAGMA foreign_key_check');
+  if (fkCheck.rows.length > 0) {
+    throw new TursoSchemaInitializationError(
+      'TURSO_SCHEMA_INCOMPLETE',
+      `Foreign key check failed after multi-shop migration (${fkCheck.rows.length} violations).`,
+      { foreignKeyViolations: fkCheck.rows.slice(0, 10) }
+    );
+  }
+
+  const requiredShopTables = [...REBUILD_FOR_SHOP_UNIQUE_TABLES.filter((t) => t !== 'expense_categories'), ...ALTER_ADD_SHOP_ID_TABLES];
+  for (const tableName of requiredShopTables) {
+    const nullRes = await client.execute(
+      `SELECT COUNT(*) AS cnt FROM ${quoteSqlIdent(tableName)} WHERE shop_id IS NULL`
+    );
+    const cnt = Number((nullRes.rows[0] as Record<string, unknown> | undefined)?.cnt ?? 0);
+    if (cnt > 0) {
+      throw new TursoSchemaInitializationError(
+        'TURSO_SCHEMA_INCOMPLETE',
+        `Table "${tableName}" contains ${cnt} row(s) with NULL shop_id after v003_multi_shop migration.`,
+        { tableName, nullShopIdCount: cnt }
+      );
+    }
+  }
+
+  const orphanSellersRes = await client.execute(
+    "SELECT COUNT(*) AS cnt FROM users WHERE role != 'owner' AND assigned_shop_id IS NULL"
+  );
+  const orphanSellers = Number((orphanSellersRes.rows[0] as Record<string, unknown> | undefined)?.cnt ?? 0);
+  if (orphanSellers > 0) {
+    throw new TursoSchemaInitializationError(
+      'TURSO_SCHEMA_INCOMPLETE',
+      `Found ${orphanSellers} non-owner user(s) without assigned_shop_id after v003_multi_shop migration.`,
+      { orphanSellers }
+    );
+  }
+
+  const glRes = await client.execute(
+    'SELECT COALESCE(SUM(debit_paisa), 0) - COALESCE(SUM(credit_paisa), 0) AS diff FROM journal_entry_lines'
+  );
+  const glDiff = Number((glRes.rows[0] as Record<string, unknown> | undefined)?.diff ?? 0);
+  if (glDiff !== 0) {
+    throw new TursoSchemaInitializationError(
+      'TURSO_SCHEMA_INCOMPLETE',
+      `Journal entry debit/credit imbalance detected after migration: diff=${glDiff}.`,
+      { glDiff }
+    );
+  }
+}
 
 function quoteSqlLiteral(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
@@ -429,7 +784,9 @@ export async function runTursoSchemaMigrations(
         await markMigrationVersionInProgress(client, startedAt);
 
         try {
-          if (!preCheck.tablesReady || !preCheck.indexesReady || options.forceReapplyDdl) {
+          const upgradedLegacy = await upgradeLegacySingleShopToMultiShopV3(client);
+
+          if (upgradedLegacy || !preCheck.tablesReady || !preCheck.indexesReady || options.forceReapplyDdl) {
             await withSqliteBusyRetry(
               async () => {
                 await executeBatchedDdl(client, TURSO_FOUNDATION_DDL_STATEMENTS);
@@ -447,6 +804,8 @@ export async function runTursoSchemaMigrations(
               { ...inspection }
             );
           }
+
+          await verifyMultiShopIntegrity(client);
 
           await withTursoImmediateTransaction(
             client,

@@ -6,6 +6,8 @@ import {
   handleApiError,
   jsonOk,
   parsePositiveIntId,
+  resolveRouteShopScope,
+  toShopScopedActor,
 } from '../../../../../../lib/api/index.ts';
 
 export const runtime = 'nodejs';
@@ -28,7 +30,13 @@ export async function GET(
       return apiError(400, 'VALIDATION_ERROR', 'Invalid product ID', 'orders');
     }
 
-    const batches = await getActiveSaleableBatchesForProduct(productId, auth.auth.user.role);
+    const scope = await resolveRouteShopScope(req, auth.auth);
+    const batches = await getActiveSaleableBatchesForProduct(
+      productId,
+      auth.auth.user.role,
+      scope.mode === 'single' ? scope.shopId : null,
+      toShopScopedActor(auth.auth)
+    );
     return jsonOk({ success: true, batches });
   } catch (error) {
     return handleApiError('Next.js GET /api/pos/products/[id]/batches error:', error, {
