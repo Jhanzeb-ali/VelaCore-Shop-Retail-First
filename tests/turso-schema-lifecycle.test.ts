@@ -17,6 +17,7 @@ import {
   SCHEMA_MIGRATION_BATCH_KEY,
   inspectTursoCompleteSchema,
 } from '../src/db/sqlite-init.ts';
+import { SQLITE_BUSINESS_DDL_STATEMENTS } from '../src/db/sqlite-ddl.ts';
 import {
   SCHEMA_MIGRATION_LOCK_KEY,
   TursoMigrationLockError,
@@ -256,6 +257,76 @@ describe('VelaCore Phase F1 — Schema Lifecycle, Startup Readiness & Accounting
         .from(users)
         .where(eq(users.id, owner.id));
       assert.equal(survivedAfterAdopt.length, 1);
+    } finally {
+      conn.client.close();
+    }
+  });
+
+  it('upgrades legacy rows without dropping tables referenced by foreign keys', async () => {
+    const tmp = createTempDbPath('velacore-fk-upgrade-');
+    cleanups.push(tmp.cleanup);
+
+    const conn = await createTursoConnection({ url: tmp.url });
+    try {
+      for (const tableName of ['categories', 'suppliers', 'products']) {
+        const prefix = `CREATE TABLE IF NOT EXISTS \`${tableName}\``;
+        const createDdl = SQLITE_BUSINESS_DDL_STATEMENTS.find((statement) =>
+          statement.startsWith(prefix)
+        );
+        assert.ok(createDdl, `Missing current DDL for ${tableName}`);
+        const legacyDdl = createDdl
+          .replace(/\t`shop_id` integer NOT NULL,\n/, '')
+          .replace(
+            /\tFOREIGN KEY \(`shop_id`\) REFERENCES `shops`\(`id`\) ON UPDATE no action ON DELETE no action,\n/,
+            ''
+          )
+          .replace(
+            /,\n\tFOREIGN KEY \(`shop_id`\) REFERENCES `shops`\(`id`\) ON UPDATE no action ON DELETE no action(?=\n\);)/,
+            ''
+          );
+        await conn.client.execute(legacyDdl);
+      }
+
+      await conn.client.batch(
+        [
+          'CREATE UNIQUE INDEX categories_name_unique ON categories(name)',
+          'CREATE UNIQUE INDEX categories_slug_unique ON categories(slug)',
+          'CREATE UNIQUE INDEX categories_normalized_name_uidx ON categories(normalized_name)',
+          'CREATE UNIQUE INDEX suppliers_code_uidx ON suppliers(supplier_code)',
+          'CREATE UNIQUE INDEX suppliers_normalized_name_uidx ON suppliers(normalized_name)',
+          'CREATE UNIQUE INDEX products_sku_unique ON products(sku)',
+          'CREATE UNIQUE INDEX products_barcode_unique ON products(barcode)',
+          'CREATE UNIQUE INDEX products_normalized_sku_uidx ON products(normalized_sku)',
+          'CREATE UNIQUE INDEX products_normalized_barcode_uidx ON products(normalized_barcode)',
+          "INSERT INTO categories (id, name, slug) VALUES (10, 'Skin', 'skin')",
+          "INSERT INTO suppliers (id, supplier_code, name) VALUES (20, 'SUP-020', 'Legacy Supplier')",
+          "INSERT INTO products (id, sku, name, category_id, preferred_supplier_id) VALUES (30, 'SKU-030', 'Legacy Product', 10, 20)",
+        ],
+        'write'
+      );
+
+      const migration = await runTursoSchemaMigrations(conn.client, {
+        holderLabel: 'legacy-fk-upgrade',
+      });
+      assert.equal(migration.readiness.ready, true);
+
+      const product = await conn.client.execute(
+        'SELECT id, category_id, preferred_supplier_id, shop_id FROM products WHERE id = 30'
+      );
+      assert.deepEqual(product.rows[0], {
+        id: 30,
+        category_id: 10,
+        preferred_supplier_id: 20,
+        shop_id: 1,
+      });
+      assert.deepEqual((await conn.client.execute('PRAGMA foreign_key_check')).rows, []);
+
+      const rerun = await runTursoSchemaMigrations(conn.client, {
+        holderLabel: 'legacy-fk-upgrade-rerun',
+      });
+      assert.equal(rerun.noop, true);
+      assert.equal(rerun.readiness.recordedVersion, EXPECTED_SCHEMA_VERSION);
+      assert.equal(rerun.readiness.expectedVersionKey, EXPECTED_SCHEMA_VERSION_KEY);
     } finally {
       conn.client.close();
     }

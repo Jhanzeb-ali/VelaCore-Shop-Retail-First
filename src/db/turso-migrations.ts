@@ -157,8 +157,8 @@ async function getExistingIndexSet(client: Client): Promise<Set<string>> {
 /**
  * Safely upgrades an existing v1/v2 single-shop Turso database to v3 (`v003_multi_shop`)
  * preserving all rows, IDs, accounting entries, and settings while creating Primary Shop #1
- * (`SHP-001`) and `platform_settings`, rebuilding tables with global UNIQUE constraints, and
- * backfilling `shop_id = 1`.
+ * (`SHP-001`) and `platform_settings`, adding shop ownership in place, and replacing global
+ * UNIQUE indexes with shop-scoped indexes.
  */
 async function upgradeLegacySingleShopToMultiShopV3(client: Client): Promise<boolean> {
   const existingTables = await getExistingTableSet(client);
@@ -266,97 +266,75 @@ async function upgradeLegacySingleShopToMultiShopV3(client: Client): Promise<boo
     });
   }
 
-  await client.execute('PRAGMA foreign_keys = OFF');
-  try {
-    // 1. Update users table
-    if (existingTables.has('users')) {
-      const userCols = await getTableColumnsSet(client, 'users');
-      if (!userCols.has('assigned_shop_id')) {
-        await client.execute('ALTER TABLE `users` ADD COLUMN `assigned_shop_id` integer REFERENCES `shops`(`id`)');
-      }
-      if (!userCols.has('archived_at')) {
-        await client.execute('ALTER TABLE `users` ADD COLUMN `archived_at` integer');
-      }
-      await client.execute("UPDATE `users` SET `assigned_shop_id` = 1 WHERE `role` != 'owner' AND `assigned_shop_id` IS NULL");
+  // 1. Update users table
+  if (existingTables.has('users')) {
+    const userCols = await getTableColumnsSet(client, 'users');
+    if (!userCols.has('assigned_shop_id')) {
+      await client.execute('ALTER TABLE `users` ADD COLUMN `assigned_shop_id` integer REFERENCES `shops`(`id`)');
     }
-
-    // 2. Update sessions
-    if (existingTables.has('sessions')) {
-      const sessCols = await getTableColumnsSet(client, 'sessions');
-      if (!sessCols.has('active_shop_id')) {
-        await client.execute('ALTER TABLE `sessions` ADD COLUMN `active_shop_id` integer REFERENCES `shops`(`id`)');
-      }
+    if (!userCols.has('archived_at')) {
+      await client.execute('ALTER TABLE `users` ADD COLUMN `archived_at` integer');
     }
+    await client.execute("UPDATE `users` SET `assigned_shop_id` = 1 WHERE `role` != 'owner' AND `assigned_shop_id` IS NULL");
+  }
 
-    // 3. Rebuild tables requiring shop-scoped UNIQUE constraints
-    for (const tableName of REBUILD_FOR_SHOP_UNIQUE_TABLES) {
-      if (!existingTables.has(tableName)) continue;
-      const cols = await getTableColumnsSet(client, tableName);
-      const legacyIdxs = LEGACY_GLOBAL_UNIQUE_INDEXES_BY_TABLE[tableName] ?? [];
-      const hasLegacyIdx = legacyIdxs.some((idx) => existingIndexes.has(idx));
-      if (cols.has('shop_id') && !hasLegacyIdx) continue;
+  // 2. Update sessions
+  if (existingTables.has('sessions')) {
+    const sessCols = await getTableColumnsSet(client, 'sessions');
+    if (!sessCols.has('active_shop_id')) {
+      await client.execute('ALTER TABLE `sessions` ADD COLUMN `active_shop_id` integer REFERENCES `shops`(`id`)');
+    }
+  }
 
-      const tempName = `${tableName}__v3_new`;
-      await client.execute(`DROP TABLE IF EXISTS ${quoteSqlIdent(tempName)}`);
-      const targetDdl = findCreateTableDdl(tableName).replace(
-        `CREATE TABLE IF NOT EXISTS \`${tableName}\``,
-        `CREATE TABLE ${quoteSqlIdent(tempName)}`
+  // 3. Add shop scope in place so child rows keep their existing foreign-key targets.
+  for (const tableName of REBUILD_FOR_SHOP_UNIQUE_TABLES) {
+    if (!existingTables.has(tableName)) continue;
+    const cols = await getTableColumnsSet(client, tableName);
+    if (!cols.has('shop_id')) {
+      await client.execute(
+        `ALTER TABLE ${quoteSqlIdent(tableName)} ADD COLUMN \`shop_id\` integer REFERENCES \`shops\`(\`id\`)`
       );
-      await client.execute(targetDdl);
-
-      const targetCols = await getTableColumnsSet(client, tempName);
-      const commonCols = [...cols].filter((c) => c !== 'shop_id' && targetCols.has(c));
-
-      if (tableName === 'expense_categories') {
-        // Default system expense categories stay global (shop_id = NULL); custom ones keep or get NULL unless specified
-        const insertCols = commonCols.map(quoteSqlIdent).join(', ');
-        await client.execute(
-          `INSERT INTO ${quoteSqlIdent(tempName)} (${insertCols}) SELECT ${insertCols} FROM ${quoteSqlIdent(tableName)}`
-        );
-      } else {
-        const selectExpr = commonCols.map(quoteSqlIdent).join(', ');
-        const insertCols = ['`shop_id`', ...commonCols.map(quoteSqlIdent)].join(', ');
-        const shopExpr = cols.has('shop_id') ? 'COALESCE(`shop_id`, 1)' : '1';
-        await client.execute(
-          `INSERT INTO ${quoteSqlIdent(tempName)} (${insertCols}) SELECT ${shopExpr}, ${selectExpr} FROM ${quoteSqlIdent(tableName)}`
-        );
-      }
-
-      await client.execute(`DROP TABLE ${quoteSqlIdent(tableName)}`);
-      await client.execute(`ALTER TABLE ${quoteSqlIdent(tempName)} RENAME TO ${quoteSqlIdent(tableName)}`);
+    }
+    if (tableName !== 'expense_categories') {
+      await client.execute(
+        `UPDATE ${quoteSqlIdent(tableName)} SET \`shop_id\` = 1 WHERE \`shop_id\` IS NULL`
+      );
     }
 
-    // 4. Add nullable shop_id + action_result where needed and backfill existing single-shop rows to shop 1
-    for (const tableName of NULLABLE_SHOP_ID_TABLES) {
-      if (!existingTables.has(tableName)) continue;
-      const cols = await getTableColumnsSet(client, tableName);
-      if (!cols.has('shop_id')) {
-        await client.execute(
-          `ALTER TABLE ${quoteSqlIdent(tableName)} ADD COLUMN \`shop_id\` integer REFERENCES \`shops\`(\`id\`)`
-        );
+    for (const legacyIndex of LEGACY_GLOBAL_UNIQUE_INDEXES_BY_TABLE[tableName] ?? []) {
+      if (existingIndexes.has(legacyIndex)) {
+        await client.execute(`DROP INDEX IF EXISTS ${quoteSqlIdent(legacyIndex)}`);
       }
-      if (tableName === 'audit_logs' && !cols.has('action_result')) {
-        await client.execute(
-          "ALTER TABLE `audit_logs` ADD COLUMN `action_result` text DEFAULT 'allowed' NOT NULL"
-        );
-      }
-      await client.execute(`UPDATE ${quoteSqlIdent(tableName)} SET \`shop_id\` = 1 WHERE \`shop_id\` IS NULL`);
     }
+  }
 
-    // 5. Add NOT NULL DEFAULT 1 shop_id to remaining shop-owned tables
-    for (const tableName of ALTER_ADD_SHOP_ID_TABLES) {
-      if (!existingTables.has(tableName)) continue;
-      const cols = await getTableColumnsSet(client, tableName);
-      if (!cols.has('shop_id')) {
-        await client.execute(
-          `ALTER TABLE ${quoteSqlIdent(tableName)} ADD COLUMN \`shop_id\` integer DEFAULT 1 NOT NULL REFERENCES \`shops\`(\`id\`)`
-        );
-      } else {
-        await client.execute(`UPDATE ${quoteSqlIdent(tableName)} SET \`shop_id\` = 1 WHERE \`shop_id\` IS NULL`);
-      }
+  // 4. Add nullable shop_id + action_result where needed and backfill existing single-shop rows to shop 1
+  for (const tableName of NULLABLE_SHOP_ID_TABLES) {
+    if (!existingTables.has(tableName)) continue;
+    const cols = await getTableColumnsSet(client, tableName);
+    if (!cols.has('shop_id')) {
+      await client.execute(
+        `ALTER TABLE ${quoteSqlIdent(tableName)} ADD COLUMN \`shop_id\` integer REFERENCES \`shops\`(\`id\`)`
+      );
     }
-  } finally {
-    await client.execute('PRAGMA foreign_keys = ON');
+    if (tableName === 'audit_logs' && !cols.has('action_result')) {
+      await client.execute(
+        "ALTER TABLE `audit_logs` ADD COLUMN `action_result` text DEFAULT 'allowed' NOT NULL"
+      );
+    }
+    await client.execute(`UPDATE ${quoteSqlIdent(tableName)} SET \`shop_id\` = 1 WHERE \`shop_id\` IS NULL`);
+  }
+
+  // 5. Add shop ownership to remaining tables and backfill their legacy rows.
+  for (const tableName of ALTER_ADD_SHOP_ID_TABLES) {
+    if (!existingTables.has(tableName)) continue;
+    const cols = await getTableColumnsSet(client, tableName);
+    if (!cols.has('shop_id')) {
+      await client.execute(
+        `ALTER TABLE ${quoteSqlIdent(tableName)} ADD COLUMN \`shop_id\` integer REFERENCES \`shops\`(\`id\`)`
+      );
+    }
+    await client.execute(`UPDATE ${quoteSqlIdent(tableName)} SET \`shop_id\` = 1 WHERE \`shop_id\` IS NULL`);
   }
 
   return true;
