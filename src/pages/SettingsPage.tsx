@@ -34,6 +34,10 @@ import {
   type SettingsSectionId,
 } from '../components/settings/types.ts';
 import { SettingsPanelSkeleton } from '../components/Loaders.tsx';
+import {
+  InvoiceSettingsStudio,
+  type InvoiceSettingsDraft,
+} from '../components/InvoiceSettingsStudio.tsx';
 
 interface SettingsPageProps {
   initialSection?: SettingsSectionId;
@@ -66,7 +70,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   onNavigate,
 }) => {
   const { refreshSettings } = useAuth();
-  const { overrideShopId, setOverrideShopId, effectiveShopId, shopHeaders, needsSelection } =
+  const { overrideShopId, setOverrideShopId, effectiveShopId, shopHeaders, needsSelection, activeShops } =
     useTargetWriteShop();
   const [activeSection, setActiveSection] = useState<SettingsSectionId>(initialSection);
   const [hub, setHub] = useState<OwnerSettingsHubResponse | null>(null);
@@ -916,13 +920,69 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           )}
 
           {/* 5. Invoice & Printing */}
-          {activeSection === 'invoice' && (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                void patchSettings(
-                  'invoice',
-                  {
+          {activeSection === 'invoice' && (() => {
+            const selectedBranch = activeShops.find((s) => s.id === effectiveShopId);
+            const branchLabel = selectedBranch
+              ? `${selectedBranch.code} · ${selectedBranch.name}`
+              : null;
+            const invoiceDraft: InvoiceSettingsDraft = {
+              shopName,
+              shopLogoUrl: shopLogoUrl || null,
+              contactNumber,
+              shopEmail,
+              shopAddress,
+              defaultInvoiceLayout,
+              thermalPaperWidth,
+              thankYouMessage,
+              invoiceFooter,
+              returnPolicy,
+              showSkuOnInvoice,
+              showSellerOnInvoice,
+              showReturnPolicyOnInvoice,
+              autoPrintReceipt,
+            };
+
+            const handleInvoiceDraftChange = (patch: Partial<InvoiceSettingsDraft>) => {
+              if (patch.shopName !== undefined) setShopName(patch.shopName);
+              if (patch.shopLogoUrl !== undefined) setShopLogoUrl(patch.shopLogoUrl || '');
+              if (patch.contactNumber !== undefined) setContactNumber(patch.contactNumber);
+              if (patch.shopEmail !== undefined) setShopEmail(patch.shopEmail);
+              if (patch.shopAddress !== undefined) setShopAddress(patch.shopAddress);
+              if (patch.defaultInvoiceLayout !== undefined)
+                setDefaultInvoiceLayout(patch.defaultInvoiceLayout);
+              if (patch.thermalPaperWidth !== undefined)
+                setThermalPaperWidth(patch.thermalPaperWidth);
+              if (patch.thankYouMessage !== undefined) setThankYouMessage(patch.thankYouMessage);
+              if (patch.invoiceFooter !== undefined) setInvoiceFooter(patch.invoiceFooter);
+              if (patch.returnPolicy !== undefined) setReturnPolicy(patch.returnPolicy);
+              if (patch.showSkuOnInvoice !== undefined) setShowSkuOnInvoice(patch.showSkuOnInvoice);
+              if (patch.showSellerOnInvoice !== undefined)
+                setShowSellerOnInvoice(patch.showSellerOnInvoice);
+              if (patch.showReturnPolicyOnInvoice !== undefined)
+                setShowReturnPolicyOnInvoice(patch.showReturnPolicyOnInvoice);
+              if (patch.autoPrintReceipt !== undefined) setAutoPrintReceipt(patch.autoPrintReceipt);
+            };
+
+            const handleSaveInvoiceSettings = async () => {
+              if (needsSelection) {
+                setError(
+                  'Select a target branch above before editing branch-specific invoice settings.'
+                );
+                return;
+              }
+              setSavingCategory('invoice');
+              setError(null);
+              setSavedMsg(null);
+              try {
+                await apiFetch('/api/settings/invoice', {
+                  method: 'PATCH',
+                  ...(shopHeaders ? { headers: shopHeaders } : {}),
+                  body: JSON.stringify({
+                    shopName: shopName.trim(),
+                    shopLogoUrl: shopLogoUrl.trim() || null,
+                    contactNumber: contactNumber.trim(),
+                    shopEmail: shopEmail.trim() || null,
+                    shopAddress: shopAddress.trim(),
                     defaultInvoiceLayout,
                     thermalPaperWidth,
                     thankYouMessage: thankYouMessage.trim(),
@@ -931,126 +991,38 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     showSkuOnInvoice,
                     showSellerOnInvoice,
                     showReturnPolicyOnInvoice,
-                  },
-                  'Invoice template and printing settings updated. Historical invoices remain unchanged.'
+                    autoPrintReceipt,
+                  }),
+                });
+                await loadHub();
+                await refreshSettings();
+                setSavedMsg(
+                  'Invoice template, shop name, and printing settings updated. Historical invoices remain unchanged.'
                 );
-              }}
-              className="rounded-xl border border-slate-200 bg-white p-6 space-y-5"
-            >
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Default Paper Size
-                  </label>
-                  <select
-                    value={thermalPaperWidth}
-                    onChange={(e) =>
-                      setThermalPaperWidth(e.target.value as '58mm' | '80mm' | 'A4')
-                    }
-                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
-                  >
-                    <option value="58mm">58mm Thermal Roll</option>
-                    <option value="80mm">80mm Thermal Roll</option>
-                    <option value="A4">A4 Full Page</option>
-                  </select>
-                </div>
+              } catch (err: unknown) {
+                setError(
+                  err instanceof Error ? err.message : 'Failed to update invoice settings'
+                );
+              } finally {
+                setSavingCategory(null);
+              }
+            };
 
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Default Invoice Layout
-                  </label>
-                  <select
-                    value={defaultInvoiceLayout}
-                    onChange={(e) =>
-                      setDefaultInvoiceLayout(e.target.value as 'classic' | 'compact' | 'modern')
-                    }
-                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
-                  >
-                    <option value="classic">Classic Retail</option>
-                    <option value="compact">Compact Receipt</option>
-                    <option value="modern">Modern Header</option>
-                  </select>
-                </div>
-
-                <div className="sm:col-span-2">
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Thank-You Message
-                  </label>
-                  <input
-                    type="text"
-                    value={thankYouMessage}
-                    onChange={(e) => setThankYouMessage(e.target.value)}
-                    placeholder="Thank you for shopping with VelaCore!"
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                  />
-                </div>
-
-                <div className="sm:col-span-2">
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Invoice Footer Note
-                  </label>
-                  <input
-                    type="text"
-                    value={invoiceFooter}
-                    onChange={(e) => setInvoiceFooter(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                  />
-                </div>
-
-                <div className="sm:col-span-2">
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Return Policy Text
-                  </label>
-                  <textarea
-                    rows={3}
-                    value={returnPolicy}
-                    onChange={(e) => setReturnPolicy(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                  />
-                </div>
-
-                <div className="sm:col-span-2 flex flex-col gap-2.5 pt-1">
-                  <label className="inline-flex items-center gap-2.5 text-xs font-medium text-slate-700 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={showSkuOnInvoice}
-                      onChange={(e) => setShowSkuOnInvoice(e.target.checked)}
-                      className="h-4 w-4 rounded border-slate-300 text-blue-700"
-                    />
-                    Show Product SKU &amp; Unit on Printed Invoices
-                  </label>
-                  <label className="inline-flex items-center gap-2.5 text-xs font-medium text-slate-700 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={showSellerOnInvoice}
-                      onChange={(e) => setShowSellerOnInvoice(e.target.checked)}
-                      className="h-4 w-4 rounded border-slate-300 text-blue-700"
-                    />
-                    Show Shopkeeper / Cashier Name on Printed Invoices
-                  </label>
-                  <label className="inline-flex items-center gap-2.5 text-xs font-medium text-slate-700 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={showReturnPolicyOnInvoice}
-                      onChange={(e) => setShowReturnPolicyOnInvoice(e.target.checked)}
-                      className="h-4 w-4 rounded border-slate-300 text-blue-700"
-                    />
-                    Print Return Policy Footer on Future Invoices
-                  </label>
-                </div>
-              </div>
-
-              <div className="flex justify-end">
-                <button
-                  type="submit"
-                  disabled={savingCategory === 'invoice' || needsSelection}
-                  className="rounded-lg bg-blue-700 px-5 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-60"
-                >
-                  {savingCategory === 'invoice' ? 'Saving...' : 'Save Invoice & Print Settings'}
-                </button>
-              </div>
-            </form>
-          )}
+            return (
+              <InvoiceSettingsStudio
+                role="owner"
+                draft={invoiceDraft}
+                onChange={handleInvoiceDraftChange}
+                onSave={handleSaveInvoiceSettings}
+                saving={savingCategory === 'invoice'}
+                disabled={needsSelection}
+                branchLabel={branchLabel}
+                error={error}
+                successMsg={savedMsg}
+                baseSettings={hub?.settings ?? null}
+              />
+            );
+          })()}
 
           {/* 6. Inventory & Batches */}
           {activeSection === 'inventory' && (

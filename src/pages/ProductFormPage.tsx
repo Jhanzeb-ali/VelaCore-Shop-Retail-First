@@ -1,8 +1,12 @@
-import React, { useEffect, useState } from 'react';
-import { ArrowLeft, Trash2, Upload } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowLeft, CheckCircle2, Sparkles } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import { useAuth } from '../context/AuthContext.tsx';
 import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
+import {
+  ProductImagePicker,
+  type SelectedImagePayload,
+} from '../components/ProductImagePicker.tsx';
 import { PRODUCT_UNITS, type ProductUnit, parsePkrToPaisaStrict } from '../shared/catalog.ts';
 
 interface CategoryOption {
@@ -21,10 +25,31 @@ interface FieldErrors {
   barcode?: string;
   purchasePricePkr?: string;
   sellingPricePkr?: string;
+  openingQty?: string;
+  openingExpiryDate?: string;
   minStockLevel?: string;
   targetStockLevel?: string;
   defaultExpiryAlertDays?: string;
   image?: string;
+}
+
+function generateSkuFromName(productName: string): string {
+  const tokens = productName
+    .toUpperCase()
+    .replace(/[^A-Z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+  const prefix =
+    tokens.length === 0
+      ? 'PRD'
+      : tokens.length === 1
+        ? tokens[0].slice(0, 6)
+        : tokens
+            .slice(0, 2)
+            .map((t) => t.slice(0, 3))
+            .join('-');
+  const suffix = String(Math.floor(100 + Math.random() * 900));
+  return `${prefix}-${suffix}`;
 }
 
 export const ProductFormPage: React.FC<{
@@ -35,6 +60,9 @@ export const ProductFormPage: React.FC<{
   const base = isOwner ? '/owner' : '/seller';
   const { overrideShopId, setOverrideShopId, shopHeaders, needsSelection, effectiveShopId } =
     useTargetWriteShop();
+
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const prevShopIdRef = useRef<number | null>(effectiveShopId);
 
   const [categories, setCategories] = useState<CategoryOption[]>([]);
   const [suppliers, setSuppliers] = useState<SupplierOption[]>([]);
@@ -48,20 +76,49 @@ export const ProductFormPage: React.FC<{
   const [description, setDescription] = useState('');
   const [purchasePricePkr, setPurchasePricePkr] = useState('');
   const [sellingPricePkr, setSellingPricePkr] = useState('');
+  const [openingQty, setOpeningQty] = useState('0');
+  const [openingBatchNumber, setOpeningBatchNumber] = useState('');
+  const [openingManufacturingDate, setOpeningManufacturingDate] = useState('');
+  const [openingExpiryDate, setOpeningExpiryDate] = useState('');
   const [minStockLevel, setMinStockLevel] = useState('5');
   const [targetStockLevel, setTargetStockLevel] = useState('0');
   const [batchTrackingEnabled, setBatchTrackingEnabled] = useState(true);
   const [expiryTrackingEnabled, setExpiryTrackingEnabled] = useState(false);
   const [defaultExpiryAlertDays, setDefaultExpiryAlertDays] = useState('30');
+
+  // Image state (local preview shows immediately even while upload runs or fails)
   const [imageUrl, setImageUrl] = useState('');
   const [imageStorageKey, setImageStorageKey] = useState('');
+  const [localImagePreview, setLocalImagePreview] = useState('');
+  const [pendingImagePayload, setPendingImagePayload] = useState<SelectedImagePayload | null>(null);
 
   const [uploading, setUploading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [lastCreated, setLastCreated] = useState<{ id: number; name: string; sku: string } | null>(
+    null
+  );
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
 
+  const clearFieldError = (field: keyof FieldErrors) => {
+    setFieldErrors((prev) => (prev[field] ? { ...prev, [field]: undefined } : prev));
+  };
+
   useEffect(() => {
+    if (prevShopIdRef.current !== effectiveShopId) {
+      // Prevent stale cross-shop category/supplier IDs when switching branches
+      setCategoryId('');
+      setPreferredSupplierId('');
+      prevShopIdRef.current = effectiveShopId;
+    }
+
+    if (!effectiveShopId) {
+      setCategories([]);
+      setSuppliers([]);
+      return;
+    }
+
+    let cancelled = false;
     Promise.all([
       apiFetch<{ categories: CategoryOption[] }>('/api/categories?status=active', {
         headers: shopHeaders,
@@ -71,11 +128,32 @@ export const ProductFormPage: React.FC<{
       }),
     ])
       .then(([catRes, supRes]) => {
+        if (cancelled) return;
         setCategories(catRes.categories);
         setSuppliers(supRes.suppliers);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) {
+          setCategories([]);
+          setSuppliers([]);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [effectiveShopId, shopHeaders]);
+
+  const marginPreview = useMemo(() => {
+    if (!isOwner) return null;
+    if (purchasePricePkr.trim() === '' || sellingPricePkr.trim() === '') return null;
+    const cost = Number(purchasePricePkr);
+    const sell = Number(sellingPricePkr);
+    if (!Number.isFinite(cost) || !Number.isFinite(sell) || cost < 0 || sell < 0) return null;
+    const profit = sell - cost;
+    const pct = sell > 0 ? (profit / sell) * 100 : 0;
+    return { profit, pct, isLoss: sell < cost };
+  }, [isOwner, purchasePricePkr, sellingPricePkr]);
 
   const cleanupTempUpload = async (key: string) => {
     if (!key) return;
@@ -89,53 +167,35 @@ export const ProductFormPage: React.FC<{
     }
   };
 
-  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-
-    const nextFieldErrs: FieldErrors = { ...fieldErrors, image: undefined };
-    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
-      nextFieldErrs.image = 'Only JPEG, PNG, or WebP images are allowed.';
-      setFieldErrors(nextFieldErrs);
-      return;
-    }
-    if (file.size > 2 * 1024 * 1024) {
-      nextFieldErrs.image = 'Image size must be 2 MB or less.';
-      setFieldErrors(nextFieldErrs);
-      return;
-    }
-
-    setFieldErrors(nextFieldErrs);
+  const uploadPayload = async (payload: SelectedImagePayload) => {
     setUploading(true);
+    clearFieldError('image');
     setError(null);
     const previousTempKey = imageStorageKey;
 
     try {
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result));
-        reader.onerror = () => reject(new Error('Failed to read image file'));
-        reader.readAsDataURL(file);
-      });
       const res = await apiFetch<{ url: string; storageKey: string }>(
         '/api/products/upload-image',
         {
           method: 'POST',
           headers: shopHeaders,
           body: JSON.stringify({
-            fileName: file.name,
-            mimeType: file.type,
-            dataBase64: dataUrl,
+            fileName: payload.fileName,
+            mimeType: payload.mimeType,
+            dataBase64: payload.dataBase64,
           }),
         }
       );
       setImageUrl(res.url);
       setImageStorageKey(res.storageKey);
+      setPendingImagePayload(null);
       if (previousTempKey && previousTempKey !== res.storageKey) {
         await cleanupTempUpload(previousTempKey);
       }
     } catch (err: unknown) {
+      setImageUrl('');
+      setImageStorageKey('');
+      setPendingImagePayload(payload);
       setFieldErrors((prev) => ({
         ...prev,
         image: err instanceof Error ? err.message : 'Image upload failed',
@@ -145,10 +205,23 @@ export const ProductFormPage: React.FC<{
     }
   };
 
+  const handleSelectImage = async (payload: SelectedImagePayload, previewDataUrl: string) => {
+    setLocalImagePreview(previewDataUrl);
+    await uploadPayload(payload);
+  };
+
+  const handleRetryUpload = async () => {
+    if (!pendingImagePayload) return;
+    await uploadPayload(pendingImagePayload);
+  };
+
   const handleClearImage = async () => {
     const oldKey = imageStorageKey;
     setImageUrl('');
     setImageStorageKey('');
+    setLocalImagePreview('');
+    setPendingImagePayload(null);
+    clearFieldError('image');
     if (oldKey) {
       await cleanupTempUpload(oldKey);
     }
@@ -159,16 +232,41 @@ export const ProductFormPage: React.FC<{
     if (!name.trim()) errs.name = 'Product name is required.';
     if (!sku.trim()) errs.sku = 'SKU is required.';
 
-    try {
-      parsePkrToPaisaStrict(purchasePricePkr === '' ? '0' : purchasePricePkr);
-    } catch (err) {
-      errs.purchasePricePkr = err instanceof Error ? err.message : 'Invalid purchase price.';
+    if (purchasePricePkr.trim() === '') {
+      errs.purchasePricePkr = 'Purchase price is required (enter 0 if none).';
+    } else {
+      try {
+        parsePkrToPaisaStrict(purchasePricePkr);
+      } catch (err) {
+        errs.purchasePricePkr = err instanceof Error ? err.message : 'Invalid purchase price.';
+      }
     }
 
-    try {
-      parsePkrToPaisaStrict(sellingPricePkr === '' ? '0' : sellingPricePkr);
-    } catch (err) {
-      errs.sellingPricePkr = err instanceof Error ? err.message : 'Invalid selling price.';
+    if (sellingPricePkr.trim() === '') {
+      errs.sellingPricePkr = 'Selling price is required.';
+    } else {
+      try {
+        parsePkrToPaisaStrict(sellingPricePkr);
+      } catch (err) {
+        errs.sellingPricePkr = err instanceof Error ? err.message : 'Invalid selling price.';
+      }
+    }
+
+    const openingQtyNum = Number(openingQty === '' ? '0' : openingQty);
+    if (!Number.isInteger(openingQtyNum) || openingQtyNum < 0 || openingQtyNum > 1_000_000) {
+      errs.openingQty = 'Opening stock quantity must be a whole number between 0 and 1,000,000.';
+    }
+
+    if (openingQtyNum > 0 && expiryTrackingEnabled && !openingExpiryDate.trim()) {
+      errs.openingExpiryDate =
+        'Expiry date is required when expiry tracking is enabled and opening stock is greater than 0.';
+    } else if (
+      openingQtyNum > 0 &&
+      openingManufacturingDate.trim() &&
+      openingExpiryDate.trim() &&
+      openingExpiryDate < openingManufacturingDate
+    ) {
+      errs.openingExpiryDate = 'Expiry date cannot be earlier than manufacturing date.';
     }
 
     const minStockNum = Number(minStockLevel);
@@ -186,29 +284,57 @@ export const ProductFormPage: React.FC<{
       errs.defaultExpiryAlertDays = 'Expiry alert days must be between 1 and 365.';
     }
 
+    if (localImagePreview && !imageStorageKey && pendingImagePayload) {
+      errs.image =
+        'Selected image has not finished uploading yet. Click "Retry Upload" or remove it before saving.';
+    }
+
     setFieldErrors(errs);
     return Object.keys(errs).length === 0;
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const resetForNextProduct = () => {
+    setName('');
+    setSku('');
+    setBarcode('');
+    setBrand('');
+    setDescription('');
+    setPurchasePricePkr('');
+    setSellingPricePkr('');
+    setOpeningQty('0');
+    setOpeningBatchNumber('');
+    setOpeningManufacturingDate('');
+    setOpeningExpiryDate('');
+    setImageUrl('');
+    setImageStorageKey('');
+    setLocalImagePreview('');
+    setPendingImagePayload(null);
+    setFieldErrors({});
+    setTimeout(() => nameInputRef.current?.focus(), 0);
+  };
+
+  const submitProduct = async (addAnother: boolean) => {
     if (submitting || uploading) return;
     if (needsSelection) {
       setError('Please select a target branch shop first.');
       return;
     }
     setError(null);
+    setLastCreated(null);
     if (!validateForm()) return;
 
+    const openingQtyInt = parseInt(openingQty || '0', 10) || 0;
+    const savedName = name.trim();
+    const savedSku = sku.trim();
     setSubmitting(true);
     try {
       const res = await apiFetch<{ product: { id: number } }>('/api/products', {
         method: 'POST',
         headers: shopHeaders,
         body: JSON.stringify({
-          sku: sku.trim(),
+          sku: savedSku,
           barcode: barcode.trim() || null,
-          name: name.trim(),
+          name: savedName,
           categoryId: categoryId ? Number(categoryId) : null,
           preferredSupplierId: preferredSupplierId ? Number(preferredSupplierId) : null,
           brand: brand.trim() || null,
@@ -216,22 +342,37 @@ export const ProductFormPage: React.FC<{
           description: description.trim() || null,
           purchasePricePkr: purchasePricePkr.trim() || '0',
           sellingPricePkr: sellingPricePkr.trim() || '0',
-          openingQty: 0,
+          openingQty: openingQtyInt,
+          openingBatchNumber: openingQtyInt > 0 ? openingBatchNumber.trim() || null : null,
+          openingManufacturingDate:
+            openingQtyInt > 0 ? openingManufacturingDate.trim() || null : null,
+          openingExpiryDate: openingQtyInt > 0 ? openingExpiryDate.trim() || null : null,
           minStockLevel: parseInt(minStockLevel || '5', 10),
           targetStockLevel: parseInt(targetStockLevel || '0', 10),
-          batchTrackingEnabled,
+          batchTrackingEnabled: Boolean(batchTrackingEnabled || expiryTrackingEnabled),
           expiryTrackingEnabled,
           defaultExpiryAlertDays: parseInt(defaultExpiryAlertDays || '30', 10),
           imageUrl: imageUrl || null,
           imageStorageKey: imageStorageKey || null,
         }),
       });
-      onNavigate(`${base}/products/${res.product.id}`);
+
+      if (addAnother) {
+        setLastCreated({ id: res.product.id, name: savedName, sku: savedSku });
+        resetForNextProduct();
+      } else {
+        onNavigate(`${base}/products/${res.product.id}`);
+      }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to create product');
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void submitProduct(false);
   };
 
   const handleCancel = async () => {
@@ -240,6 +381,9 @@ export const ProductFormPage: React.FC<{
     }
     onNavigate(`${base}/products`);
   };
+
+  const minStockInt = Number(minStockLevel) || 0;
+  const targetStockInt = Number(targetStockLevel) || 0;
 
   return (
     <div className="max-w-3xl space-y-5">
@@ -258,6 +402,25 @@ export const ProductFormPage: React.FC<{
         setOverrideShopId={setOverrideShopId}
       />
 
+      {lastCreated && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-900">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 text-emerald-700 shrink-0" />
+            <span>
+              <strong>{lastCreated.name}</strong> ({lastCreated.sku}) saved successfully. You can
+              add another product below.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate(`${base}/products/${lastCreated.id}`)}
+            className="font-semibold text-emerald-800 underline hover:text-emerald-950"
+          >
+            View Product
+          </button>
+        </div>
+      )}
+
       <form
         onSubmit={handleSubmit}
         noValidate
@@ -266,26 +429,48 @@ export const ProductFormPage: React.FC<{
         <div>
           <h2 className="font-display text-lg font-semibold text-slate-900">Add New Product</h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Define product catalog details, pricing in PKR, and low-stock alert threshold. Initial
-            stock quantities are managed through Inventory & Stock Purchases.
+            Add product photo (browse or camera), catalog details, pricing in PKR, actual opening
+            stock in this branch, and low-stock alert threshold.
           </p>
         </div>
 
         {error && (
-          <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-sm text-rose-700">
+          <div
+            role="alert"
+            className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-sm text-rose-700"
+          >
             {error}
           </div>
         )}
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          {/* Product Image Picker — Prominent preview + Browse + Live Camera */}
+          <div className="sm:col-span-2">
+            <ProductImagePicker
+              label="Product Image (optional — Browse or Take Photo)"
+              imageUrl={imageUrl}
+              localPreviewUrl={localImagePreview}
+              uploading={uploading}
+              disabled={submitting || needsSelection}
+              error={fieldErrors.image || null}
+              onSelectImage={handleSelectImage}
+              onRemoveImage={handleClearImage}
+              onRetryUpload={pendingImagePayload ? handleRetryUpload : undefined}
+            />
+          </div>
+
           <div className="sm:col-span-2">
             <label className="block text-xs font-medium text-slate-700 mb-1">
               Product Name <span className="text-rose-600">*</span>
             </label>
             <input
+              ref={nameInputRef}
               type="text"
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e) => {
+                setName(e.target.value);
+                clearFieldError('name');
+              }}
               placeholder="e.g. Gentle Daily Face Wash 150ml"
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
             />
@@ -295,13 +480,29 @@ export const ProductFormPage: React.FC<{
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              SKU <span className="text-rose-600">*</span>
-            </label>
+            <div className="flex items-center justify-between mb-1">
+              <label className="block text-xs font-medium text-slate-700">
+                SKU <span className="text-rose-600">*</span>
+              </label>
+              <button
+                type="button"
+                onClick={() => {
+                  setSku(generateSkuFromName(name));
+                  clearFieldError('sku');
+                }}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-700 hover:text-blue-900"
+              >
+                <Sparkles className="h-3 w-3" />
+                Auto SKU
+              </button>
+            </div>
             <input
               type="text"
               value={sku}
-              onChange={(e) => setSku(e.target.value)}
+              onChange={(e) => {
+                setSku(e.target.value);
+                clearFieldError('sku');
+              }}
               placeholder="e.g. FW-150-01"
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-blue-600 focus:outline-none"
             />
@@ -316,7 +517,11 @@ export const ProductFormPage: React.FC<{
               type="text"
               value={barcode}
               onChange={(e) => setBarcode(e.target.value)}
-              placeholder="EAN / UPC"
+              onKeyDown={(e) => {
+                // Prevent USB barcode scanners sending Enter from submitting prematurely
+                if (e.key === 'Enter') e.preventDefault();
+              }}
+              placeholder="EAN / UPC (scanner ready)"
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-blue-600 focus:outline-none"
             />
           </div>
@@ -374,7 +579,10 @@ export const ProductFormPage: React.FC<{
               min={0}
               step="1"
               value={minStockLevel}
-              onChange={(e) => setMinStockLevel(e.target.value)}
+              onChange={(e) => {
+                setMinStockLevel(e.target.value);
+                clearFieldError('minStockLevel');
+              }}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
             />
             {fieldErrors.minStockLevel && (
@@ -391,7 +599,10 @@ export const ProductFormPage: React.FC<{
               min={0}
               step="0.01"
               value={purchasePricePkr}
-              onChange={(e) => setPurchasePricePkr(e.target.value)}
+              onChange={(e) => {
+                setPurchasePricePkr(e.target.value);
+                clearFieldError('purchasePricePkr');
+              }}
               placeholder="0.00"
               className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
             />
@@ -409,7 +620,10 @@ export const ProductFormPage: React.FC<{
               min={0}
               step="0.01"
               value={sellingPricePkr}
-              onChange={(e) => setSellingPricePkr(e.target.value)}
+              onChange={(e) => {
+                setSellingPricePkr(e.target.value);
+                clearFieldError('sellingPricePkr');
+              }}
               placeholder="0.00"
               className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
             />
@@ -417,6 +631,30 @@ export const ProductFormPage: React.FC<{
               <p className="mt-1 text-xs text-rose-600">{fieldErrors.sellingPricePkr}</p>
             )}
           </div>
+
+          {marginPreview && (
+            <div
+              className={`sm:col-span-2 rounded-lg border px-3.5 py-2 text-xs flex flex-wrap items-center justify-between gap-2 ${
+                marginPreview.isLoss
+                  ? 'border-amber-300 bg-amber-50 text-amber-900'
+                  : 'border-emerald-200 bg-emerald-50/70 text-emerald-900'
+              }`}
+            >
+              <span>
+                {marginPreview.isLoss
+                  ? 'Warning: Selling price is below purchase cost.'
+                  : 'Estimated Unit Profit'}
+              </span>
+              <span className="font-mono font-semibold tabular-nums">
+                PKR{' '}
+                {marginPreview.profit.toLocaleString('en-PK', {
+                  minimumFractionDigits: 2,
+                  maximumFractionDigits: 2,
+                })}{' '}
+                ({marginPreview.pct.toFixed(1)}% margin)
+              </span>
+            </div>
+          )}
 
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">
@@ -427,12 +665,22 @@ export const ProductFormPage: React.FC<{
               min={0}
               step="1"
               value={targetStockLevel}
-              onChange={(e) => setTargetStockLevel(e.target.value)}
+              onChange={(e) => {
+                setTargetStockLevel(e.target.value);
+                clearFieldError('targetStockLevel');
+              }}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
             />
             {fieldErrors.targetStockLevel && (
               <p className="mt-1 text-xs text-rose-600">{fieldErrors.targetStockLevel}</p>
             )}
+            {!fieldErrors.targetStockLevel &&
+              targetStockInt > 0 &&
+              targetStockInt < minStockInt && (
+                <p className="mt-1 text-[11px] text-amber-700">
+                  Tip: Target level is normally equal to or higher than minimum threshold.
+                </p>
+              )}
           </div>
 
           <div>
@@ -463,7 +711,10 @@ export const ProductFormPage: React.FC<{
               max={365}
               step="1"
               value={defaultExpiryAlertDays}
-              onChange={(e) => setDefaultExpiryAlertDays(e.target.value)}
+              onChange={(e) => {
+                setDefaultExpiryAlertDays(e.target.value);
+                clearFieldError('defaultExpiryAlertDays');
+              }}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
             />
             {fieldErrors.defaultExpiryAlertDays && (
@@ -471,13 +722,124 @@ export const ProductFormPage: React.FC<{
             )}
           </div>
 
-          <div className="flex flex-col justify-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+          <div className="sm:col-span-2 rounded-lg border border-blue-200 bg-blue-50/50 p-4 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <label
+                  htmlFor="opening-stock-qty"
+                  className="block text-xs font-semibold text-slate-900"
+                >
+                  Opening / Current Stock Quantity ({unit})
+                </label>
+                <p className="text-[11px] text-slate-600 mt-0.5">
+                  Enter how much stock is currently available in this branch. Leave 0 if you want to
+                  add stock later via Purchases or Inventory.
+                </p>
+              </div>
+              {isOwner && Number(openingQty) > 0 && Number(purchasePricePkr) > 0 && (
+                <div className="text-right">
+                  <div className="text-[11px] text-slate-500">Opening Stock Value</div>
+                  <div className="font-mono text-xs font-semibold text-blue-700">
+                    PKR{' '}
+                    {(
+                      Math.max(0, Math.floor(Number(openingQty) || 0)) *
+                      Math.max(0, Number(purchasePricePkr) || 0)
+                    ).toLocaleString('en-PK', {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <input
+                  id="opening-stock-qty"
+                  type="number"
+                  min={0}
+                  max={1000000}
+                  step="1"
+                  value={openingQty}
+                  onChange={(e) => {
+                    setOpeningQty(e.target.value);
+                    clearFieldError('openingQty');
+                    clearFieldError('openingExpiryDate');
+                  }}
+                  placeholder="0"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm focus:border-blue-600 focus:outline-none"
+                />
+                {fieldErrors.openingQty && (
+                  <p className="mt-1 text-xs text-rose-600">{fieldErrors.openingQty}</p>
+                )}
+              </div>
+
+              {Number(openingQty) > 0 && (
+                <div>
+                  <input
+                    type="text"
+                    aria-label="Opening batch number"
+                    value={openingBatchNumber}
+                    onChange={(e) => setOpeningBatchNumber(e.target.value)}
+                    placeholder={`Batch # (default: OPEN-${sku.trim() || 'SKU'})`}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm focus:border-blue-600 focus:outline-none"
+                  />
+                </div>
+              )}
+            </div>
+
+            {Number(openingQty) > 0 && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                    Manufacturing Date (optional)
+                  </label>
+                  <input
+                    type="date"
+                    value={openingManufacturingDate}
+                    onChange={(e) => {
+                      setOpeningManufacturingDate(e.target.value);
+                      clearFieldError('openingExpiryDate');
+                    }}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm focus:border-blue-600 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                    Expiry Date{' '}
+                    {expiryTrackingEnabled ? (
+                      <span className="text-rose-600">*</span>
+                    ) : (
+                      '(optional)'
+                    )}
+                  </label>
+                  <input
+                    type="date"
+                    required={expiryTrackingEnabled && Number(openingQty) > 0}
+                    value={openingExpiryDate}
+                    onChange={(e) => {
+                      setOpeningExpiryDate(e.target.value);
+                      clearFieldError('openingExpiryDate');
+                    }}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm focus:border-blue-600 focus:outline-none"
+                  />
+                  {fieldErrors.openingExpiryDate && (
+                    <p className="mt-1 text-xs text-rose-600">{fieldErrors.openingExpiryDate}</p>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-col justify-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 sm:col-span-2 sm:flex-row sm:items-center sm:justify-start sm:gap-6">
             <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
               <input
                 type="checkbox"
-                checked={batchTrackingEnabled}
+                checked={batchTrackingEnabled || expiryTrackingEnabled}
+                disabled={expiryTrackingEnabled}
                 onChange={(e) => setBatchTrackingEnabled(e.target.checked)}
-                className="h-3.5 w-3.5 rounded border-slate-300 text-blue-700"
+                className="h-3.5 w-3.5 rounded border-slate-300 text-blue-700 disabled:opacity-70"
               />
               Enable Batch / Lot Tracking
             </label>
@@ -485,51 +847,16 @@ export const ProductFormPage: React.FC<{
               <input
                 type="checkbox"
                 checked={expiryTrackingEnabled}
-                onChange={(e) => setExpiryTrackingEnabled(e.target.checked)}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setExpiryTrackingEnabled(checked);
+                  if (checked) setBatchTrackingEnabled(true);
+                  clearFieldError('openingExpiryDate');
+                }}
                 className="h-3.5 w-3.5 rounded border-slate-300 text-blue-700"
               />
               Require Expiry Dates on Receipt
             </label>
-          </div>
-
-          <div className="sm:col-span-2">
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              Product Image (JPEG, PNG, or WebP · max 2 MB)
-            </label>
-            <div className="flex flex-wrap items-center gap-3">
-              <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer">
-                <Upload className="h-3.5 w-3.5" />
-                {uploading ? 'Uploading...' : imageUrl ? 'Replace Image' : 'Upload Image'}
-                <input
-                  type="file"
-                  accept="image/jpeg,image/png,image/webp"
-                  disabled={uploading || submitting}
-                  onChange={handleImageUpload}
-                  className="hidden"
-                />
-              </label>
-              {imageUrl && (
-                <div className="flex items-center gap-2">
-                  <img
-                    src={imageUrl}
-                    alt="Product preview"
-                    referrerPolicy="no-referrer"
-                    className="h-12 w-12 rounded-lg object-cover border border-slate-200"
-                  />
-                  <button
-                    type="button"
-                    onClick={handleClearImage}
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-600 hover:bg-slate-50"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    Remove
-                  </button>
-                </div>
-              )}
-            </div>
-            {fieldErrors.image && (
-              <p className="mt-1 text-xs text-rose-600">{fieldErrors.image}</p>
-            )}
           </div>
 
           <div className="sm:col-span-2">
@@ -546,13 +873,21 @@ export const ProductFormPage: React.FC<{
           </div>
         </div>
 
-        <div className="flex justify-end gap-3 pt-2 border-t border-slate-100">
+        <div className="flex flex-wrap justify-end gap-2.5 pt-3 border-t border-slate-100">
           <button
             type="button"
             onClick={handleCancel}
             className="rounded-lg border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
           >
             Cancel
+          </button>
+          <button
+            type="button"
+            onClick={() => void submitProduct(true)}
+            disabled={submitting || uploading || needsSelection}
+            className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-2 text-sm font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-60"
+          >
+            {submitting ? 'Saving...' : 'Save & Add Another'}
           </button>
           <button
             type="submit"

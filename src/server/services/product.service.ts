@@ -22,6 +22,8 @@ import {
   getProductStockBreakdownMap,
   sanitizeBatchForRole,
 } from './batch.service.ts';
+import { postOpeningStockJournalInTx } from './accounting.service.ts';
+import { triggerProductStockEvaluationsSafe } from './notification-triggers.service.ts';
 
 export function sanitizeProductForRole<
   T extends Record<string, unknown> & {
@@ -729,6 +731,7 @@ export async function createProduct(
       });
 
       if (input.openingQty > 0) {
+        const openingRecordedAt = new Date();
         const batchNum = input.openingBatchNumber?.trim() || `OPEN-${sku}`;
         const [openingBatch] = await tx
           .insert(inventoryBatches)
@@ -738,7 +741,7 @@ export async function createProduct(
             productId: prod.id,
             manufacturingDate: input.openingManufacturingDate || null,
             expiryDate: input.openingExpiryDate || null,
-            receivedDate: new Date(),
+            receivedDate: openingRecordedAt,
             initialQuantity: input.openingQty,
             remainingQuantity: input.openingQty,
             unitCostSnapshotPaisa: input.purchasePricePkr,
@@ -750,21 +753,36 @@ export async function createProduct(
           .returning();
 
         const totalCostPaisa = Number(BigInt(input.openingQty) * BigInt(input.purchasePricePkr));
-        await tx.insert(inventoryMovements).values({
+        const [openingMovement] = await tx
+          .insert(inventoryMovements)
+          .values({
+            shopId: targetShopId,
+            productId: prod.id,
+            batchId: openingBatch.id,
+            batchNumberSnapshot: openingBatch.batchNumber,
+            movementType: 'opening_stock',
+            quantityChange: input.openingQty,
+            previousQty: 0,
+            newQty: input.openingQty,
+            unitCostSnapshotPaisa: input.purchasePricePkr,
+            totalCostPaisa,
+            referenceType: 'product',
+            referenceId: prod.id,
+            reason: 'Opening stock at product creation',
+            userId: actor.id,
+            createdAt: openingRecordedAt,
+          })
+          .returning();
+
+        await postOpeningStockJournalInTx(tx, {
           shopId: targetShopId,
+          movementId: openingMovement.id,
           productId: prod.id,
-          batchId: openingBatch.id,
-          batchNumberSnapshot: openingBatch.batchNumber,
-          movementType: 'opening_stock',
-          quantityChange: input.openingQty,
-          previousQty: 0,
-          newQty: input.openingQty,
-          unitCostSnapshotPaisa: input.purchasePricePkr,
+          productName: prod.name,
+          sku: prod.sku,
           totalCostPaisa,
-          referenceType: 'product',
-          referenceId: prod.id,
-          reason: 'Opening stock at product creation',
-          userId: actor.id,
+          openingDate: openingRecordedAt,
+          createdBy: actor.id,
         });
       }
 
@@ -784,6 +802,10 @@ export async function createProduct(
 
       return prod;
     });
+
+    if (input.openingQty > 0) {
+      await triggerProductStockEvaluationsSafe([created.id]);
+    }
 
     return { ok: true as const, product: created };
   } catch (err) {

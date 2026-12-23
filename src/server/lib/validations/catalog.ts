@@ -94,7 +94,12 @@ export const createProductSchema = z.object({
   unit: z.enum(PRODUCT_UNITS).default('Piece'),
   purchasePricePkr: priceInputSchema,
   sellingPricePkr: priceInputSchema,
-  openingQty: z.number().int().min(0, 'Opening stock cannot be negative').default(0),
+  openingQty: z
+    .number()
+    .int('Opening stock must be a whole number')
+    .min(0, 'Opening stock cannot be negative')
+    .max(1_000_000, 'Opening stock cannot exceed 1,000,000')
+    .default(0),
   minStockLevel: z.number().int().min(0, 'Minimum stock threshold cannot be negative').default(5),
   batchTrackingEnabled: z.boolean().optional().default(false),
   expiryTrackingEnabled: z.boolean().optional().default(false),

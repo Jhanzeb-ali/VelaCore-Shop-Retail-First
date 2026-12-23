@@ -1,11 +1,12 @@
 import React, { useState } from 'react';
-import { Download, Printer } from 'lucide-react';
+import { Contrast, Download, Palette, Printer } from 'lucide-react';
 import { formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import { apiDownload } from '../lib/api.ts';
 import type { ShopSettings } from '../context/AuthContext.tsx';
 
 export type PrintPaperSize = '58mm' | '80mm' | 'A4';
 export type InvoiceLayoutStyle = 'classic' | 'compact' | 'modern';
+export type InvoiceColorMode = 'color' | 'bw';
 
 export interface PrintableOrderItem {
   id: number;
@@ -124,6 +125,9 @@ export const SalesInvoicePrint: React.FC<{
   onPaperSizeChange?: (size: PrintPaperSize) => void;
   layout?: InvoiceLayoutStyle;
   onLayoutChange?: (layout: InvoiceLayoutStyle) => void;
+  colorMode?: InvoiceColorMode;
+  onColorModeChange?: (mode: InvoiceColorMode) => void;
+  showReturnPolicy?: boolean;
   onAfterPrintAction?: (opts: { paperSize: PrintPaperSize; layout: InvoiceLayoutStyle }) => Promise<void> | void;
   hideControls?: boolean;
 }> = ({
@@ -137,6 +141,9 @@ export const SalesInvoicePrint: React.FC<{
   onPaperSizeChange,
   layout: controlledLayout,
   onLayoutChange,
+  colorMode: controlledColorMode,
+  onColorModeChange,
+  showReturnPolicy: controlledShowReturnPolicy,
   onAfterPrintAction,
   hideControls = false,
 }) => {
@@ -146,6 +153,7 @@ export const SalesInvoicePrint: React.FC<{
   const [internalLayout, setInternalLayout] = useState<InvoiceLayoutStyle>(
     invoice?.layoutSnapshot || settings?.defaultInvoiceLayout || 'classic'
   );
+  const [internalColorMode, setInternalColorMode] = useState<InvoiceColorMode>('color');
   const [downloadingPdf, setDownloadingPdf] = useState(false);
 
   const paperSize = controlledPaperSize ?? internalPaperSize;
@@ -160,6 +168,13 @@ export const SalesInvoicePrint: React.FC<{
     onLayoutChange?.(l);
   };
 
+  const colorMode = controlledColorMode ?? internalColorMode;
+  const setColorMode = (m: InvoiceColorMode) => {
+    setInternalColorMode(m);
+    onColorModeChange?.(m);
+  };
+  const isBw = colorMode === 'bw';
+
   const shopName = invoice?.shopNameSnapshot || settings?.shopName || 'VelaCore Retail Store';
   const shopAddress = invoice?.shopAddressSnapshot || settings?.shopAddress || 'Karachi, Pakistan';
   const shopPhone = invoice?.shopPhoneSnapshot || settings?.contactNumber || '+92 300 0000000';
@@ -171,6 +186,8 @@ export const SalesInvoicePrint: React.FC<{
 
   const showSku = invoice ? invoice.showSkuSnapshot : settings?.showSkuOnInvoice ?? true;
   const showSeller = invoice ? invoice.showSellerSnapshot : settings?.showSellerOnInvoice ?? true;
+  const showReturnPolicy =
+    controlledShowReturnPolicy ?? settings?.showReturnPolicyOnInvoice ?? true;
 
   const invoiceNumber = invoice?.invoiceNumber || order?.invoiceNumber || '—';
   const orderNumber = invoice?.orderNumberSnapshot || order?.orderNumber || '—';
@@ -265,6 +282,33 @@ export const SalesInvoicePrint: React.FC<{
                 </button>
               ))}
             </div>
+
+            <div className="flex items-center gap-1 p-1 bg-white border border-slate-200 rounded-lg">
+              <button
+                type="button"
+                onClick={() => setColorMode('color')}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
+                  !isBw
+                    ? 'bg-blue-700 text-white'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Palette className="h-3 w-3" />
+                Color
+              </button>
+              <button
+                type="button"
+                onClick={() => setColorMode('bw')}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
+                  isBw
+                    ? 'bg-neutral-900 text-white'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Contrast className="h-3 w-3" />
+                B&amp;W
+              </button>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -293,34 +337,77 @@ export const SalesInvoicePrint: React.FC<{
 
       {/* Printable Invoice Surface */}
       <div
-        className={`${sheetClass} mx-auto rounded-lg border border-slate-200 bg-white text-slate-900 font-sans shadow-xs`}
+        className={`${sheetClass} mx-auto rounded-lg border bg-white font-sans shadow-xs overflow-hidden ${
+          isBw
+            ? 'border-neutral-900 text-black grayscale'
+            : isModern
+              ? 'border-blue-200 text-slate-900'
+              : 'border-slate-200 text-slate-900'
+        }`}
       >
+        {!isBw && !isThermal && (
+          <div className="h-1.5 -mx-6 -mt-6 sm:-mx-8 sm:-mt-8 mb-5 bg-blue-700" />
+        )}
+        {!isBw && isThermal && (
+          <div className="h-1 -mx-3.5 -mt-3.5 mb-2.5 bg-blue-700" />
+        )}
+
         {isVoid && (
-          <div className="mb-3 rounded border border-rose-600 bg-rose-50 px-3 py-1.5 text-center text-xs font-bold tracking-wide text-rose-800">
+          <div
+            className={`mb-3 rounded border px-3 py-1.5 text-center text-xs font-bold tracking-wide ${
+              isBw
+                ? 'border-black bg-white text-black'
+                : 'border-rose-600 bg-rose-50 text-rose-800'
+            }`}
+          >
             VOID / CANCELLED INVOICE
           </div>
         )}
 
         {/* Header */}
         {isThermal ? (
-          <div className={`text-center border-b border-dashed border-slate-300 ${isCompact ? 'pb-2 mb-2' : 'pb-3 mb-3'}`}>
+          <div
+            className={`text-center border-b border-dashed ${
+              isBw ? 'border-black' : 'border-blue-200'
+            } ${isCompact ? 'pb-2 mb-2' : 'pb-3 mb-3'}`}
+          >
             {shopLogoUrl && (
               <img
                 src={shopLogoUrl}
                 alt={shopName}
                 referrerPolicy="no-referrer"
-                className="h-10 w-10 mx-auto mb-1.5 rounded object-cover"
+                className={`h-10 w-10 mx-auto mb-1.5 rounded object-cover ${
+                  isBw ? 'grayscale contrast-125' : ''
+                }`}
               />
             )}
-            <div className="font-display font-bold text-base text-slate-900">{shopName}</div>
-            <div className="text-[11px] text-slate-600 mt-0.5">{shopAddress}</div>
-            <div className="text-[11px] text-slate-700 font-mono">Tel: {shopPhone}</div>
-            {shopEmail && <div className="text-[10px] text-slate-500">{shopEmail}</div>}
+            <div
+              className={`font-display font-bold text-base ${
+                isBw ? 'text-black' : 'text-blue-900'
+              }`}
+            >
+              {shopName}
+            </div>
+            <div className={`text-[11px] mt-0.5 ${isBw ? 'text-neutral-900' : 'text-slate-600'}`}>
+              {shopAddress}
+            </div>
+            <div className={`text-[11px] font-mono ${isBw ? 'text-black' : 'text-slate-700'}`}>
+              Tel: {shopPhone}
+            </div>
+            {shopEmail && (
+              <div className={`text-[10px] ${isBw ? 'text-neutral-800' : 'text-slate-500'}`}>
+                {shopEmail}
+              </div>
+            )}
           </div>
         ) : (
           <div
             className={`flex items-start justify-between gap-6 border-b ${
-              isModern ? 'border-slate-900 pb-5 mb-5' : 'border-slate-200 pb-4 mb-4'
+              isBw
+                ? 'border-black pb-4 mb-4'
+                : isModern
+                  ? 'border-blue-700 pb-5 mb-5'
+                  : 'border-slate-200 pb-4 mb-4'
             }`}
           >
             <div className="flex items-start gap-3.5">
@@ -329,13 +416,31 @@ export const SalesInvoicePrint: React.FC<{
                   src={shopLogoUrl}
                   alt={shopName}
                   referrerPolicy="no-referrer"
-                  className="h-14 w-14 rounded-lg object-cover border border-slate-200 shrink-0"
+                  className={`h-14 w-14 rounded-lg object-cover border shrink-0 ${
+                    isBw ? 'border-black grayscale contrast-125' : 'border-blue-200'
+                  }`}
                 />
               )}
               <div>
-                <div className="font-display text-xl font-bold text-slate-900">{shopName}</div>
-                <div className="text-xs text-slate-600 mt-0.5 max-w-sm">{shopAddress}</div>
-                <div className="text-xs text-slate-600 font-mono mt-0.5">
+                <div
+                  className={`font-display text-xl font-bold ${
+                    isBw ? 'text-black' : 'text-blue-950'
+                  }`}
+                >
+                  {shopName}
+                </div>
+                <div
+                  className={`text-xs mt-0.5 max-w-sm ${
+                    isBw ? 'text-neutral-900' : 'text-slate-600'
+                  }`}
+                >
+                  {shopAddress}
+                </div>
+                <div
+                  className={`text-xs font-mono mt-0.5 ${
+                    isBw ? 'text-black' : 'text-slate-600'
+                  }`}
+                >
                   Tel: {shopPhone}
                   {shopEmail ? ` · ${shopEmail}` : ''}
                 </div>
@@ -344,16 +449,34 @@ export const SalesInvoicePrint: React.FC<{
             <div className="text-right shrink-0">
               <div
                 className={`font-display text-xl font-bold tracking-tight ${
-                  isModern ? 'text-blue-800' : 'text-slate-900'
+                  isBw ? 'text-black' : 'text-blue-700'
                 }`}
               >
                 SALES INVOICE
               </div>
-              <div className="font-mono text-sm font-semibold text-slate-900 mt-0.5">
+              <div
+                className={`font-mono text-sm font-semibold mt-0.5 ${
+                  isBw ? 'text-black' : 'text-slate-900'
+                }`}
+              >
                 {invoiceNumber}
               </div>
-              <div className="text-xs font-medium uppercase tracking-wide mt-1 text-slate-600">
-                {isVoid ? 'Status: VOID' : `Status at Sale: ${paymentStatusAtIssuance}`}
+              <div className="mt-1.5">
+                <span
+                  className={`inline-block rounded px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide border ${
+                    isBw
+                      ? 'border-black bg-white text-black'
+                      : isVoid
+                        ? 'border-rose-300 bg-rose-50 text-rose-800'
+                        : paymentStatusAtIssuance === 'paid'
+                          ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                          : paymentStatusAtIssuance === 'partial'
+                            ? 'border-amber-300 bg-amber-50 text-amber-800'
+                            : 'border-slate-300 bg-slate-100 text-slate-700'
+                  }`}
+                >
+                  {isVoid ? 'VOID' : paymentStatusAtIssuance}
+                </span>
               </div>
             </div>
           </div>
@@ -469,7 +592,11 @@ export const SalesInvoicePrint: React.FC<{
             <thead>
               <tr
                 className={`${
-                  isModern ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-700 border-y border-slate-300'
+                  isBw
+                    ? 'bg-neutral-100 text-black border-y-2 border-black'
+                    : isModern
+                      ? 'bg-blue-700 text-white'
+                      : 'bg-blue-50 text-blue-950 border-y border-blue-200'
                 }`}
               >
                 <th className="py-2 px-2.5 text-left font-semibold">#</th>
@@ -538,7 +665,13 @@ export const SalesInvoicePrint: React.FC<{
               <span className="font-mono tabular-nums">{formatPKR(extraChargesPaisa)}</span>
             </div>
           )}
-          <div className="flex justify-between font-bold text-sm pt-1.5 border-t border-slate-300 text-slate-900">
+          <div
+            className={`flex justify-between font-bold text-sm pt-1.5 pb-1 px-2 rounded border-t ${
+              isBw
+                ? 'border-t-2 border-black bg-white text-black'
+                : 'border-blue-200 bg-blue-50/80 text-blue-950'
+            }`}
+          >
             <span>Grand Total</span>
             <span className="font-mono tabular-nums">{formatPKR(grandTotalPaisa)}</span>
           </div>
@@ -591,12 +724,22 @@ export const SalesInvoicePrint: React.FC<{
 
         {/* Footer */}
         <div
-          className={`print-avoid-break text-center space-y-1 text-[10px] text-slate-600 ${
-            isThermal ? '' : 'border-t border-slate-200 pt-4'
+          className={`print-avoid-break text-center space-y-1 text-[10px] ${
+            isBw
+              ? `text-neutral-900 ${isThermal ? '' : 'border-t border-dashed border-black pt-3'}`
+              : `text-slate-600 ${
+                  isThermal
+                    ? 'rounded bg-slate-50 px-2 py-2'
+                    : 'border-t border-blue-100 bg-slate-50/80 rounded-b-lg -mx-6 -mb-6 sm:-mx-8 sm:-mb-8 px-6 py-4 mt-4'
+                }`
           }`}
         >
-          <p className="font-semibold text-slate-800">{thankYouMsg}</p>
-          <p>{returnPolicy}</p>
+          {thankYouMsg && (
+            <p className={`font-semibold ${isBw ? 'text-black' : 'text-blue-900'}`}>
+              {thankYouMsg}
+            </p>
+          )}
+          {showReturnPolicy && returnPolicy && <p>{returnPolicy}</p>}
           {invoiceFooter && invoiceFooter !== thankYouMsg && <p>{invoiceFooter}</p>}
         </div>
       </div>

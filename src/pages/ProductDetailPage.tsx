@@ -6,14 +6,16 @@ import {
   Package,
   RotateCcw,
   SlidersHorizontal,
-  Trash2,
-  Upload,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import { PRODUCT_UNITS, parsePkrToPaisaStrict } from '../shared/catalog.ts';
 import { DetailPageSkeleton } from '../components/Loaders.tsx';
+import {
+  ProductImagePicker,
+  type SelectedImagePayload,
+} from '../components/ProductImagePicker.tsx';
 
 interface ProductDetailData {
   product: {
@@ -142,6 +144,9 @@ export const ProductDetailPage: React.FC<{
   const [priceChangeReason, setPriceChangeReason] = useState('');
   const [imageUrl, setImageUrl] = useState('');
   const [imageStorageKey, setImageStorageKey] = useState('');
+  const [localImagePreview, setLocalImagePreview] = useState('');
+  const [imageError, setImageError] = useState<string | null>(null);
+  const [pendingImagePayload, setPendingImagePayload] = useState<SelectedImagePayload | null>(null);
 
   const loadProduct = useCallback(async () => {
     setLoading(true);
@@ -182,6 +187,9 @@ export const ProductDetailPage: React.FC<{
       setDefaultExpiryAlertDays(String(p.defaultExpiryAlertDays ?? 30));
       setImageUrl(p.imageUrl || '');
       setImageStorageKey(p.imageStorageKey || '');
+      setLocalImagePreview('');
+      setImageError(null);
+      setPendingImagePayload(null);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to load product');
     } finally {
@@ -193,59 +201,65 @@ export const ProductDetailPage: React.FC<{
     loadProduct();
   }, [loadProduct]);
 
-  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
-      setError('Only JPEG, PNG, or WebP images are allowed.');
-      return;
-    }
-    if (file.size > 2 * 1024 * 1024) {
-      setError('Image size must be 2 MB or less.');
-      return;
-    }
+  const uploadSelectedImage = async (payload: SelectedImagePayload) => {
     setUploading(true);
+    setImageError(null);
     setError(null);
+    setSavedMsg(null);
     try {
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result));
-        reader.onerror = () => reject(new Error('Failed to read image'));
-        reader.readAsDataURL(file);
-      });
       const res = await apiFetch<{ url: string; storageKey: string }>(
         '/api/products/upload-image',
         {
           method: 'POST',
-          body: JSON.stringify({ fileName: file.name, mimeType: file.type, dataBase64: dataUrl }),
+          body: JSON.stringify({
+            fileName: payload.fileName,
+            mimeType: payload.mimeType,
+            dataBase64: payload.dataBase64,
+          }),
         }
       );
       setImageUrl(res.url);
       setImageStorageKey(res.storageKey);
+      setPendingImagePayload(null);
       setSavedMsg('New image uploaded. Click "Save Product Changes" to apply it.');
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Image upload failed');
+      setPendingImagePayload(payload);
+      setImageError(err instanceof Error ? err.message : 'Image upload failed');
     } finally {
       setUploading(false);
     }
   };
 
+  const handleSelectImage = async (payload: SelectedImagePayload, previewDataUrl: string) => {
+    setLocalImagePreview(previewDataUrl);
+    await uploadSelectedImage(payload);
+  };
+
+  const handleRetryImageUpload = async () => {
+    if (!pendingImagePayload) return;
+    await uploadSelectedImage(pendingImagePayload);
+  };
+
   const handleRemoveImage = async () => {
     if (!data) return;
     setError(null);
+    setImageError(null);
     setSavedMsg(null);
     try {
       if (imageStorageKey === data.product.imageStorageKey && data.product.imageStorageKey) {
         await apiFetch(`/api/products/${productId}/image`, { method: 'DELETE' });
         setSavedMsg('Product image removed.');
         await loadProduct();
-      } else if (imageStorageKey) {
-        await apiFetch(`/api/products/images/${encodeURIComponent(imageStorageKey)}`, {
-          method: 'DELETE',
-        });
+      } else {
+        if (imageStorageKey) {
+          await apiFetch(`/api/products/images/${encodeURIComponent(imageStorageKey)}`, {
+            method: 'DELETE',
+          });
+        }
         setImageUrl('');
         setImageStorageKey('');
+        setLocalImagePreview('');
+        setPendingImagePayload(null);
       }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to remove product image');
@@ -748,36 +762,18 @@ export const ProductDetailPage: React.FC<{
             />
           </div>
 
-          <div className="flex items-end gap-2">
-            <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer">
-              <Upload className="h-3.5 w-3.5" />
-              {uploading ? 'Uploading...' : imageUrl ? 'Replace Image' : 'Upload Image'}
-              <input
-                type="file"
-                accept="image/jpeg,image/png,image/webp"
-                disabled={uploading || saving}
-                onChange={handleImageUpload}
-                className="hidden"
-              />
-            </label>
-            {imageUrl && (
-              <>
-                <img
-                  src={imageUrl}
-                  alt={name}
-                  referrerPolicy="no-referrer"
-                  className="h-9 w-9 rounded object-cover border border-slate-200"
-                />
-                <button
-                  type="button"
-                  onClick={handleRemoveImage}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-2 text-xs text-slate-600 hover:bg-slate-50"
-                  title="Remove image"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </>
-            )}
+          <div className="sm:col-span-3">
+            <ProductImagePicker
+              label="Product Image (Browse or Take Photo)"
+              imageUrl={imageUrl}
+              localPreviewUrl={localImagePreview}
+              uploading={uploading}
+              disabled={saving}
+              error={imageError}
+              onSelectImage={handleSelectImage}
+              onRemoveImage={handleRemoveImage}
+              onRetryUpload={pendingImagePayload ? handleRetryImageUpload : undefined}
+            />
           </div>
 
           <div className="sm:col-span-3">

@@ -59,6 +59,7 @@ const cspDirectives = [
 
 const nextConfig: NextConfig = {
   poweredByHeader: false,
+  allowedDevOrigins: ['localhost', '127.0.0.1', '*.run.app'],
   outputFileTracingRoot: workspaceRoot,
   experimental: {
     externalDir: true,

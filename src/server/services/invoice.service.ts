@@ -1058,6 +1058,8 @@ export async function getInvoiceSettings(shopId?: number | null) {
     thermalPaperWidth: row.thermalPaperWidth as '58mm' | '80mm' | 'A4',
     showSkuOnInvoice: toBool(row.showSkuOnInvoice),
     showSellerOnInvoice: toBool(row.showSellerOnInvoice),
+    showReturnPolicyOnInvoice: toBool(row.showReturnPolicyOnInvoice),
+    autoPrintReceipt: toBool(row.autoPrintReceipt),
     updatedAt: row.updatedAt,
   };
 }
@@ -1079,6 +1081,8 @@ export async function updateInvoiceSettings(
     thermalPaperWidth?: '58mm' | '80mm' | 'A4';
     showSkuOnInvoice?: boolean;
     showSellerOnInvoice?: boolean;
+    showReturnPolicyOnInvoice?: boolean;
+    autoPrintReceipt?: boolean;
   },
   ipAddress?: string | null,
   explicitShopId?: number | null
@@ -1154,8 +1158,10 @@ export async function updateInvoiceSettings(
   }
 
   if (actor.role === 'seller') {
+    const submittedShopName =
+      input.shopName !== undefined ? input.shopName.trim().replace(/\s+/g, ' ') : undefined;
     if (
-      (input.shopName !== undefined && input.shopName !== current.shopName) ||
+      (submittedShopName !== undefined && submittedShopName !== current.shopName.trim().replace(/\s+/g, ' ')) ||
       (input.shopLogoUrl !== undefined && input.shopLogoUrl !== current.shopLogoUrl)
     ) {
       return {
@@ -1210,6 +1216,9 @@ export async function updateInvoiceSettings(
       thermalPaperWidth: nextPaperSize,
       showSkuOnInvoice: input.showSkuOnInvoice ?? current.showSkuOnInvoice,
       showSellerOnInvoice: input.showSellerOnInvoice ?? current.showSellerOnInvoice,
+      showReturnPolicyOnInvoice:
+        input.showReturnPolicyOnInvoice ?? current.showReturnPolicyOnInvoice,
+      autoPrintReceipt: input.autoPrintReceipt ?? current.autoPrintReceipt,
       updatedAt: new Date(),
     })
     .where(eq(shopSettings.id, current.id))
@@ -1251,6 +1260,8 @@ export async function updateInvoiceSettings(
       thermalPaperWidth: current.thermalPaperWidth,
       showSkuOnInvoice: current.showSkuOnInvoice,
       showSellerOnInvoice: current.showSellerOnInvoice,
+      showReturnPolicyOnInvoice: current.showReturnPolicyOnInvoice,
+      autoPrintReceipt: current.autoPrintReceipt,
       thankYouMessage: current.thankYouMessage,
       invoiceFooter: current.invoiceFooter,
       returnPolicy: current.returnPolicy,
@@ -1265,6 +1276,8 @@ export async function updateInvoiceSettings(
       thermalPaperWidth: updated.thermalPaperWidth,
       showSkuOnInvoice: updated.showSkuOnInvoice,
       showSellerOnInvoice: updated.showSellerOnInvoice,
+      showReturnPolicyOnInvoice: updated.showReturnPolicyOnInvoice,
+      autoPrintReceipt: updated.autoPrintReceipt,
       thankYouMessage: updated.thankYouMessage,
       invoiceFooter: updated.invoiceFooter,
       returnPolicy: updated.returnPolicy,
@@ -1290,6 +1303,8 @@ export async function updateInvoiceSettings(
       thermalPaperWidth: updated.thermalPaperWidth as '58mm' | '80mm' | 'A4',
       showSkuOnInvoice: toBool(updated.showSkuOnInvoice),
       showSellerOnInvoice: toBool(updated.showSellerOnInvoice),
+      showReturnPolicyOnInvoice: toBool(updated.showReturnPolicyOnInvoice),
+      autoPrintReceipt: toBool(updated.autoPrintReceipt),
       updatedAt: updated.updatedAt,
     },
   };

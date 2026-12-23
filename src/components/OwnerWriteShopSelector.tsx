@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Store } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useShopScope } from '../context/ShopScopeContext.tsx';
@@ -32,9 +32,10 @@ export function useTargetWriteShop() {
         ? overrideShopId
         : null;
 
-  const shopHeaders = effectiveShopId
-    ? { 'X-Shop-Id': String(effectiveShopId) }
-    : undefined;
+  const shopHeaders = useMemo(
+    () => (effectiveShopId ? { 'X-Shop-Id': String(effectiveShopId) } : undefined),
+    [effectiveShopId]
+  );
 
   return {
     isOwner,

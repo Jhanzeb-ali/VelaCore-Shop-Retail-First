@@ -50,6 +50,8 @@ export const updateInvoiceSettingsSchema = z
     thermalPaperWidth: z.enum(PAPER_SIZES).optional(),
     showSkuOnInvoice: z.boolean().optional(),
     showSellerOnInvoice: z.boolean().optional(),
+    showReturnPolicyOnInvoice: z.boolean().optional(),
+    autoPrintReceipt: z.boolean().optional(),
   })
   .refine((d) => Object.keys(d).length > 0, {
     message: 'Provide at least one invoice setting to update',

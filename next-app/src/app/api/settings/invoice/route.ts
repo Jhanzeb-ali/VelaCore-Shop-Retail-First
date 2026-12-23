@@ -44,8 +44,7 @@ export async function GET(req: NextRequest) {
 export async function PATCH(req: NextRequest) {
   try {
     const auth = await authenticateRequest(req, {
-      ownerOnly: true,
-      permission: 'settings:manage',
+      permission: 'settings:shop_receipt',
     });
     if (!auth.ok) return auth.response;
 

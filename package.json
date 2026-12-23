@@ -7,7 +7,7 @@
     "node": "22.x"
   },
   "scripts": {
-    "dev": "next dev next-app -p 3000",
+    "dev": "next dev next-app -p 3000 -H 0.0.0.0",
     "dev:next": "next dev next-app -p 3001",
     "build": "npm run build:next",
     "build:next": "NODE_ENV=production next build next-app",

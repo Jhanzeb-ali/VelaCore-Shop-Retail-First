@@ -14,6 +14,7 @@ import { ProductsPage } from '@velacore/pages/ProductsPage.tsx';
 import { ProductDetailPage } from '@velacore/pages/ProductDetailPage.tsx';
 import { NotificationsPage } from '@velacore/pages/NotificationsPage.tsx';
 import { NotificationSettingsPage } from '@velacore/pages/NotificationSettingsPage.tsx';
+import { BranchInvoiceSettingsPage } from '@velacore/pages/BranchInvoiceSettingsPage.tsx';
 import { ChangePasswordPage } from '@velacore/pages/ChangePasswordPage.tsx';
 
 function useNav() {
@@ -101,4 +102,8 @@ export function NotificationSettingsView({ mode }: { mode: 'automation' | 'prefe
 
 export function AccountPasswordView() {
   return <ChangePasswordPage />;
+}
+
+export function BranchInvoiceSettingsView() {
+  return <BranchInvoiceSettingsPage />;
 }

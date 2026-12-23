@@ -259,6 +259,7 @@ const SELLER_NAV: Array<{ section: string; items: NavItem[] }> = [
       },
       { label: 'Activity Logs', path: '/seller/activity-logs', icon: Activity },
       { label: 'Notifications', path: '/seller/notifications', icon: Bell },
+      { label: 'Invoice Settings', path: '/seller/settings/invoice', icon: FileText },
       { label: 'Alert Preferences', path: '/seller/settings/notifications', icon: BellRing },
     ],
   },

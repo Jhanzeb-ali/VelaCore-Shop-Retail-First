@@ -84,6 +84,7 @@ function resolvePageTitleFromPath(path: string): string {
     '/seller/reports': 'Branch Reports Center',
     '/seller/activity-logs': 'Branch Activity Logs',
     '/seller/notifications': 'My Notifications',
+    '/seller/settings/invoice': 'Invoice Settings',
     '/seller/settings/notifications': 'Notification Preferences',
     '/seller/account/password': 'Account Security & Password',
     '/change-password': 'Change Password',
