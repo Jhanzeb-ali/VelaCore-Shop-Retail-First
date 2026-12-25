@@ -229,6 +229,11 @@ export async function getOwnerSettingsHub(shopId?: number | null) {
         autoBackupEnabled: platformRow.autoBackupEnabled,
         autoBackupFrequency: platformRow.autoBackupFrequency,
         backupRetentionDays: platformRow.backupRetentionDays,
+        udharLateChargeEnabled: platformRow.udharLateChargeEnabled,
+        udharGraceDays: platformRow.udharGraceDays,
+        udharChargeFrequency: platformRow.udharChargeFrequency,
+        udharChargeRateBps: platformRow.udharChargeRateBps,
+        udharChargePercent: Number(((platformRow.udharChargeRateBps ?? 500) / 100).toFixed(2)),
         invoiceFooter: 'Thank you for shopping with VelaCore!',
         returnPolicy: 'Valid returns accepted within 7 days with original invoice.',
         thankYouMessage: 'Thank you for shopping with VelaCore!',
@@ -280,6 +285,11 @@ export async function getOwnerSettingsHub(shopId?: number | null) {
               autoBackupEnabled: platformRow.autoBackupEnabled,
               autoBackupFrequency: platformRow.autoBackupFrequency,
               backupRetentionDays: platformRow.backupRetentionDays,
+              udharLateChargeEnabled: platformRow.udharLateChargeEnabled,
+              udharGraceDays: platformRow.udharGraceDays,
+              udharChargeFrequency: platformRow.udharChargeFrequency,
+              udharChargeRateBps: platformRow.udharChargeRateBps,
+              udharChargePercent: Number(((platformRow.udharChargeRateBps ?? 500) / 100).toFixed(2)),
             }
           : {}),
       }
@@ -349,7 +359,7 @@ export async function updateOwnerSettings(
     };
   }
 
-  const GLOBAL_ONLY_CATEGORIES = new Set(['general', 'regional', 'security', 'backup']);
+  const GLOBAL_ONLY_CATEGORIES = new Set(['general', 'regional', 'udhar', 'security', 'backup']);
   const SHOP_SCOPED_CATEGORIES = new Set([
     'shop_info',
     'invoice',
@@ -369,7 +379,11 @@ export async function updateOwnerSettings(
     input.maxLoginAttempts !== undefined ||
     input.autoBackupEnabled !== undefined ||
     input.autoBackupFrequency !== undefined ||
-    input.backupRetentionDays !== undefined;
+    input.backupRetentionDays !== undefined ||
+    input.udharLateChargeEnabled !== undefined ||
+    input.udharGraceDays !== undefined ||
+    input.udharChargeFrequency !== undefined ||
+    input.udharChargePercent !== undefined;
 
   const hasShopScopedFields =
     input.shopName !== undefined ||
@@ -461,6 +475,15 @@ export async function updateOwnerSettings(
           autoBackupEnabled: input.autoBackupEnabled ?? currentPlatform.autoBackupEnabled,
           autoBackupFrequency: input.autoBackupFrequency ?? currentPlatform.autoBackupFrequency,
           backupRetentionDays: input.backupRetentionDays ?? currentPlatform.backupRetentionDays,
+          udharLateChargeEnabled:
+            input.udharLateChargeEnabled ?? currentPlatform.udharLateChargeEnabled,
+          udharGraceDays: input.udharGraceDays ?? currentPlatform.udharGraceDays,
+          udharChargeFrequency:
+            input.udharChargeFrequency ?? currentPlatform.udharChargeFrequency,
+          udharChargeRateBps:
+            input.udharChargePercent !== undefined
+              ? Math.round(input.udharChargePercent * 100)
+              : currentPlatform.udharChargeRateBps,
           updatedAt: now,
         })
         .where(eq(platformSettings.id, currentPlatform.id))
@@ -524,9 +547,19 @@ export async function updateOwnerSettings(
           autoBackupEnabled: updatedPlatform.autoBackupEnabled,
           autoBackupFrequency: updatedPlatform.autoBackupFrequency,
           backupRetentionDays: updatedPlatform.backupRetentionDays,
+          udharLateChargeEnabled: updatedPlatform.udharLateChargeEnabled,
+          udharGraceDays: updatedPlatform.udharGraceDays,
+          udharChargeFrequency: updatedPlatform.udharChargeFrequency,
+          udharChargeRateBps: updatedPlatform.udharChargeRateBps,
+          udharChargePercent: Number(
+            ((updatedPlatform.udharChargeRateBps ?? 500) / 100).toFixed(2)
+          ),
         }
       : {
           ...updatedPlatform,
+          udharChargePercent: Number(
+            ((updatedPlatform.udharChargeRateBps ?? 500) / 100).toFixed(2)
+          ),
           shopId: null,
           shopName: '',
           contactNumber: '',
@@ -766,6 +799,13 @@ export async function updateOwnerSettings(
         autoBackupEnabled: currentPlatform.autoBackupEnabled,
         autoBackupFrequency: currentPlatform.autoBackupFrequency,
         backupRetentionDays: currentPlatform.backupRetentionDays,
+        udharLateChargeEnabled: currentPlatform.udharLateChargeEnabled,
+        udharGraceDays: currentPlatform.udharGraceDays,
+        udharChargeFrequency: currentPlatform.udharChargeFrequency,
+        udharChargeRateBps: currentPlatform.udharChargeRateBps,
+        udharChargePercent: Number(
+          ((currentPlatform.udharChargeRateBps ?? 500) / 100).toFixed(2)
+        ),
       }
     : updatedShopSettings;
 

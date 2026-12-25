@@ -8,6 +8,7 @@ export type SettingsSectionId =
   | 'invoice'
   | 'inventory'
   | 'pos'
+  | 'udhar'
   | 'returns'
   | 'notifications'
   | 'security'
@@ -61,6 +62,12 @@ export const SETTINGS_SECTIONS: Array<{
     label: 'Sales & POS Rules',
     group: 'Operations & Policies',
     description: 'Selected branch shopkeeper discount caps, price override permission, payment methods, and customer policy.',
+  },
+  {
+    id: 'udhar',
+    label: 'Udhar & Late Charges (Global)',
+    group: 'Operations & Policies',
+    description: 'Owner-only 15-day grace period and weekly/monthly percentage late charges across all branches.',
   },
   {
     id: 'returns',

@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gte, inArray, lte, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, lte, ne, or, sql, type SQL } from 'drizzle-orm';
 import {
   getRuntimeDb,
   getRuntimeTables,
@@ -6,6 +6,7 @@ import {
 } from '../../db/runtime.ts';
 import { ciLike, sqlCountAllInt, toBool } from '../../db/dialect.ts';
 import {
+  ensurePlatformDefaults,
   ensureShopDefaults,
   getDateRangeBounds,
   isBatchExpiredYmd,
@@ -15,7 +16,12 @@ import {
 } from '../format.ts';
 import { writeAuditLog } from '../security.ts';
 import { lockProductAndBalance } from './inventory.service.ts';
-import { normalizeCustomerPhone } from '../lib/validations/sales.ts';
+import {
+  formatCustomerCnic,
+  normalizeCustomerCnic,
+  normalizeCustomerPhone,
+} from '../lib/validations/sales.ts';
+import { computeUdharLateCharge, type UdharPolicyConfig } from '../../shared/udhar.ts';
 import {
   createPaymentReceiptInTx,
   issueInvoiceInTx,
@@ -34,6 +40,20 @@ import {
 } from './batch.service.ts';
 import { triggerProductStockEvaluationsSafe } from './notification-triggers.service.ts';
 import { assertShopActiveForWrite, ShopAccessError } from './shop-scope.service.ts';
+
+async function loadUdharPolicy(
+  executor: Pick<ReturnType<typeof getRuntimeDb>, 'select' | 'insert' | 'update'>
+): Promise<UdharPolicyConfig> {
+  await ensurePlatformDefaults(executor);
+  const { platformSettings } = getRuntimeTables();
+  const [ps] = await executor.select().from(platformSettings).limit(1);
+  return {
+    enabled: ps ? toBool(ps.udharLateChargeEnabled) : true,
+    graceDays: ps?.udharGraceDays ?? 15,
+    frequency: ps?.udharChargeFrequency === 'monthly' ? 'monthly' : 'weekly',
+    rateBps: ps?.udharChargeRateBps ?? 500,
+  };
+}
 
 class CheckoutAbortError extends Error {
   readonly payload: {
@@ -229,10 +249,16 @@ export interface CheckoutInput {
     name: string;
     phone?: string | null;
     alternatePhone?: string | null;
+    cnic?: string | null;
     email?: string | null;
     address?: string | null;
     city?: string | null;
     notes?: string | null;
+  } | null;
+  customerUpdate?: {
+    name?: string;
+    phone?: string | null;
+    cnic?: string | null;
   } | null;
   items: CheckoutItemInput[];
   discountPkr: number; // already paisa via Zod transform
@@ -472,7 +498,13 @@ export async function processCheckout(
     const allowSellerPriceOverride = toBool(settings?.allowSellerPriceOverride);
 
     // Resolve customer or create inline new customer inside transaction
-    let resolvedCustomer: { id: number; name: string; phone: string | null };
+    let resolvedCustomer: {
+      id: number;
+      name: string;
+      phone: string | null;
+      cnic: string | null;
+      isWalkIn: boolean;
+    };
 
     if (input.newCustomer) {
       const cleanName = input.newCustomer.name.trim();
@@ -480,6 +512,8 @@ export async function processCheckout(
       const normalizedPhone = normalizeCustomerPhone(cleanPhone);
       const cleanAltPhone = input.newCustomer.alternatePhone?.trim() || null;
       const normalizedAlternatePhone = normalizeCustomerPhone(cleanAltPhone);
+      const cleanCnic = formatCustomerCnic(input.newCustomer.cnic);
+      const normalizedCnic = normalizeCustomerCnic(input.newCustomer.cnic);
 
       if (normalizedPhone) {
         const dup = await tx
@@ -502,6 +536,27 @@ export async function processCheckout(
         }
       }
 
+      if (normalizedCnic) {
+        const dupCnic = await tx
+          .select({ id: customers.id, name: customers.name })
+          .from(customers)
+          .where(
+            and(
+              eq(customers.shopId, targetShopId),
+              eq(customers.normalizedCnic, normalizedCnic)
+            )
+          )
+          .limit(1);
+        if (dupCnic.length > 0) {
+          throw new CheckoutAbortError({
+            ok: false,
+            status: 409,
+            code: 'DUPLICATE_CNIC',
+            error: `Customer "${dupCnic[0].name}" already uses CNIC ${cleanCnic} in this shop. Select them from the customer list instead.`,
+          });
+        }
+      }
+
       const customerCode =
         input.newCustomer.customerCode?.trim().toUpperCase() ||
         (await nextEntityCode(tx, 'CUS', 'customers', 'customer_code', targetShopId));
@@ -516,6 +571,8 @@ export async function processCheckout(
           normalizedPhone,
           alternatePhone: cleanAltPhone,
           normalizedAlternatePhone,
+          cnic: cleanCnic,
+          normalizedCnic,
           email: input.newCustomer.email?.trim() || null,
           address: input.newCustomer.address?.trim() || null,
           city: input.newCustomer.city?.trim() || null,
@@ -543,6 +600,8 @@ export async function processCheckout(
         id: createdCustomer.id,
         name: createdCustomer.name,
         phone: createdCustomer.phone,
+        cnic: createdCustomer.cnic ?? null,
+        isWalkIn: false,
       };
     } else if (input.customerId) {
       const cust = await tx
@@ -551,7 +610,11 @@ export async function processCheckout(
           shopId: customers.shopId,
           name: customers.name,
           phone: customers.phone,
+          normalizedPhone: customers.normalizedPhone,
+          cnic: customers.cnic,
+          normalizedCnic: customers.normalizedCnic,
           status: customers.status,
+          isWalkIn: customers.isWalkIn,
         })
         .from(customers)
         .where(eq(customers.id, input.customerId))
@@ -596,7 +659,117 @@ export async function processCheckout(
           error: `Customer "${cust[0].name}" is inactive and cannot be selected for a new sale.`,
         });
       }
-      resolvedCustomer = { id: cust[0].id, name: cust[0].name, phone: cust[0].phone };
+
+      const isWalkIn = toBool(cust[0].isWalkIn);
+      let nextName = cust[0].name;
+      let nextPhone = cust[0].phone;
+      let nextNormPhone = cust[0].normalizedPhone;
+      let nextCnic = cust[0].cnic;
+      let nextNormCnic = cust[0].normalizedCnic;
+
+      if (input.customerUpdate) {
+        if (isWalkIn) {
+          throw new CheckoutAbortError({
+            ok: false,
+            status: 400,
+            code: 'WALK_IN_PROTECTED',
+            error: 'Default Walk-in Customer cannot store personal contact or CNIC details. Create or select a named customer instead.',
+          });
+        }
+        if (input.customerUpdate.name !== undefined && input.customerUpdate.name.trim()) {
+          nextName = input.customerUpdate.name.trim();
+        }
+        if (input.customerUpdate.phone !== undefined) {
+          nextPhone = input.customerUpdate.phone?.trim() || null;
+          nextNormPhone = normalizeCustomerPhone(nextPhone);
+          if (nextNormPhone) {
+            const dupPhone = await tx
+              .select({ id: customers.id, name: customers.name })
+              .from(customers)
+              .where(
+                and(
+                  eq(customers.shopId, targetShopId),
+                  eq(customers.normalizedPhone, nextNormPhone),
+                  ne(customers.id, cust[0].id)
+                )
+              )
+              .limit(1);
+            if (dupPhone.length > 0) {
+              throw new CheckoutAbortError({
+                ok: false,
+                status: 409,
+                code: 'DUPLICATE_PHONE',
+                error: `Another customer (${dupPhone[0].name}) already uses phone ${nextPhone} in this shop.`,
+              });
+            }
+          }
+        }
+        if (input.customerUpdate.cnic !== undefined) {
+          nextCnic = formatCustomerCnic(input.customerUpdate.cnic);
+          nextNormCnic = normalizeCustomerCnic(input.customerUpdate.cnic);
+          if (nextNormCnic) {
+            const dupCnic = await tx
+              .select({ id: customers.id, name: customers.name })
+              .from(customers)
+              .where(
+                and(
+                  eq(customers.shopId, targetShopId),
+                  eq(customers.normalizedCnic, nextNormCnic),
+                  ne(customers.id, cust[0].id)
+                )
+              )
+              .limit(1);
+            if (dupCnic.length > 0) {
+              throw new CheckoutAbortError({
+                ok: false,
+                status: 409,
+                code: 'DUPLICATE_CNIC',
+                error: `Another customer (${dupCnic[0].name}) already uses CNIC ${nextCnic} in this shop.`,
+              });
+            }
+          }
+        }
+
+        const [updatedCustomer] = await tx
+          .update(customers)
+          .set({
+            name: nextName,
+            phone: nextPhone,
+            normalizedPhone: nextNormPhone,
+            cnic: nextCnic,
+            normalizedCnic: nextNormCnic,
+            updatedAt: new Date(),
+          })
+          .where(eq(customers.id, cust[0].id))
+          .returning();
+
+        await writeAuditLog(
+          {
+            shopId: targetShopId,
+            userId: actor.id,
+            userRole: actor.role,
+            action: 'CUSTOMER_UPDATED',
+            entityType: 'customer',
+            entityId: cust[0].id,
+            previousValues: { name: cust[0].name, phone: cust[0].phone, cnic: cust[0].cnic },
+            newValues: {
+              name: updatedCustomer.name,
+              phone: updatedCustomer.phone,
+              cnic: updatedCustomer.cnic,
+            },
+            ipAddress: ipAddress || null,
+          },
+          tx
+        );
+      }
+
+      resolvedCustomer = {
+        id: cust[0].id,
+        name: nextName,
+        phone: nextPhone,
+        cnic: nextCnic ?? null,
+        isWalkIn,
+      };
     } else {
       const customerSelectionOptional = settings
         ? toBool(settings.customerSelectionOptional)
@@ -635,9 +808,15 @@ export async function processCheckout(
           id: createdWalkIn.id,
           name: createdWalkIn.name,
           phone: createdWalkIn.phone,
+          cnic: null,
+          isWalkIn: true,
         };
       } else {
-        resolvedCustomer = walkIn[0];
+        resolvedCustomer = {
+          ...walkIn[0],
+          cnic: null,
+          isWalkIn: true,
+        };
       }
     }
 
@@ -909,6 +1088,35 @@ export async function processCheckout(
         ? 'partial'
         : 'unpaid';
 
+    // Udhar (credit / partial / unpaid) sales strictly require a named customer with Phone + 13-digit CNIC.
+    // Normal paid-in-full cash/counter customers only require basic name / walk-in.
+    if (paidAmountPaisa < grandTotalPaisa) {
+      if (resolvedCustomer.isWalkIn) {
+        throw new CheckoutAbortError({
+          ok: false,
+          status: 400,
+          code: 'UDHAR_CONTACT_CNIC_REQUIRED',
+          error:
+            'Udhar (partial or unpaid) sales require a named customer with a valid contact phone number and 13-digit CNIC.',
+        });
+      }
+      const hasValidPhone = Boolean(
+        resolvedCustomer.phone && normalizeCustomerPhone(resolvedCustomer.phone)
+      );
+      const hasValidCnic = Boolean(
+        resolvedCustomer.cnic && normalizeCustomerCnic(resolvedCustomer.cnic)
+      );
+      if (!hasValidPhone || !hasValidCnic) {
+        throw new CheckoutAbortError({
+          ok: false,
+          status: 400,
+          code: 'UDHAR_CONTACT_CNIC_REQUIRED',
+          error:
+            'Udhar (partial or unpaid) sales require both a contact phone number and a valid 13-digit CNIC.',
+        });
+      }
+    }
+
     const discountType =
       totalDiscountPaisa === 0
         ? 'none'
@@ -934,6 +1142,7 @@ export async function processCheckout(
         customerId: resolvedCustomer.id,
         customerNameSnapshot: resolvedCustomer.name,
         customerPhoneSnapshot: resolvedCustomer.phone,
+        customerCnicSnapshot: resolvedCustomer.cnic,
         sellerId: actor.id,
         subtotalPaisa,
         discountPaisa: totalDiscountPaisa,
@@ -1332,8 +1541,10 @@ export async function listOrders(
         ciLike(orders.invoiceNumber, pattern),
         ciLike(orders.customerNameSnapshot, pattern),
         ciLike(orders.customerPhoneSnapshot, pattern),
+        ciLike(orders.customerCnicSnapshot, pattern),
         ciLike(customers.name, pattern),
         ciLike(customers.phone, pattern),
+        ciLike(customers.cnic, pattern),
         inArray(orders.id, itemMatchSubquery)
       )!
     );
@@ -1342,7 +1553,7 @@ export async function listOrders(
   const whereClause = and(...conditions);
   const offset = (params.page - 1) * params.pageSize;
 
-  const [countRes, rows, summaryRows] = await Promise.all([
+  const [countRes, rows, summaryRows, udharPolicy] = await Promise.all([
     db
       .select({ total: sqlCountAllInt() })
       .from(orders)
@@ -1359,6 +1570,7 @@ export async function listOrders(
         customerId: orders.customerId,
         customerName: sql<string>`coalesce(${orders.customerNameSnapshot}, ${customers.name})`,
         customerPhone: sql<string | null>`coalesce(${orders.customerPhoneSnapshot}, ${customers.phone})`,
+        customerCnic: sql<string | null>`coalesce(${orders.customerCnicSnapshot}, ${customers.cnic})`,
         sellerId: orders.sellerId,
         sellerName: users.fullName,
         subtotalPaisa: orders.subtotalPaisa,
@@ -1367,6 +1579,9 @@ export async function listOrders(
         grandTotalPaisa: orders.grandTotalPaisa,
         paidAmountPaisa: orders.paidAmountPaisa,
         returnedAmountPaisa: orders.returnedAmountPaisa,
+        udharFeeChargedPaisa: orders.udharFeeChargedPaisa,
+        udharFeePaidPaisa: orders.udharFeePaidPaisa,
+        udharFeeWaivedPaisa: orders.udharFeeWaivedPaisa,
         paymentStatus: orders.paymentStatus,
         paymentMethodSummary: orders.paymentMethodSummary,
         returnStatus: orders.returnStatus,
@@ -1388,10 +1603,15 @@ export async function listOrders(
         grandTotalPaisa: orders.grandTotalPaisa,
         returnedAmountPaisa: orders.returnedAmountPaisa,
         paidAmountPaisa: orders.paidAmountPaisa,
+        udharFeePaidPaisa: orders.udharFeePaidPaisa,
+        udharFeeWaivedPaisa: orders.udharFeeWaivedPaisa,
+        soldAt: orders.soldAt,
+        createdAt: orders.createdAt,
       })
       .from(orders)
       .innerJoin(customers, eq(orders.customerId, customers.id))
       .where(whereClause),
+    loadUdharPolicy(db),
   ]);
 
   const total = countRes[0]?.total ?? 0;
@@ -1402,6 +1622,8 @@ export async function listOrders(
   let netTotalPaisa = 0;
   let collectedTotalPaisa = 0;
   let outstandingTotalPaisa = 0;
+  let overdueCount = 0;
+  let totalLateFeesDuePaisa = 0;
 
   for (const s of summaryRows) {
     if (s.orderStatus === 'cancelled') {
@@ -1414,6 +1636,18 @@ export async function listOrders(
     netTotalPaisa += net;
     collectedTotalPaisa += s.paidAmountPaisa;
     outstandingTotalPaisa += Math.max(0, net - s.paidAmountPaisa);
+    const u = computeUdharLateCharge({
+      grandTotalPaisa: s.grandTotalPaisa,
+      returnedAmountPaisa: s.returnedAmountPaisa,
+      paidAmountPaisa: s.paidAmountPaisa,
+      orderStatus: s.orderStatus,
+      soldAt: s.soldAt || s.createdAt,
+      udharFeePaidPaisa: s.udharFeePaidPaisa,
+      udharFeeWaivedPaisa: s.udharFeeWaivedPaisa,
+      policy: udharPolicy,
+    });
+    if (u.isOverdue) overdueCount += 1;
+    totalLateFeesDuePaisa += u.outstandingLateFeePaisa;
   }
 
   const enrichedOrders = rows.map((r) => {
@@ -1425,15 +1659,27 @@ export async function listOrders(
       r.orderStatus === 'cancelled'
         ? 0
         : Math.max(0, netAmountPaisa - r.paidAmountPaisa);
+    const udhar = computeUdharLateCharge({
+      grandTotalPaisa: r.grandTotalPaisa,
+      returnedAmountPaisa: r.returnedAmountPaisa,
+      paidAmountPaisa: r.paidAmountPaisa,
+      orderStatus: r.orderStatus,
+      soldAt: r.soldAt || r.createdAt,
+      udharFeePaidPaisa: r.udharFeePaidPaisa,
+      udharFeeWaivedPaisa: r.udharFeeWaivedPaisa,
+      policy: udharPolicy,
+    });
     return {
       ...r,
       netAmountPaisa,
       remainingBalancePaisa,
+      udhar,
     };
   });
 
   return {
     orders: enrichedOrders,
+    udharPolicy,
     summary: {
       totalOrders: total,
       activeCount,
@@ -1442,6 +1688,8 @@ export async function listOrders(
       netTotalPaisa,
       collectedTotalPaisa,
       outstandingTotalPaisa,
+      overdueCount,
+      totalLateFeesDuePaisa,
     },
     pagination: {
       total,
@@ -1481,6 +1729,7 @@ export async function getOrderDetail(
       customerId: orders.customerId,
       customerName: sql<string>`coalesce(${orders.customerNameSnapshot}, ${customers.name})`,
       customerPhone: sql<string | null>`coalesce(${orders.customerPhoneSnapshot}, ${customers.phone})`,
+      customerCnic: sql<string | null>`coalesce(${orders.customerCnicSnapshot}, ${customers.cnic})`,
       sellerId: orders.sellerId,
       sellerName: users.fullName,
       subtotalPaisa: orders.subtotalPaisa,
@@ -1491,6 +1740,9 @@ export async function getOrderDetail(
       grandTotalPaisa: orders.grandTotalPaisa,
       paidAmountPaisa: orders.paidAmountPaisa,
       returnedAmountPaisa: orders.returnedAmountPaisa,
+      udharFeeChargedPaisa: orders.udharFeeChargedPaisa,
+      udharFeePaidPaisa: orders.udharFeePaidPaisa,
+      udharFeeWaivedPaisa: orders.udharFeeWaivedPaisa,
       paymentStatus: orders.paymentStatus,
       paymentMethodSummary: orders.paymentMethodSummary,
       returnStatus: orders.returnStatus,
@@ -1551,7 +1803,7 @@ export async function getOrderDetail(
     };
   }
 
-  const [items, itemBatchAllocs, orderReturns, orderPayments, invoiceRows, receiptRows] =
+  const [items, itemBatchAllocs, orderReturns, orderPayments, invoiceRows, receiptRows, udharPolicy] =
     await Promise.all([
       db.select().from(orderItems).where(eq(orderItems.orderId, orderId)).orderBy(asc(orderItems.id)),
       db
@@ -1585,6 +1837,7 @@ export async function getOrderDetail(
           transactionType: payments.transactionType,
           entryType: payments.entryType,
           amountPaisa: payments.amountPaisa,
+          lateFeePortionPaisa: payments.lateFeePortionPaisa,
           referenceNumber: payments.referenceNumber,
           notes: payments.notes,
           userName: users.fullName,
@@ -1619,6 +1872,7 @@ export async function getOrderDetail(
         .from(paymentReceipts)
         .where(eq(paymentReceipts.orderId, orderId))
         .orderBy(desc(paymentReceipts.receivedAt), desc(paymentReceipts.id)),
+      loadUdharPolicy(db),
     ]);
 
   const allocsByOrderItem = new Map<
@@ -1663,6 +1917,16 @@ export async function getOrderDetail(
       ? 0
       : Math.max(0, netAmountPaisa - order.paidAmountPaisa);
   const totalRefundedPaisa = orderReturns.reduce((s, r) => s + r.refundedAmountPaisa, 0);
+  const udhar = computeUdharLateCharge({
+    grandTotalPaisa: order.grandTotalPaisa,
+    returnedAmountPaisa: order.returnedAmountPaisa,
+    paidAmountPaisa: order.paidAmountPaisa,
+    orderStatus: order.orderStatus,
+    soldAt: order.soldAt || order.createdAt,
+    udharFeePaidPaisa: order.udharFeePaidPaisa,
+    udharFeeWaivedPaisa: order.udharFeeWaivedPaisa,
+    policy: udharPolicy,
+  });
 
   let ownerCostSummary:
     | { totalCostPaisa: number; estimatedGrossMarginPaisa: number }
@@ -1685,8 +1949,10 @@ export async function getOrderDetail(
       netAmountPaisa,
       remainingBalancePaisa,
       totalRefundedPaisa,
+      udhar,
       ...(ownerCostSummary ? { cogsSummary: ownerCostSummary } : {}),
     },
+    udharPolicy,
     invoice: invoiceRows[0] ?? null,
     receipts: receiptRows,
     items: safeItems,
@@ -1709,6 +1975,7 @@ export async function recordOrderPayment(
     referenceNumber?: string | null;
     notes?: string | null;
     receivedAt?: string | null;
+    waiveLateFee?: boolean;
   },
   ipAddress?: string | null
 ) {
@@ -1718,6 +1985,14 @@ export async function recordOrderPayment(
       status: 403,
       code: 'FORBIDDEN',
       error: 'Only the Shop Owner can record payment reversals or adjustments',
+    };
+  }
+  if (input.waiveLateFee && actor.role !== 'owner') {
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'FORBIDDEN',
+      error: 'Only the Shop Owner can waive Udhar late payment charges',
     };
   }
 
@@ -1750,6 +2025,8 @@ export async function recordOrderPayment(
           .select({
             paidAmountPaisa: orders.paidAmountPaisa,
             paymentStatus: orders.paymentStatus,
+            udharFeePaidPaisa: orders.udharFeePaidPaisa,
+            udharFeeWaivedPaisa: orders.udharFeeWaivedPaisa,
           })
           .from(orders)
           .where(eq(orders.id, orderId))
@@ -1767,6 +2044,10 @@ export async function recordOrderPayment(
         receipt: receipt ?? null,
         paidAmountPaisa: ord?.paidAmountPaisa ?? 0,
         paymentStatus: ord?.paymentStatus ?? 'partial',
+        udharFeePaidPaisa: ord?.udharFeePaidPaisa ?? 0,
+        udharFeeWaivedPaisa: ord?.udharFeeWaivedPaisa ?? 0,
+        outstandingLateFeePaisa: 0,
+        lateFeePaidNowPaisa: existing[0].lateFeePortionPaisa ?? 0,
         deduplicated: true,
       };
     }
@@ -1788,6 +2069,8 @@ export async function recordOrderPayment(
             .select({
               paidAmountPaisa: orders.paidAmountPaisa,
               paymentStatus: orders.paymentStatus,
+              udharFeePaidPaisa: orders.udharFeePaidPaisa,
+              udharFeeWaivedPaisa: orders.udharFeeWaivedPaisa,
             })
             .from(orders)
             .where(eq(orders.id, orderId))
@@ -1805,6 +2088,10 @@ export async function recordOrderPayment(
           receipt: receipt ?? null,
           paidAmountPaisa: ord?.paidAmountPaisa ?? 0,
           paymentStatus: ord?.paymentStatus ?? 'partial',
+          udharFeePaidPaisa: ord?.udharFeePaidPaisa ?? 0,
+          udharFeeWaivedPaisa: ord?.udharFeeWaivedPaisa ?? 0,
+          outstandingLateFeePaisa: 0,
+          lateFeePaidNowPaisa: existingTx[0].lateFeePortionPaisa ?? 0,
           deduplicated: true,
         };
       }
@@ -1823,7 +2110,12 @@ export async function recordOrderPayment(
         grandTotalPaisa: orders.grandTotalPaisa,
         returnedAmountPaisa: orders.returnedAmountPaisa,
         paidAmountPaisa: orders.paidAmountPaisa,
+        udharFeeChargedPaisa: orders.udharFeeChargedPaisa,
+        udharFeePaidPaisa: orders.udharFeePaidPaisa,
+        udharFeeWaivedPaisa: orders.udharFeeWaivedPaisa,
         orderStatus: orders.orderStatus,
+        soldAt: orders.soldAt,
+        createdAt: orders.createdAt,
       })
       .from(orders)
       .where(eq(orders.id, orderId))
@@ -1887,32 +2179,71 @@ export async function recordOrderPayment(
       };
     }
 
+    const policy = await loadUdharPolicy(tx);
     const netOrderPaisa = Math.max(0, Number(o.grandTotalPaisa) - Number(o.returnedAmountPaisa));
     const paidSoFar = Number(o.paidAmountPaisa);
+    const prevFeeCharged = Math.max(0, Number(o.udharFeeChargedPaisa || 0));
+    const prevFeePaid = Math.max(0, Number(o.udharFeePaidPaisa || 0));
+    const prevFeeWaived = Math.max(0, Number(o.udharFeeWaivedPaisa || 0));
 
     let newPaid = paidSoFar;
+    let newFeeCharged = prevFeeCharged;
+    let newFeePaid = prevFeePaid;
+    let newFeeWaived = prevFeeWaived;
+    let lateFeePaidNow = 0;
+    let waivedNow = 0;
+    let remainingLateFeeAfter = 0;
     let transactionType = 'partial_payment';
 
     if (input.entryType === 'payment') {
-      const remaining = Math.max(0, netOrderPaisa - paidSoFar);
-      if (remaining === 0) {
+      const principalRemaining = Math.max(0, netOrderPaisa - paidSoFar);
+      const udharCalc = computeUdharLateCharge({
+        grandTotalPaisa: o.grandTotalPaisa,
+        returnedAmountPaisa: o.returnedAmountPaisa,
+        paidAmountPaisa: paidSoFar,
+        orderStatus: o.orderStatus,
+        soldAt: o.soldAt || o.createdAt,
+        udharFeePaidPaisa: prevFeePaid,
+        udharFeeWaivedPaisa: prevFeeWaived,
+        policy,
+        asOfDate: receivedAtDate,
+      });
+
+      const calculatedGrossFee = udharCalc.calculatedGrossFeePaisa;
+      const accruedOutstandingFee = udharCalc.outstandingLateFeePaisa;
+      waivedNow = input.waiveLateFee ? accruedOutstandingFee : 0;
+      const collectibleFee = Math.max(0, accruedOutstandingFee - waivedNow);
+      const totalCollectible = principalRemaining + collectibleFee;
+
+      if (totalCollectible === 0) {
         return {
           ok: false as const,
           status: 400,
           code: 'ALREADY_PAID',
-          error: 'This order has no remaining unpaid balance',
+          error: 'This order has no remaining unpaid balance or late charges',
         };
       }
-      if (amountPaisa > remaining) {
+      if (amountPaisa > totalCollectible) {
         return {
           ok: false as const,
           status: 400,
           code: 'OVERPAYMENT_NOT_ALLOWED',
-          error: `Payment exceeds remaining balance of Rs. ${(remaining / 100).toFixed(2)}`,
+          error: `Payment exceeds total collectible amount of Rs. ${(totalCollectible / 100).toFixed(2)}`,
         };
       }
-      newPaid = paidSoFar + amountPaisa;
-      transactionType = paidSoFar === 0 && newPaid >= netOrderPaisa ? 'sale_payment' : 'partial_payment';
+
+      // Allocate payment to accrued late charges first, then reduce remaining principal
+      lateFeePaidNow = Math.min(amountPaisa, collectibleFee);
+      const principalPaidNow = amountPaisa - lateFeePaidNow;
+      newPaid = paidSoFar + principalPaidNow;
+      newFeePaid = prevFeePaid + lateFeePaidNow;
+      newFeeWaived = prevFeeWaived + waivedNow;
+      newFeeCharged = Math.max(prevFeeCharged, calculatedGrossFee);
+      remainingLateFeeAfter = Math.max(0, collectibleFee - lateFeePaidNow);
+      transactionType =
+        paidSoFar === 0 && newPaid >= netOrderPaisa && lateFeePaidNow === 0
+          ? 'sale_payment'
+          : 'partial_payment';
     } else if (input.entryType === 'reversal') {
       if (amountPaisa > paidSoFar) {
         return {
@@ -1947,6 +2278,9 @@ export async function recordOrderPayment(
       .update(orders)
       .set({
         paidAmountPaisa: newPaid,
+        udharFeeChargedPaisa: newFeeCharged,
+        udharFeePaidPaisa: newFeePaid,
+        udharFeeWaivedPaisa: newFeeWaived,
         paymentStatus: nextStatus,
         paymentMethodSummary: input.paymentMethod,
         updatedAt: now,
@@ -1969,11 +2303,16 @@ export async function recordOrderPayment(
         transactionType,
         entryType: input.entryType,
         amountPaisa,
+        lateFeePortionPaisa: lateFeePaidNow,
         referenceNumber: input.referenceNumber?.trim() || null,
         idempotencyKey: input.idempotencyKey || null,
         sellerId: o.sellerId,
         userId: actor.id,
-        notes: input.notes?.trim() || `Order ${input.entryType} for ${o.invoiceNumber}`,
+        notes:
+          input.notes?.trim() ||
+          (lateFeePaidNow > 0
+            ? `Order ${input.entryType} for ${o.invoiceNumber} (incl. Rs. ${(lateFeePaidNow / 100).toFixed(2)} late charge)`
+            : `Order ${input.entryType} for ${o.invoiceNumber}`),
         receivedAt: receivedAtDate,
         createdAt: now,
       })
@@ -1989,6 +2328,7 @@ export async function recordOrderPayment(
       entryType: input.entryType,
       transactionType,
       amountPaisa,
+      lateFeePortionPaisa: lateFeePaidNow,
       receivedAt: receivedAtDate,
       createdBy: actor.id,
     });
@@ -2004,10 +2344,18 @@ export async function recordOrderPayment(
             : 'ORDER_PAYMENT_RECORDED',
         entityType: 'order',
         entityId: orderId,
-        previousValues: { paidAmountPaisa: paidSoFar },
+        previousValues: {
+          paidAmountPaisa: paidSoFar,
+          udharFeePaidPaisa: prevFeePaid,
+          udharFeeWaivedPaisa: prevFeeWaived,
+        },
         newValues: {
           shopId: orderShopId,
           paidAmountPaisa: newPaid,
+          udharFeePaidPaisa: newFeePaid,
+          udharFeeWaivedPaisa: newFeeWaived,
+          lateFeePaidNowPaisa: lateFeePaidNow,
+          waivedLateFeePaisa: waivedNow,
           paymentNumber,
           entryType: input.entryType,
           amountPaisa,
@@ -2047,7 +2395,7 @@ export async function recordOrderPayment(
           amountReceivedPaisa: amountPaisa,
           paymentMethod: input.paymentMethod,
           referenceNumber: input.referenceNumber?.trim() || null,
-          remainingBalanceAfterPaisa: Math.max(0, netOrderPaisa - newPaid),
+          remainingBalanceAfterPaisa: Math.max(0, netOrderPaisa - newPaid) + remainingLateFeeAfter,
           receivedAt: receivedAtDate,
         },
         ipAddress
@@ -2062,6 +2410,10 @@ export async function recordOrderPayment(
       receipt: generatedReceipt,
       paidAmountPaisa: newPaid,
       paymentStatus: nextStatus,
+      udharFeePaidPaisa: newFeePaid,
+      udharFeeWaivedPaisa: newFeeWaived,
+      outstandingLateFeePaisa: remainingLateFeeAfter,
+      lateFeePaidNowPaisa: lateFeePaidNow,
       deduplicated: false,
     };
   });

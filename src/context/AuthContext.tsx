@@ -69,6 +69,11 @@ export interface ShopSettings {
   autoBackupEnabled?: boolean;
   autoBackupFrequency?: 'daily' | 'weekly';
   backupRetentionDays?: number;
+  udharLateChargeEnabled?: boolean;
+  udharGraceDays?: number;
+  udharChargeFrequency?: 'weekly' | 'monthly';
+  udharChargeRateBps?: number;
+  udharChargePercent?: number;
   updatedAt?: string;
 }
 

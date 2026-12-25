@@ -862,11 +862,13 @@ describe('VelaCore Phase D: Complete Business Services Execution on Turso (libSQ
       const cust1 = await createCustomerRecord(ownerActor, {
         name: 'Zainab Khan',
         phone: '03011112222',
+        cnic: '42101-1112222-1',
         city: 'Karachi',
       });
       const cust2 = await createCustomerRecord(ownerActor, {
         name: 'Zainab Duplicate',
         phone: '03013334444',
+        cnic: '42101-3334444-3',
         city: 'Karachi',
       });
       assert.equal(cust1.ok, true);

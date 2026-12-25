@@ -351,12 +351,14 @@ describe('Phase 3: Remaining Audit Findings, Shopkeeper Security & Multi-Shop No
         shopId: 1,
         name: 'Amina Hyd',
         phone: '+92 321 1111111',
+        cnic: '41304-1111111-1',
       });
       assert.equal(cust1.ok, true);
       const cust2 = await createCustomerRecord(actorOwner2, {
         shopId: shop2Id,
         name: 'Bilal Khi',
         phone: '+92 321 2222222',
+        cnic: '42101-2222222-2',
       });
       assert.equal(cust2.ok, true);
 

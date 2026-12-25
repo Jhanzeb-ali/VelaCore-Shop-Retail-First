@@ -361,6 +361,7 @@ describe('Phase 4: Complete Local Multi-Shop Functionality & End-to-End Workflow
       body: {
         name: 'Ayesha Siddiqui',
         phone: '0321-7776655',
+        cnic: '42101-7776655-1',
       },
     });
     assert.equal(custRes.status, 201, custRes.text);

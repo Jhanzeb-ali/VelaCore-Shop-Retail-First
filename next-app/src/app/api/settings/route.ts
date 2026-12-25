@@ -86,6 +86,11 @@ export async function GET(req: NextRequest) {
               autoBackupEnabled: p.autoBackupEnabled,
               autoBackupFrequency: p.autoBackupFrequency,
               backupRetentionDays: p.backupRetentionDays,
+              udharLateChargeEnabled: p.udharLateChargeEnabled,
+              udharGraceDays: p.udharGraceDays,
+              udharChargeFrequency: p.udharChargeFrequency,
+              udharChargeRateBps: p.udharChargeRateBps,
+              udharChargePercent: Number(((p.udharChargeRateBps ?? 500) / 100).toFixed(2)),
               invoiceFooter: 'Thank you for shopping with VelaCore!',
               returnPolicy: 'Valid returns accepted within 7 days with original invoice.',
               thankYouMessage: 'Thank you for shopping with VelaCore!',
@@ -150,6 +155,11 @@ export async function GET(req: NextRequest) {
           autoBackupEnabled: p.autoBackupEnabled,
           autoBackupFrequency: p.autoBackupFrequency,
           backupRetentionDays: p.backupRetentionDays,
+          udharLateChargeEnabled: p.udharLateChargeEnabled,
+          udharGraceDays: p.udharGraceDays,
+          udharChargeFrequency: p.udharChargeFrequency,
+          udharChargeRateBps: p.udharChargeRateBps,
+          udharChargePercent: Number(((p.udharChargeRateBps ?? 500) / 100).toFixed(2)),
         }
       : s;
 
@@ -193,6 +203,11 @@ export async function GET(req: NextRequest) {
         themePreference: merged.themePreference,
         currencyDisplayFormat: merged.currencyDisplayFormat,
         dateFormat: merged.dateFormat,
+        udharLateChargeEnabled: p?.udharLateChargeEnabled ?? true,
+        udharGraceDays: p?.udharGraceDays ?? 15,
+        udharChargeFrequency: p?.udharChargeFrequency ?? 'weekly',
+        udharChargeRateBps: p?.udharChargeRateBps ?? 500,
+        udharChargePercent: Number((((p?.udharChargeRateBps ?? 500) as number) / 100).toFixed(2)),
         updatedAt: merged.updatedAt,
       },
     });
@@ -234,6 +249,11 @@ export async function PATCH(req: NextRequest) {
       'autoBackupEnabled',
       'autoBackupFrequency',
       'backupRetentionDays',
+      'udharLateChargeEnabled',
+      'udharGraceDays',
+      'udharChargeFrequency',
+      'udharChargePercent',
+      'udharChargeRateBps',
     ];
     if (rawObj && GLOBAL_ONLY_KEYS.some((key) => rawObj[key] !== undefined)) {
       return apiError(

@@ -15,6 +15,7 @@ import { apiDownload, apiFetch } from '../lib/api.ts';
 import { useAuth } from '../context/AuthContext.tsx';
 import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
 import { formatDateKarachi, formatPKR } from '../lib/format.ts';
+import { formatCustomerCnic, normalizeCustomerCnic } from '../shared/udhar.ts';
 import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface CustomerRow {
@@ -23,6 +24,7 @@ interface CustomerRow {
   name: string;
   phone: string | null;
   alternatePhone: string | null;
+  cnic?: string | null;
   email: string | null;
   address: string | null;
   city: string | null;
@@ -37,6 +39,9 @@ interface CustomerRow {
   netPurchasesPaisa: number;
   totalPaidPaisa: number;
   outstandingBalancePaisa: number;
+  lateFeeDuePaisa?: number;
+  overdueOrderCount?: number;
+  totalDueWithLateFeePaisa?: number;
   lastPurchaseDate: string | null;
   hasDuplicatePhone?: boolean;
 }
@@ -50,6 +55,7 @@ interface CustomersResponse {
     inactiveCount: number;
     withBalanceCount: number;
     totalReceivablesPaisa: number;
+    totalLateFeesDuePaisa?: number;
     totalNetPurchasesPaisa: number;
   };
   pagination: {
@@ -91,6 +97,7 @@ export const CustomersPage: React.FC<{ onNavigate: (path: string) => void }> = (
   const [formName, setFormName] = useState('');
   const [formPhone, setFormPhone] = useState('');
   const [formAltPhone, setFormAltPhone] = useState('');
+  const [formCnic, setFormCnic] = useState('');
   const [formEmail, setFormEmail] = useState('');
   const [formCity, setFormCity] = useState('');
   const [formAddress, setFormAddress] = useState('');
@@ -157,6 +164,7 @@ export const CustomersPage: React.FC<{ onNavigate: (path: string) => void }> = (
     setFormName('');
     setFormPhone('');
     setFormAltPhone('');
+    setFormCnic('');
     setFormEmail('');
     setFormCity('');
     setFormAddress('');
@@ -171,6 +179,7 @@ export const CustomersPage: React.FC<{ onNavigate: (path: string) => void }> = (
     setFormName(c.name);
     setFormPhone(c.phone || '');
     setFormAltPhone(c.alternatePhone || '');
+    setFormCnic(c.cnic || '');
     setFormEmail(c.email || '');
     setFormCity(c.city || '');
     setFormAddress(c.address || '');
@@ -186,12 +195,17 @@ export const CustomersPage: React.FC<{ onNavigate: (path: string) => void }> = (
       setError('Please select a target branch before adding a customer.');
       return;
     }
+    if (formCnic.trim() && !normalizeCustomerCnic(formCnic)) {
+      setError('Enter a valid 13-digit CNIC number (e.g. 42101-1234567-1), or leave CNIC blank.');
+      return;
+    }
     setSavingForm(true);
     setError(null);
     try {
       const payload: Record<string, unknown> = {
         phone: formPhone.trim() || null,
         alternatePhone: formAltPhone.trim() || null,
+        cnic: formCnic.trim() ? formatCustomerCnic(formCnic) || formCnic.trim() : null,
         email: formEmail.trim() || null,
         city: formCity.trim() || null,
         address: formAddress.trim() || null,
@@ -403,7 +417,11 @@ export const CustomersPage: React.FC<{ onNavigate: (path: string) => void }> = (
             <div className="mt-1 font-display text-xl font-bold text-amber-700 font-mono tabular-nums">
               {formatPKR(summary.totalReceivablesPaisa)}
             </div>
-            <div className="mt-0.5 text-xs text-slate-500">Reconciled with CoA 1100</div>
+            <div className="mt-0.5 text-xs text-slate-500">
+              {(summary.totalLateFeesDuePaisa ?? 0) > 0
+                ? `+ ${formatPKR(summary.totalLateFeesDuePaisa || 0)} accrued late fees`
+                : 'Reconciled with CoA 1100'}
+            </div>
           </div>
         </div>
       )}
@@ -419,7 +437,7 @@ export const CustomersPage: React.FC<{ onNavigate: (path: string) => void }> = (
               setSearch(e.target.value);
               setPage(1);
             }}
-            placeholder="Search by name, phone, customer code (CUS-...), email, or city..."
+            placeholder="Search by name, phone, CNIC, customer code (CUS-...), email, or city..."
             className="w-full rounded-lg border border-slate-200 bg-slate-50 pl-9 pr-3 py-2 text-sm focus:bg-white focus:border-blue-600 focus:outline-none"
           />
         </div>
@@ -531,6 +549,9 @@ export const CustomersPage: React.FC<{ onNavigate: (path: string) => void }> = (
                           </span>
                         )}
                       </div>
+                      {c.cnic && (
+                        <div className="font-mono text-[11px] text-slate-500">CNIC: {c.cnic}</div>
+                      )}
                       {(c.city || c.alternatePhone) && (
                         <div className="text-slate-400">
                           {[c.city, c.alternatePhone].filter(Boolean).join(' · ')}
@@ -545,7 +566,7 @@ export const CustomersPage: React.FC<{ onNavigate: (path: string) => void }> = (
                       {c.totalReturnsPaisa > 0 ? formatPKR(c.totalReturnsPaisa) : '—'}
                     </td>
                     <td className="px-3 py-3 text-right font-mono tabular-nums">
-                      <span
+                      <div
                         className={
                           c.outstandingBalancePaisa > 0
                             ? 'text-amber-700 font-semibold'
@@ -553,7 +574,12 @@ export const CustomersPage: React.FC<{ onNavigate: (path: string) => void }> = (
                         }
                       >
                         {formatPKR(c.outstandingBalancePaisa)}
-                      </span>
+                      </div>
+                      {(c.lateFeeDuePaisa ?? 0) > 0 && (
+                        <div className="text-[11px] font-semibold text-rose-700">
+                          +{formatPKR(c.lateFeeDuePaisa || 0)} late fee
+                        </div>
+                      )}
                     </td>
                     <td className="px-3 py-3 text-right text-xs font-mono text-slate-500 whitespace-nowrap">
                       {formatDateKarachi(c.lastPurchaseDate)}
@@ -708,7 +734,7 @@ export const CustomersPage: React.FC<{ onNavigate: (path: string) => void }> = (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Primary Phone
+                  Primary Phone (Optional for Cash)
                 </label>
                 <input
                   type="text"
@@ -720,16 +746,30 @@ export const CustomersPage: React.FC<{ onNavigate: (path: string) => void }> = (
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Alternate / WhatsApp Phone
+                  13-Digit CNIC (Required for Udhar)
                 </label>
                 <input
                   type="text"
-                  value={formAltPhone}
-                  onChange={(e) => setFormAltPhone(e.target.value)}
-                  placeholder="0321-7654321"
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+                  disabled={Boolean(editing?.isWalkIn)}
+                  value={formCnic}
+                  onChange={(e) => setFormCnic(e.target.value)}
+                  placeholder="42101-1234567-1"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono disabled:bg-slate-100"
                 />
               </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Alternate / WhatsApp Phone
+              </label>
+              <input
+                type="text"
+                value={formAltPhone}
+                onChange={(e) => setFormAltPhone(e.target.value)}
+                placeholder="0321-7654321"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+              />
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

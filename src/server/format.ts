@@ -468,6 +468,10 @@ export async function ensurePlatformDefaults(
         autoBackupEnabled: false,
         autoBackupFrequency: 'daily',
         backupRetentionDays: 30,
+        udharLateChargeEnabled: true,
+        udharGraceDays: 15,
+        udharChargeFrequency: 'weekly',
+        udharChargeRateBps: 500,
       })
       .onConflictDoNothing();
   }

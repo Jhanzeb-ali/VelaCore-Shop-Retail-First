@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatPKR, makeIdempotencyKey } from '../lib/format.ts';
+import { formatCustomerCnic, normalizeCustomerCnic } from '../shared/udhar.ts';
 import { useAuth } from '../context/AuthContext.tsx';
 import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
 import {
@@ -63,11 +64,13 @@ interface PosCustomer {
   customerCode: string | null;
   name: string;
   phone: string | null;
+  cnic?: string | null;
   city: string | null;
   status?: 'active' | 'inactive';
   isWalkIn: boolean;
   orderCount?: number;
   outstandingBalancePaisa?: number;
+  lateFeeDuePaisa?: number;
   lastPurchaseDate?: string | null;
 }
 
@@ -77,6 +80,8 @@ interface PosCustomerPreview {
   orderCount: number;
   netPurchasesPaisa: number;
   outstandingBalancePaisa: number;
+  lateFeeDuePaisa?: number;
+  overdueOrderCount?: number;
   lastPurchaseDate: string | null;
   notes: Array<{ id: number; noteType: string; note: string; createdAt: string }>;
 }
@@ -138,6 +143,7 @@ export const POSPage: React.FC<{
   const [showNewCustomer, setShowNewCustomer] = useState(false);
   const [newCustName, setNewCustName] = useState('');
   const [newCustPhone, setNewCustPhone] = useState('');
+  const [newCustCnic, setNewCustCnic] = useState('');
   const [newCustAltPhone, setNewCustAltPhone] = useState('');
   const [newCustCity, setNewCustCity] = useState('');
   const [newCustEmail, setNewCustEmail] = useState('');
@@ -145,6 +151,11 @@ export const POSPage: React.FC<{
   const [newCustNotes, setNewCustNotes] = useState('');
   const [creatingCustomer, setCreatingCustomer] = useState(false);
   const [customerPreview, setCustomerPreview] = useState<PosCustomerPreview | null>(null);
+
+  // Inline Udhar customer identification (when partial/unpaid selected)
+  const [udharName, setUdharName] = useState('');
+  const [udharPhone, setUdharPhone] = useState('');
+  const [udharCnic, setUdharCnic] = useState('');
 
   // Completed sale summary & optional invoice preview
   const [completedSale, setCompletedSale] = useState<{
@@ -202,27 +213,40 @@ export const POSPage: React.FC<{
     const chosen = customers.find((c) => c.id === id);
     if (!id || !chosen || chosen.isWalkIn) {
       setCustomerPreview(null);
+      setUdharName('');
+      setUdharPhone('');
+      setUdharCnic('');
       return;
     }
+    setUdharName(chosen.name || '');
+    setUdharPhone(chosen.phone || '');
+    setUdharCnic(chosen.cnic || '');
     let cancelled = false;
     apiFetch<{
       statsScope: 'store_wide' | 'seller_own';
+      customer?: { phone?: string | null; cnic?: string | null };
       summary: {
         orderCount: number;
         netPurchasesPaisa: number;
         outstandingBalancePaisa: number;
+        totalLateFeesDuePaisa?: number;
+        overdueOrderCount?: number;
         lastPurchaseDate: string | null;
       };
       notes: Array<{ id: number; noteType: string; note: string; createdAt: string }>;
     }>(`/api/customers/${id}`, shopHeaders ? { headers: shopHeaders } : undefined)
       .then((res) => {
         if (cancelled) return;
+        if (res.customer?.phone && !chosen.phone) setUdharPhone(res.customer.phone);
+        if (res.customer?.cnic && !chosen.cnic) setUdharCnic(res.customer.cnic);
         setCustomerPreview({
           customerId: id,
           statsScope: res.statsScope,
           orderCount: res.summary.orderCount,
           netPurchasesPaisa: res.summary.netPurchasesPaisa,
           outstandingBalancePaisa: res.summary.outstandingBalancePaisa,
+          lateFeeDuePaisa: res.summary.totalLateFeesDuePaisa ?? 0,
+          overdueOrderCount: res.summary.overdueOrderCount ?? 0,
           lastPurchaseDate: res.summary.lastPurchaseDate,
           notes: (res.notes || []).slice(0, 2),
         });
@@ -279,7 +303,7 @@ export const POSPage: React.FC<{
     return customers.filter(
       (c) =>
         c.id === Number(selectedCustomerId) ||
-        `${c.customerCode || ''} ${c.name} ${c.phone || ''} ${c.city || ''}`
+        `${c.customerCode || ''} ${c.name} ${c.phone || ''} ${c.cnic || ''} ${c.city || ''}`
           .toLowerCase()
           .includes(q)
     );
@@ -429,6 +453,12 @@ export const POSPage: React.FC<{
     setCustomPaidPkr('');
     setReferenceNumber('');
     setNotes('');
+    const currentCust = customers.find((c) => c.id === Number(selectedCustomerId));
+    if (!currentCust || currentCust.isWalkIn) {
+      setUdharName('');
+      setUdharPhone('');
+      setUdharCnic('');
+    }
     setError(null);
   };
 
@@ -436,6 +466,10 @@ export const POSPage: React.FC<{
     e.preventDefault();
     if (needsSelection) {
       setError('Select an active branch above before adding a customer.');
+      return;
+    }
+    if (newCustCnic.trim() && !normalizeCustomerCnic(newCustCnic)) {
+      setError('Enter a valid 13-digit CNIC number (e.g. 42101-1234567-1), or leave CNIC blank.');
       return;
     }
     setError(null);
@@ -447,6 +481,7 @@ export const POSPage: React.FC<{
         body: JSON.stringify({
           name: newCustName,
           phone: newCustPhone.trim() || null,
+          cnic: newCustCnic.trim() ? formatCustomerCnic(newCustCnic) || newCustCnic.trim() : null,
           alternatePhone: newCustAltPhone.trim() || null,
           city: newCustCity.trim() || null,
           email: newCustEmail.trim() || null,
@@ -458,6 +493,7 @@ export const POSPage: React.FC<{
       setSelectedCustomerId(res.customer.id);
       setNewCustName('');
       setNewCustPhone('');
+      setNewCustCnic('');
       setNewCustAltPhone('');
       setNewCustCity('');
       setNewCustEmail('');
@@ -481,7 +517,27 @@ export const POSPage: React.FC<{
       setError('Add at least one product to the cart before completing the sale.');
       return;
     }
-    if (
+    const chosenCustomer = customers.find((c) => c.id === Number(selectedCustomerId));
+    const isUdharSale = effectivePaidPaisa < grandTotalPaisa;
+    if (isUdharSale) {
+      const phoneToUse = chosenCustomer && !chosenCustomer.isWalkIn ? udharPhone || chosenCustomer.phone || '' : udharPhone;
+      const cnicToUse = chosenCustomer && !chosenCustomer.isWalkIn ? udharCnic || chosenCustomer.cnic || '' : udharCnic;
+      if (!chosenCustomer || chosenCustomer.isWalkIn) {
+        if (udharName.trim().length < 2) {
+          setError('Udhar sales cannot use Walk-in Customer. Enter customer full name, phone, and 13-digit CNIC.');
+          return;
+        }
+      }
+      const phoneDigits = phoneToUse.replace(/\D/g, '');
+      if (phoneDigits.length < 7 || phoneDigits.length > 15) {
+        setError('Udhar / credit sales require a valid customer contact number (7 to 15 digits).');
+        return;
+      }
+      if (!normalizeCustomerCnic(cnicToUse)) {
+        setError('Udhar / credit sales require a valid 13-digit customer CNIC (e.g. 42101-1234567-1).');
+        return;
+      }
+    } else if (
       (!settings?.customerSelectionOptional || !settings?.defaultWalkInCustomerEnabled) &&
       !selectedCustomerId
     ) {
@@ -522,6 +578,17 @@ export const POSPage: React.FC<{
     setError(null);
     setSubmitting(true);
     try {
+      const chosenCustomer = customers.find((c) => c.id === Number(selectedCustomerId));
+      const isUdharSale = effectivePaidPaisa < grandTotalPaisa;
+      const useInlineNewUdharCustomer = isUdharSale && (!chosenCustomer || chosenCustomer.isWalkIn);
+      const formattedCnic = formatCustomerCnic(udharCnic);
+      const needsCustomerUpdate =
+        isUdharSale &&
+        chosenCustomer &&
+        !chosenCustomer.isWalkIn &&
+        (udharPhone.trim() !== (chosenCustomer.phone || '') ||
+          (formattedCnic && formattedCnic !== (chosenCustomer.cnic || '')));
+
       const res = await apiFetch<{
         order: {
           id: number;
@@ -529,6 +596,7 @@ export const POSPage: React.FC<{
           invoiceNumber: string;
           customerNameSnapshot?: string;
           customerPhoneSnapshot?: string | null;
+          customerCnicSnapshot?: string | null;
           subtotalPaisa: number;
           discountPaisa: number;
           extraChargesPaisa: number;
@@ -544,7 +612,25 @@ export const POSPage: React.FC<{
         ...(shopHeaders ? { headers: shopHeaders } : {}),
         body: JSON.stringify({
           idempotencyKey,
-          customerId: selectedCustomerId ? Number(selectedCustomerId) : undefined,
+          ...(useInlineNewUdharCustomer
+            ? {
+                newCustomer: {
+                  name: udharName.trim(),
+                  phone: udharPhone.trim(),
+                  cnic: formattedCnic || udharCnic.trim(),
+                },
+              }
+            : {
+                customerId: selectedCustomerId ? Number(selectedCustomerId) : undefined,
+                ...(needsCustomerUpdate
+                  ? {
+                      customerUpdate: {
+                        ...(udharPhone.trim() ? { phone: udharPhone.trim() } : {}),
+                        ...(formattedCnic ? { cnic: formattedCnic } : {}),
+                      },
+                    }
+                  : {}),
+              }),
           items: cart.map((c) => ({
             productId: c.product.id,
             quantity: c.quantity,
@@ -573,8 +659,14 @@ export const POSPage: React.FC<{
         order: {
           orderNumber: res.order.orderNumber,
           invoiceNumber: res.order.invoiceNumber,
-          customerName: res.order.customerNameSnapshot || cust?.name || 'Walk-in Customer',
-          customerPhone: res.order.customerPhoneSnapshot ?? cust?.phone ?? null,
+          customerName:
+            res.order.customerNameSnapshot ||
+            (useInlineNewUdharCustomer ? udharName.trim() : cust?.name) ||
+            'Walk-in Customer',
+          customerPhone:
+            res.order.customerPhoneSnapshot ??
+            (useInlineNewUdharCustomer ? udharPhone.trim() : cust?.phone) ??
+            null,
           sellerName: user?.fullName || 'Counter',
           subtotalPaisa: res.order.subtotalPaisa,
           discountPaisa: res.order.discountPaisa,
@@ -818,7 +910,7 @@ export const POSPage: React.FC<{
               type="text"
               value={customerSearch}
               onChange={(e) => setCustomerSearch(e.target.value)}
-              placeholder="Search customer by name, phone, code, or city..."
+              placeholder="Search customer by name, phone, CNIC, code, or city..."
               className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs focus:bg-white focus:border-blue-600 focus:outline-none"
             />
             <select
@@ -836,6 +928,7 @@ export const POSPage: React.FC<{
                   {c.customerCode ? `${c.customerCode} · ` : ''}
                   {c.name}
                   {c.phone ? ` (${c.phone})` : ''}
+                  {c.cnic ? ` · CNIC ${c.cnic}` : ''}
                   {c.city ? ` — ${c.city}` : ''}
                 </option>
               ))}
@@ -846,6 +939,7 @@ export const POSPage: React.FC<{
                 <div className="flex items-center justify-between gap-2">
                   <div className="font-medium text-slate-800 truncate">
                     {selectedCustomerObj.customerCode || `#${selectedCustomerObj.id}`}
+                    {selectedCustomerObj.cnic ? ` · CNIC: ${selectedCustomerObj.cnic}` : ''}
                     {selectedCustomerObj.city ? ` · ${selectedCustomerObj.city}` : ''}
                   </div>
                   {onNavigate && (
@@ -877,6 +971,9 @@ export const POSPage: React.FC<{
                         }
                       >
                         Due: {formatPKR(customerPreview.outstandingBalancePaisa)}
+                        {(customerPreview.lateFeeDuePaisa ?? 0) > 0
+                          ? ` (+${formatPKR(customerPreview.lateFeeDuePaisa || 0)} fee)`
+                          : ''}
                       </span>
                       <span>Last: {formatDateKarachi(customerPreview.lastPurchaseDate)}</span>
                     </div>
@@ -1159,6 +1256,87 @@ export const POSPage: React.FC<{
               </div>
             )}
 
+            {paidMode !== 'full' && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50/80 p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
+                  <span className="font-semibold text-amber-900">
+                    Udhar Verification (Contact + CNIC Required)
+                  </span>
+                  <span className="font-mono text-[11px] text-amber-800">
+                    {settings?.udharGraceDays ?? 15}d free ·{' '}
+                    {settings?.udharLateChargeEnabled === false
+                      ? 'No late fee'
+                      : `${settings?.udharChargePercent ?? 5}% ${
+                          settings?.udharChargeFrequency || 'weekly'
+                        }`}
+                  </span>
+                </div>
+
+                {(!selectedCustomerObj || selectedCustomerObj.isWalkIn) ? (
+                  <div className="space-y-2">
+                    <div className="text-[11px] text-amber-900">
+                      Walk-in cash profile cannot take Udhar. Enter customer details below to create
+                      their credit profile automatically:
+                    </div>
+                    <input
+                      type="text"
+                      value={udharName}
+                      onChange={(e) => setUdharName(e.target.value)}
+                      placeholder="Customer Full Name *"
+                      className="w-full rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs focus:border-blue-600 focus:outline-none"
+                    />
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        value={udharPhone}
+                        onChange={(e) => setUdharPhone(e.target.value)}
+                        placeholder="Contact # * (0300-1234567)"
+                        className="w-full rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-mono focus:border-blue-600 focus:outline-none"
+                      />
+                      <input
+                        type="text"
+                        value={udharCnic}
+                        onChange={(e) => setUdharCnic(e.target.value)}
+                        placeholder="13-digit CNIC * (42101-1234567-1)"
+                        className="w-full rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-mono focus:border-blue-600 focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                ) : !selectedCustomerObj.phone || !selectedCustomerObj.cnic ? (
+                  <div className="space-y-2">
+                    <div className="text-[11px] text-amber-900">
+                      Complete missing Contact Number &amp; 13-digit CNIC for{' '}
+                      <strong>{selectedCustomerObj.name}</strong> to enable Udhar:
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        value={udharPhone}
+                        onChange={(e) => setUdharPhone(e.target.value)}
+                        placeholder="Contact # * (0300-1234567)"
+                        className="w-full rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-mono focus:border-blue-600 focus:outline-none"
+                      />
+                      <input
+                        type="text"
+                        value={udharCnic}
+                        onChange={(e) => setUdharCnic(e.target.value)}
+                        placeholder="13-digit CNIC * (42101-1234567-1)"
+                        className="w-full rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-mono focus:border-blue-600 focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md px-2.5 py-1.5">
+                    <span>
+                      Verified: <strong>{selectedCustomerObj.name}</strong> ·{' '}
+                      <span className="font-mono">{selectedCustomerObj.phone}</span> · CNIC{' '}
+                      <span className="font-mono">{selectedCustomerObj.cnic}</span>
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               {paidMode !== 'unpaid' && paymentMethod !== 'Cash' && (
                 <input
@@ -1249,9 +1427,20 @@ export const POSPage: React.FC<{
               <div className="flex justify-between">
                 <span className="text-slate-500">Customer</span>
                 <span className="font-medium text-slate-900">
-                  {selectedCustomerObj?.name || 'Walk-in Customer'}
+                  {(!selectedCustomerObj || selectedCustomerObj.isWalkIn) && remainingBalancePaisa > 0
+                    ? udharName.trim() || 'New Udhar Customer'
+                    : selectedCustomerObj?.name || 'Walk-in Customer'}
                 </span>
               </div>
+              {remainingBalancePaisa > 0 && (
+                <div className="flex justify-between text-xs text-slate-600">
+                  <span>Contact / CNIC</span>
+                  <span className="font-mono">
+                    {udharPhone || selectedCustomerObj?.phone || '—'} ·{' '}
+                    {formatCustomerCnic(udharCnic) || selectedCustomerObj?.cnic || udharCnic || '—'}
+                  </span>
+                </div>
+              )}
               <div className="flex justify-between">
                 <span className="text-slate-500">Cart Items</span>
                 <span className="font-mono tabular-nums">
@@ -1341,6 +1530,10 @@ export const POSPage: React.FC<{
                 <X className="h-4 w-4" />
               </button>
             </div>
+            <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
+              For normal cash purchases, only Customer Name is needed. Phone &amp; CNIC are optional
+              for cash and required later if taking Udhar.
+            </div>
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
                 Customer Name *
@@ -1357,7 +1550,7 @@ export const POSPage: React.FC<{
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Phone Number
+                  Phone Number (Optional for Cash)
                 </label>
                 <input
                   type="text"
@@ -1367,6 +1560,20 @@ export const POSPage: React.FC<{
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
                 />
               </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  CNIC (Optional for Cash / Req. for Udhar)
+                </label>
+                <input
+                  type="text"
+                  value={newCustCnic}
+                  onChange={(e) => setNewCustCnic(e.target.value)}
+                  placeholder="42101-1234567-1"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+                />
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
                   Alternate Phone
@@ -1379,8 +1586,6 @@ export const POSPage: React.FC<{
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
                 />
               </div>
-            </div>
-            <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">City</label>
                 <input
@@ -1391,6 +1596,8 @@ export const POSPage: React.FC<{
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                 />
               </div>
+            </div>
+            <div className="grid grid-cols-1 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Email</label>
                 <input

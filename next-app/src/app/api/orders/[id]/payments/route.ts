@@ -58,6 +58,10 @@ export async function POST(
         receipt: result.receipt,
         paidAmountPaisa: result.paidAmountPaisa,
         paymentStatus: result.paymentStatus,
+        udharFeePaidPaisa: result.udharFeePaidPaisa ?? 0,
+        udharFeeWaivedPaisa: result.udharFeeWaivedPaisa ?? 0,
+        outstandingLateFeePaisa: result.outstandingLateFeePaisa ?? 0,
+        lateFeePaidNowPaisa: result.lateFeePaidNowPaisa ?? 0,
         deduplicated: result.deduplicated,
       },
       result.status

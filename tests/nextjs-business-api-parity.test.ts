@@ -1211,7 +1211,7 @@ describe('Phase 4: Next.js Business API Verification Suite', () => {
           makeNextRequest('/api/customers', {
             method: 'POST',
             cookieToken: sellerACookie,
-            body: { name: 'Ayesha Khan', phone: '03219876543', city: 'Karachi' },
+            body: { name: 'Ayesha Khan', phone: '03219876543', cnic: '42101-9876543-1', city: 'Karachi' },
           })
         )
       )

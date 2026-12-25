@@ -20,7 +20,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
-import { formatDateTimeKarachi } from '../lib/format.ts';
+import { formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import { useAuth, type ShopSettings } from '../context/AuthContext.tsx';
 import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
 import { REFUND_METHOD_LABELS, REFUND_METHODS } from '../shared/catalog.ts';
@@ -52,6 +52,7 @@ const SECTION_ICONS: Record<SettingsSectionId, React.ComponentType<{ className?:
   invoice: FileText,
   inventory: Package,
   pos: CreditCard,
+  udhar: Clock,
   returns: RotateCcw,
   notifications: Bell,
   security: Lock,
@@ -134,6 +135,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [autoPrintReceipt, setAutoPrintReceipt] = useState(false);
   const [posSearchMode, setPosSearchMode] = useState<'instant' | 'barcode_priority'>('instant');
 
+  // Udhar & Late Charges (Global Owner-Only)
+  const [udharLateChargeEnabled, setUdharLateChargeEnabled] = useState(true);
+  const [udharGraceDays, setUdharGraceDays] = useState('15');
+  const [udharChargeFrequency, setUdharChargeFrequency] = useState<'weekly' | 'monthly'>('weekly');
+  const [udharChargePercent, setUdharChargePercent] = useState('5');
+
   // Returns & Refunds
   const [supportedRefundMethods, setSupportedRefundMethods] = useState<string[]>([
     ...REFUND_METHODS,
@@ -198,6 +205,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     setAutoPrintReceipt(Boolean(s.autoPrintReceipt));
     setPosSearchMode(s.posSearchMode || 'instant');
 
+    setUdharLateChargeEnabled(s.udharLateChargeEnabled ?? true);
+    setUdharGraceDays(String(s.udharGraceDays ?? 15));
+    setUdharChargeFrequency(s.udharChargeFrequency === 'monthly' ? 'monthly' : 'weekly');
+    const resolvedPercent =
+      s.udharChargePercent ??
+      (s.udharChargeRateBps !== undefined ? Number((s.udharChargeRateBps / 100).toFixed(2)) : 5);
+    setUdharChargePercent(String(resolvedPercent));
+
     setSupportedRefundMethods(
       s.supportedRefundMethods?.length ? s.supportedRefundMethods : [...REFUND_METHODS]
     );
@@ -249,7 +264,15 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   };
 
   const GLOBAL_SECTIONS = useMemo(
-    () => new Set<SettingsSectionId>(['general', 'regional', 'security', 'backups', 'system-health']),
+    () =>
+      new Set<SettingsSectionId>([
+        'general',
+        'regional',
+        'udhar',
+        'security',
+        'backups',
+        'system-health',
+      ]),
     []
   );
   const isPureGlobalSection = GLOBAL_SECTIONS.has(activeSection);
@@ -1255,6 +1278,150 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   className="rounded-lg bg-blue-700 px-5 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-60"
                 >
                   {savingCategory === 'pos' ? 'Saving...' : 'Save Sales & POS Settings'}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* 7b. Global Udhar & Late Charges Policy (Owner-Only) */}
+          {activeSection === 'udhar' && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const parsedGrace = Math.min(
+                  365,
+                  Math.max(0, parseInt(udharGraceDays || '15', 10) || 0)
+                );
+                const parsedPercent = Math.min(
+                  100,
+                  Math.max(0, Number(udharChargePercent || '0') || 0)
+                );
+                void patchSettings(
+                  'udhar',
+                  {
+                    udharLateChargeEnabled,
+                    udharGraceDays: parsedGrace,
+                    udharChargeFrequency,
+                    udharChargePercent: Number(parsedPercent.toFixed(2)),
+                  },
+                  'Global Udhar & late charge policy updated across all branches.'
+                );
+              }}
+              className="rounded-xl border border-slate-200 bg-white p-6 space-y-5"
+            >
+              <div className="rounded-lg border border-blue-200 bg-blue-50/70 px-4 py-3 text-xs text-blue-900">
+                <strong>Global Multi-Branch Policy (Owner Only):</strong> Normal paid-in-full customers
+                require only basic details (name; phone/CNIC optional). Any unpaid or partial{' '}
+                <strong>Udhar</strong> sale requires a valid <strong>Contact Number</strong> and{' '}
+                <strong>13-digit CNIC</strong>. Customers who settle or return within the free grace
+                period pay <strong>Rs. 0</strong> extra.
+              </div>
+
+              <div>
+                <label className="inline-flex items-center gap-2.5 text-sm font-medium text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={udharLateChargeEnabled}
+                    onChange={(e) => setUdharLateChargeEnabled(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 text-blue-700"
+                  />
+                  Enable Automatic Late Payment Charges on Overdue Udhar Across All Branches
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Free Grace Period (Days)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={365}
+                    value={udharGraceDays}
+                    onChange={(e) => setUdharGraceDays(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
+                  />
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Default: 15 days from sale date (Asia/Karachi).
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Late Charge Cycle
+                  </label>
+                  <select
+                    value={udharChargeFrequency}
+                    onChange={(e) =>
+                      setUdharChargeFrequency(
+                        e.target.value === 'monthly' ? 'monthly' : 'weekly'
+                      )
+                    }
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                  >
+                    <option value="weekly">Weekly (Every 7 days)</option>
+                    <option value="monthly">Monthly (Every 30 days)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Late Charge Rate (%)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    step="0.1"
+                    value={udharChargePercent}
+                    onChange={(e) => setUdharChargePercent(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
+                  />
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Applied per overdue {udharChargeFrequency === 'monthly' ? '30-day' : '7-day'}{' '}
+                    period on remaining unpaid balance.
+                  </p>
+                </div>
+              </div>
+
+              {(() => {
+                const grace = Math.max(0, parseInt(udharGraceDays || '15', 10) || 0);
+                const pct = Math.min(100, Math.max(0, Number(udharChargePercent || '0') || 0));
+                const samplePrincipalPaisa = 1_000_000; // Rs. 10,000
+                const onePeriodFee = udharLateChargeEnabled
+                  ? Math.round((samplePrincipalPaisa * pct) / 100)
+                  : 0;
+                const twoPeriodFee = onePeriodFee * 2;
+                return (
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-xs text-slate-700 space-y-1">
+                    <div className="font-semibold text-slate-900">
+                      Example Calculation on Rs. 10,000 Unpaid Udhar
+                    </div>
+                    <div>
+                      • Days 0 to {grace}: <strong className="text-emerald-700">Rs. 0.00</strong>{' '}
+                      (full settlement or full return within grace period carries zero charges).
+                    </div>
+                    <div>
+                      • After {grace} days ({udharChargeFrequency} @ {pct}%): Period 1 ={' '}
+                      <strong className="font-mono">{formatPKR(onePeriodFee)}</strong> · Period 2 ={' '}
+                      <strong className="font-mono">{formatPKR(twoPeriodFee)}</strong>.
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      Shopkeepers can view and collect accrued late fees across branches, while only
+                      the Owner can change these rates or waive fees.
+                    </div>
+                  </div>
+                );
+              })()}
+
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={savingCategory === 'udhar'}
+                  className="rounded-lg bg-blue-700 px-5 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-60"
+                >
+                  {savingCategory === 'udhar' ? 'Saving...' : 'Save Global Udhar Policy'}
                 </button>
               </div>
             </form>

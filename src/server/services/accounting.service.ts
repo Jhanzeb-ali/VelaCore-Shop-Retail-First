@@ -691,12 +691,18 @@ export async function postOrderPaymentJournalInTx(
     entryType: string;
     transactionType: string;
     amountPaisa: number;
+    lateFeePortionPaisa?: number;
     receivedAt: Date;
     createdBy: number;
   }
 ) {
   if (params.amountPaisa <= 0) return null;
   const cashCode = resolvePaymentCashAccountCode(params.paymentMethod);
+  const feePortion = Math.max(
+    0,
+    Math.min(params.amountPaisa, Math.round(Number(params.lateFeePortionPaisa || 0)))
+  );
+  const principalPortion = params.amountPaisa - feePortion;
 
   let lines: JournalLineInput[];
   let sourceEvent = 'payment_recorded';
@@ -737,14 +743,26 @@ export async function postOrderPaymentJournalInTx(
       {
         accountCode: cashCode,
         debitPaisa: params.amountPaisa,
-        memo: `Received via ${params.paymentMethod} (${params.invoiceNumber})`,
-      },
-      {
-        accountCode: '1100',
-        creditPaisa: params.amountPaisa,
-        memo: `Receivable settled for ${params.invoiceNumber}`,
+        memo:
+          feePortion > 0
+            ? `Received via ${params.paymentMethod} (${params.invoiceNumber}, incl. Udhar charge)`
+            : `Received via ${params.paymentMethod} (${params.invoiceNumber})`,
       },
     ];
+    if (principalPortion > 0) {
+      lines.push({
+        accountCode: '1100',
+        creditPaisa: principalPortion,
+        memo: `Receivable settled for ${params.invoiceNumber}`,
+      });
+    }
+    if (feePortion > 0) {
+      lines.push({
+        accountCode: '4100',
+        creditPaisa: feePortion,
+        memo: `Udhar late payment charge (${params.invoiceNumber})`,
+      });
+    }
   }
 
   return postJournalEntryInTx(tx, {
@@ -3335,6 +3353,7 @@ export async function runHistoricalAccountingBackfill(
       for (const ev of events) {
         if (ev.kind === 'pay') {
           const p = ev.row;
+          const feePart = Math.max(0, Number(p.lateFeePortionPaisa || 0));
           const res = await postOrderPaymentJournalInTx(tx, {
             shopId: p.shopId ?? ord.shopId,
             paymentId: p.id,
@@ -3345,6 +3364,7 @@ export async function runHistoricalAccountingBackfill(
             entryType: p.entryType,
             transactionType: p.transactionType,
             amountPaisa: p.amountPaisa,
+            lateFeePortionPaisa: feePart,
             receivedAt: toDateValue(p.receivedAt),
             createdBy: p.userId,
           });
@@ -3353,7 +3373,7 @@ export async function runHistoricalAccountingBackfill(
           if (p.entryType === 'reversal' || p.transactionType === 'payment_reversal') {
             runningPaid = Math.max(0, runningPaid - p.amountPaisa);
           } else {
-            runningPaid += p.amountPaisa;
+            runningPaid += Math.max(0, p.amountPaisa - feePart);
           }
         } else if (ev.kind === 'ret') {
           const r = ev.row;

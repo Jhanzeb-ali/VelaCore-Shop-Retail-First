@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, Search } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
+import type { UdharChargeCalculation } from '../shared/udhar.ts';
 import { useAuth } from '../context/AuthContext.tsx';
 import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
@@ -11,6 +12,7 @@ interface OrderRow {
   invoiceNumber: string;
   customerName: string;
   customerPhone: string | null;
+  customerCnic?: string | null;
   sellerId: number;
   sellerName: string;
   grandTotalPaisa: number;
@@ -23,6 +25,7 @@ interface OrderRow {
   returnStatus: string;
   orderStatus: 'completed' | 'cancelled';
   createdAt: string;
+  udhar?: UdharChargeCalculation;
 }
 
 interface OrdersSummary {
@@ -33,6 +36,8 @@ interface OrdersSummary {
   netTotalPaisa: number;
   collectedTotalPaisa: number;
   outstandingTotalPaisa: number;
+  overdueCount?: number;
+  totalLateFeesDuePaisa?: number;
 }
 
 interface SellerOption {
@@ -150,6 +155,12 @@ export const OrdersPage: React.FC<{
             <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-amber-700">
               {formatPKR(summary.outstandingTotalPaisa)}
             </div>
+            {(summary.totalLateFeesDuePaisa ?? 0) > 0 && (
+              <div className="text-[11px] font-mono text-rose-700 mt-0.5">
+                +{formatPKR(summary.totalLateFeesDuePaisa || 0)} late fees ({summary.overdueCount || 0}{' '}
+                overdue)
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -220,7 +231,7 @@ export const OrdersPage: React.FC<{
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search order #, invoice #, customer, phone, or product..."
+              placeholder="Search order #, invoice #, customer, phone, CNIC, or product..."
               className="w-full rounded-lg border border-slate-300 pl-9 pr-3 py-2 text-xs focus:border-blue-600 focus:outline-none"
             />
           </div>
@@ -334,9 +345,9 @@ export const OrdersPage: React.FC<{
                       </td>
                       <td className="px-4 py-3">
                         <div className="text-slate-900">{o.customerName}</div>
-                        {o.customerPhone && (
+                        {(o.customerPhone || o.customerCnic) && (
                           <div className="text-xs font-mono text-slate-500">
-                            {o.customerPhone}
+                            {[o.customerPhone, o.customerCnic].filter(Boolean).join(' · ')}
                           </div>
                         )}
                       </td>
@@ -351,28 +362,52 @@ export const OrdersPage: React.FC<{
                         {formatPKR(o.paidAmountPaisa)}
                       </td>
                       <td className="px-4 py-3 text-right font-mono font-semibold tabular-nums">
-                        {isCancelled ? '—' : formatPKR(o.remainingBalancePaisa)}
+                        {isCancelled ? (
+                          '—'
+                        ) : (
+                          <>
+                            <div>{formatPKR(o.remainingBalancePaisa)}</div>
+                            {(o.udhar?.outstandingLateFeePaisa ?? 0) > 0 && (
+                              <div className="text-[11px] text-rose-700">
+                                +{formatPKR(o.udhar!.outstandingLateFeePaisa)} fee
+                              </div>
+                            )}
+                          </>
+                        )}
                       </td>
                       <td className="px-5 py-3 text-xs">
                         {isCancelled ? (
                           <span className="text-rose-700 font-semibold">CANCELLED</span>
                         ) : (
-                          <>
-                            <span
-                              className={
-                                o.paymentStatus === 'paid'
-                                  ? 'text-emerald-700 font-medium'
-                                  : o.paymentStatus === 'partial'
-                                  ? 'text-amber-700 font-medium'
-                                  : 'text-rose-700 font-medium'
-                              }
-                            >
-                              {o.paymentStatus.toUpperCase()}
-                            </span>
-                            {o.returnStatus !== 'none' && (
-                              <span className="text-slate-500"> · {o.returnStatus} return</span>
+                          <div className="space-y-0.5">
+                            <div>
+                              <span
+                                className={
+                                  o.paymentStatus === 'paid'
+                                    ? 'text-emerald-700 font-medium'
+                                    : o.paymentStatus === 'partial'
+                                    ? 'text-amber-700 font-medium'
+                                    : 'text-rose-700 font-medium'
+                                }
+                              >
+                                {o.paymentStatus.toUpperCase()}
+                              </span>
+                              {o.returnStatus !== 'none' && (
+                                <span className="text-slate-500"> · {o.returnStatus} return</span>
+                              )}
+                            </div>
+                            {o.udhar?.isUdhar && (
+                              <div
+                                className={`text-[10px] font-mono ${
+                                  o.udhar.isOverdue ? 'text-rose-700 font-semibold' : 'text-slate-500'
+                                }`}
+                              >
+                                {o.udhar.isOverdue
+                                  ? `Overdue ${o.udhar.overdueDays}d (${o.udhar.overduePeriods} ${o.udhar.chargeFrequency})`
+                                  : `Grace ${o.udhar.graceRemainingDays}d left`}
+                              </div>
                             )}
-                          </>
+                          </div>
                         )}
                       </td>
                     </tr>

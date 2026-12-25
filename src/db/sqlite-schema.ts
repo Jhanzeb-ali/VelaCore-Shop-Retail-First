@@ -77,6 +77,12 @@ export const platformSettings = sqliteTable('platform_settings', {
   autoBackupEnabled: integer('auto_backup_enabled', { mode: 'boolean' }).notNull().default(false),
   autoBackupFrequency: text('auto_backup_frequency').notNull().default('daily'), // 'daily' | 'weekly'
   backupRetentionDays: integer('backup_retention_days').notNull().default(30),
+  udharLateChargeEnabled: integer('udhar_late_charge_enabled', { mode: 'boolean' })
+    .notNull()
+    .default(true),
+  udharGraceDays: integer('udhar_grace_days').notNull().default(15),
+  udharChargeFrequency: text('udhar_charge_frequency').notNull().default('weekly'), // 'weekly' | 'monthly'
+  udharChargeRateBps: integer('udhar_charge_rate_bps').notNull().default(500), // 500 = 5.00%
   updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).default(sqliteNowMs).notNull(),
 });
 
@@ -197,6 +203,8 @@ export const customers = sqliteTable(
     normalizedPhone: text('normalized_phone'),
     alternatePhone: text('alternate_phone'),
     normalizedAlternatePhone: text('normalized_alternate_phone'),
+    cnic: text('cnic'),
+    normalizedCnic: text('normalized_cnic'),
     email: text('email'),
     address: text('address'),
     city: text('city'),
@@ -212,6 +220,7 @@ export const customers = sqliteTable(
     uniqueIndex('customers_shop_code_uidx').on(table.shopId, table.customerCode),
     index('customers_phone_idx').on(table.phone),
     uniqueIndex('customers_shop_normalized_phone_uidx').on(table.shopId, table.normalizedPhone),
+    uniqueIndex('customers_shop_normalized_cnic_uidx').on(table.shopId, table.normalizedCnic),
     index('customers_shop_status_idx').on(table.shopId, table.status),
     index('customers_shop_walkin_idx').on(table.shopId, table.isWalkIn),
     index('customers_status_idx').on(table.status),
@@ -1109,6 +1118,7 @@ export const orders = sqliteTable(
       .notNull(),
     customerNameSnapshot: text('customer_name_snapshot'),
     customerPhoneSnapshot: text('customer_phone_snapshot'),
+    customerCnicSnapshot: text('customer_cnic_snapshot'),
     sellerId: integer('seller_id')
       .references(() => users.id)
       .notNull(),
@@ -1121,6 +1131,9 @@ export const orders = sqliteTable(
     grandTotalPaisa: integer('grand_total_paisa', { mode: 'number' }).notNull(),
     paidAmountPaisa: integer('paid_amount_paisa', { mode: 'number' }).notNull().default(0),
     returnedAmountPaisa: integer('returned_amount_paisa', { mode: 'number' }).notNull().default(0),
+    udharFeeChargedPaisa: integer('udhar_fee_charged_paisa', { mode: 'number' }).notNull().default(0),
+    udharFeePaidPaisa: integer('udhar_fee_paid_paisa', { mode: 'number' }).notNull().default(0),
+    udharFeeWaivedPaisa: integer('udhar_fee_waived_paisa', { mode: 'number' }).notNull().default(0),
     paymentStatus: text('payment_status').notNull().default('paid'), // 'paid' | 'partial' | 'unpaid'
     paymentMethodSummary: text('payment_method_summary'),
     returnStatus: text('return_status').notNull().default('none'), // 'none' | 'partial' | 'full'
@@ -1378,6 +1391,7 @@ export const payments = sqliteTable(
     transactionType: text('transaction_type').notNull(),
     entryType: text('entry_type').notNull().default('payment'),
     amountPaisa: integer('amount_paisa', { mode: 'number' }).notNull(),
+    lateFeePortionPaisa: integer('late_fee_portion_paisa', { mode: 'number' }).notNull().default(0),
     referenceNumber: text('reference_number'),
     idempotencyKey: text('idempotency_key'),
     sellerId: integer('seller_id')

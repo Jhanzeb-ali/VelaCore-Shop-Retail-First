@@ -13,6 +13,11 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
+import {
+  formatCustomerCnic,
+  normalizeCustomerCnic,
+  type UdharChargeCalculation,
+} from '../shared/udhar.ts';
 import { useAuth } from '../context/AuthContext.tsx';
 import { DetailPageSkeleton } from '../components/Loaders.tsx';
 
@@ -48,6 +53,7 @@ interface CustomerProfileData {
     name: string;
     phone: string | null;
     alternatePhone: string | null;
+    cnic?: string | null;
     email: string | null;
     address: string | null;
     city: string | null;
@@ -69,6 +75,11 @@ interface CustomerProfileData {
     totalPaymentsMadePaisa: number;
     refundedOutPaisa: number;
     outstandingBalancePaisa: number;
+    overdueOrderCount?: number;
+    totalLateFeesDuePaisa?: number;
+    totalLateFeesPaidPaisa?: number;
+    totalLateFeesWaivedPaisa?: number;
+    totalPayableWithLateFeePaisa?: number;
     averageOrderValuePaisa: number;
     lastPurchaseDate: string | null;
     lastPaymentDate: string | null;
@@ -90,6 +101,7 @@ interface CustomerProfileData {
     orderStatus: string;
     soldAt: string;
     createdAt: string;
+    udhar?: UdharChargeCalculation;
     items: CustomerOrderItem[];
   }>;
   returns: Array<{
@@ -122,6 +134,7 @@ interface CustomerProfileData {
     transactionType: string;
     entryType: string;
     amountPaisa: number;
+    lateFeePortionPaisa?: number;
     referenceNumber: string | null;
     userName: string | null;
     notes: string | null;
@@ -167,6 +180,7 @@ export const CustomerDetailPage: React.FC<{
   const [editName, setEditName] = useState('');
   const [editPhone, setEditPhone] = useState('');
   const [editAltPhone, setEditAltPhone] = useState('');
+  const [editCnic, setEditCnic] = useState('');
   const [editEmail, setEditEmail] = useState('');
   const [editCity, setEditCity] = useState('');
   const [editAddress, setEditAddress] = useState('');
@@ -194,6 +208,7 @@ export const CustomerDetailPage: React.FC<{
       setEditName(res.customer.name);
       setEditPhone(res.customer.phone || '');
       setEditAltPhone(res.customer.alternatePhone || '');
+      setEditCnic(res.customer.cnic || '');
       setEditEmail(res.customer.email || '');
       setEditCity(res.customer.city || '');
       setEditAddress(res.customer.address || '');
@@ -212,12 +227,17 @@ export const CustomerDetailPage: React.FC<{
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!data || saving) return;
+    if (editCnic.trim() && !normalizeCustomerCnic(editCnic)) {
+      setError('Enter a valid 13-digit CNIC number (e.g. 42101-1234567-1), or leave blank.');
+      return;
+    }
     setSaving(true);
     setError(null);
     try {
       const payload: Record<string, unknown> = {
         phone: editPhone.trim() || null,
         alternatePhone: editAltPhone.trim() || null,
+        cnic: editCnic.trim() ? formatCustomerCnic(editCnic) || editCnic.trim() : null,
         email: editEmail.trim() || null,
         city: editCity.trim() || null,
         address: editAddress.trim() || null,
@@ -406,6 +426,11 @@ export const CustomerDetailPage: React.FC<{
                 {c.phone || 'No primary phone'}
                 {c.alternatePhone ? ` / Alt: ${c.alternatePhone}` : ''}
               </span>
+              {c.cnic && (
+                <span className="inline-flex items-center gap-1.5 font-mono text-slate-700 bg-slate-100 px-2 py-0.5 rounded">
+                  CNIC: {c.cnic}
+                </span>
+              )}
               {c.email && (
                 <span className="inline-flex items-center gap-1.5">
                   <Mail className="h-3.5 w-3.5 text-slate-400" />
@@ -491,6 +516,11 @@ export const CustomerDetailPage: React.FC<{
             >
               {formatPKR(s.outstandingBalancePaisa)}
             </div>
+            {(s.totalLateFeesDuePaisa ?? 0) > 0 && (
+              <div className="text-[10px] font-mono font-semibold text-rose-700">
+                +{formatPKR(s.totalLateFeesDuePaisa || 0)} late fee
+              </div>
+            )}
           </div>
           <div>
             <div className="text-[11px] text-slate-500">Avg. Order Value</div>
@@ -567,6 +597,19 @@ export const CustomerDetailPage: React.FC<{
                             </span>
                           )}
                         </div>
+                        {o.udhar?.isUdhar && (
+                          <div
+                            className={`text-[11px] font-semibold ${
+                              o.udhar.isOverdue ? 'text-rose-700' : 'text-slate-600'
+                            }`}
+                          >
+                            {o.udhar.isOverdue
+                              ? `Overdue ${o.udhar.overdueDays}d · Late Fee: ${formatPKR(
+                                  o.udhar.outstandingLateFeePaisa
+                                )}`
+                              : `Grace: ${o.udhar.graceRemainingDays}d left (Due ${o.udhar.dueDateYmd})`}
+                          </div>
+                        )}
                       </div>
                       <div className="flex items-center gap-1.5">
                         <button
@@ -727,8 +770,15 @@ export const CustomerDetailPage: React.FC<{
                           isOut ? 'text-rose-700' : 'text-emerald-700'
                         }`}
                       >
-                        {isOut ? '-' : '+'}
-                        {formatPKR(p.amountPaisa)}
+                        <div>
+                          {isOut ? '-' : '+'}
+                          {formatPKR(p.amountPaisa)}
+                        </div>
+                        {(p.lateFeePortionPaisa ?? 0) > 0 && (
+                          <div className="text-[10px] font-normal text-amber-700">
+                            Incl. {formatPKR(p.lateFeePortionPaisa || 0)} late fee
+                          </div>
+                        )}
                       </td>
                     </tr>
                   );
@@ -924,15 +974,29 @@ export const CustomerDetailPage: React.FC<{
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Alternate Phone
+                  13-Digit CNIC (Req. for Udhar)
                 </label>
                 <input
                   type="text"
-                  value={editAltPhone}
-                  onChange={(e) => setEditAltPhone(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+                  disabled={c.isWalkIn}
+                  value={editCnic}
+                  onChange={(e) => setEditCnic(e.target.value)}
+                  placeholder="42101-1234567-1"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono disabled:bg-slate-100"
                 />
               </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Alternate Phone
+              </label>
+              <input
+                type="text"
+                value={editAltPhone}
+                onChange={(e) => setEditAltPhone(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+              />
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

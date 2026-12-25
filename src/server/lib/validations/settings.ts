@@ -11,9 +11,12 @@ export const SETTINGS_CATEGORIES = [
   'inventory',
   'pos',
   'returns',
+  'udhar',
   'security',
   'backup',
 ] as const;
+
+export const UDHAR_CHARGE_FREQUENCIES = ['weekly', 'monthly'] as const;
 
 export const DASHBOARD_PRESETS = ['today', 'last7days', 'last30days', 'this_month'] as const;
 export const THEME_PREFERENCES = ['light', 'dark', 'system'] as const;
@@ -96,6 +99,16 @@ export const updateOwnerSettingsSchema = z.object({
   // User & Security Settings
   sessionTimeoutMinutes: z.number().int().min(30).max(1440).optional(),
   maxLoginAttempts: z.number().int().min(3).max(10).optional(),
+
+  // Udhar / Credit Late Charge Rules (Owner-only global policy)
+  udharLateChargeEnabled: z.boolean().optional(),
+  udharGraceDays: z.number().int().min(0).max(365).optional(),
+  udharChargeFrequency: z.enum(UDHAR_CHARGE_FREQUENCIES).optional(),
+  udharChargePercent: z
+    .number()
+    .min(0, 'Charge rate cannot be negative')
+    .max(100, 'Charge rate cannot exceed 100%')
+    .optional(),
 
   // Backup Automation Settings
   autoBackupEnabled: z.boolean().optional(),

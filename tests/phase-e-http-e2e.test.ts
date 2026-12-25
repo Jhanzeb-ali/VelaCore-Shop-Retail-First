@@ -841,6 +841,7 @@ describe('Phase E: Complete Next.js HTTP + Turso + Mock-R2 Integration Verificat
         body: {
           name: 'Zainab Raza',
           phone: '0333-9988776',
+          cnic: '42101-9988776-1',
           city: 'Karachi',
           notes: 'Regular skincare client',
         },

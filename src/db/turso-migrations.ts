@@ -340,6 +340,92 @@ async function upgradeLegacySingleShopToMultiShopV3(client: Client): Promise<boo
   return true;
 }
 
+const UDHAR_COLUMN_ADDITIONS: ReadonlyArray<{
+  table: 'platform_settings' | 'customers' | 'orders' | 'payments';
+  column: string;
+  definitionSql: string;
+}> = [
+  {
+    table: 'platform_settings',
+    column: 'udhar_late_charge_enabled',
+    definitionSql: 'integer DEFAULT 1 NOT NULL',
+  },
+  {
+    table: 'platform_settings',
+    column: 'udhar_grace_days',
+    definitionSql: 'integer DEFAULT 15 NOT NULL',
+  },
+  {
+    table: 'platform_settings',
+    column: 'udhar_charge_frequency',
+    definitionSql: "text DEFAULT 'weekly' NOT NULL",
+  },
+  {
+    table: 'platform_settings',
+    column: 'udhar_charge_rate_bps',
+    definitionSql: 'integer DEFAULT 500 NOT NULL',
+  },
+  {
+    table: 'customers',
+    column: 'cnic',
+    definitionSql: 'text',
+  },
+  {
+    table: 'customers',
+    column: 'normalized_cnic',
+    definitionSql: 'text',
+  },
+  {
+    table: 'orders',
+    column: 'customer_cnic_snapshot',
+    definitionSql: 'text',
+  },
+  {
+    table: 'orders',
+    column: 'udhar_fee_charged_paisa',
+    definitionSql: 'integer DEFAULT 0 NOT NULL',
+  },
+  {
+    table: 'orders',
+    column: 'udhar_fee_paid_paisa',
+    definitionSql: 'integer DEFAULT 0 NOT NULL',
+  },
+  {
+    table: 'orders',
+    column: 'udhar_fee_waived_paisa',
+    definitionSql: 'integer DEFAULT 0 NOT NULL',
+  },
+  {
+    table: 'payments',
+    column: 'late_fee_portion_paisa',
+    definitionSql: 'integer DEFAULT 0 NOT NULL',
+  },
+];
+
+async function upgradeUdharAndCnicColumnsV3(client: Client): Promise<boolean> {
+  const existingTables = await getExistingTableSet(client);
+  const colsCache = new Map<string, Set<string>>();
+  let altered = false;
+
+  for (const spec of UDHAR_COLUMN_ADDITIONS) {
+    if (!existingTables.has(spec.table)) continue;
+    let cols = colsCache.get(spec.table);
+    if (!cols) {
+      cols = await getTableColumnsSet(client, spec.table);
+      colsCache.set(spec.table, cols);
+    }
+    if (!cols.has(spec.column)) {
+      await client.execute(
+        `ALTER TABLE ${quoteSqlIdent(spec.table)} ADD COLUMN ${quoteSqlIdent(spec.column)} ${spec.definitionSql}`
+      );
+      cols.add(spec.column);
+      altered = true;
+    }
+  }
+
+  return altered;
+}
+
 async function verifyMultiShopIntegrity(client: Client): Promise<void> {
   const fkCheck = await client.execute('PRAGMA foreign_key_check');
   if (fkCheck.rows.length > 0) {
@@ -763,8 +849,15 @@ export async function runTursoSchemaMigrations(
 
         try {
           const upgradedLegacy = await upgradeLegacySingleShopToMultiShopV3(client);
+          const upgradedUdhar = await upgradeUdharAndCnicColumnsV3(client);
 
-          if (upgradedLegacy || !preCheck.tablesReady || !preCheck.indexesReady || options.forceReapplyDdl) {
+          if (
+            upgradedLegacy ||
+            upgradedUdhar ||
+            !preCheck.tablesReady ||
+            !preCheck.indexesReady ||
+            options.forceReapplyDdl
+          ) {
             await withSqliteBusyRetry(
               async () => {
                 await executeBatchedDdl(client, TURSO_FOUNDATION_DDL_STATEMENTS);

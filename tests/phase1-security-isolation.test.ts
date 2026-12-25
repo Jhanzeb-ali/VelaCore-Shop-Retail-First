@@ -367,7 +367,7 @@ describe('Phase 1 Security & Tenant Isolation Remediation Suite', () => {
     );
     assert.equal(scComplete.status, 200, scComplete.text);
 
-    // Create an order in Shop #1 for unassigned-seller tests
+    // Create an order in Shop #1 for unassigned-seller tests (partial payment / Udhar requires phone + CNIC)
     const saleRes = await sk1Client.request('POST', '/api/pos/checkout', {
       body: {
         items: [{ productId: prod1Id, quantity: 2, lineDiscountPkr: 0 }],
@@ -375,6 +375,11 @@ describe('Phase 1 Security & Tenant Isolation Remediation Suite', () => {
         extraChargesPkr: 0,
         paymentMethod: 'Cash',
         paidAmountPkr: 2000,
+        newCustomer: {
+          name: 'Phase1 Credit Customer',
+          phone: '03001112223',
+          cnic: '42101-1112223-1',
+        },
       },
     });
     assert.equal(saleRes.status, 201, saleRes.text);

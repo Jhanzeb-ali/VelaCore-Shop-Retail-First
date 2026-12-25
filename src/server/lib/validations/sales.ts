@@ -1,5 +1,12 @@
 import { z } from 'zod';
 import { parsePkrToPaisaStrict } from '../../../shared/catalog.ts';
+import {
+  formatCustomerCnic,
+  isValidCustomerCnic,
+  normalizeCustomerCnic,
+} from '../../../shared/udhar.ts';
+
+export { formatCustomerCnic, isValidCustomerCnic, normalizeCustomerCnic };
 
 export const pkrAmountSchema = z
   .union([z.number(), z.string()])
@@ -63,6 +70,16 @@ const optionalPhoneSchema = z
     message: 'Enter a valid phone number (7 to 15 digits, e.g. 0300-1234567)',
   });
 
+const optionalCnicSchema = z
+  .string()
+  .trim()
+  .max(25)
+  .optional()
+  .nullable()
+  .refine((val) => isValidCustomerCnic(val), {
+    message: 'Enter a valid 13-digit CNIC number (e.g. 42101-1234567-1)',
+  });
+
 export const CUSTOMER_NOTE_TYPES = [
   'product_preference',
   'out_of_stock_request',
@@ -91,6 +108,7 @@ export const createCustomerSchema = z.object({
     .max(120, 'Customer name must be 120 characters or fewer'),
   phone: optionalPhoneSchema,
   alternatePhone: optionalPhoneSchema,
+  cnic: optionalCnicSchema,
   email: optionalEmailSchema,
   address: z.string().trim().max(300).optional().nullable(),
   city: z.string().trim().max(80).optional().nullable(),
@@ -114,6 +132,7 @@ export const updateCustomerSchema = z
       .optional(),
     phone: optionalPhoneSchema,
     alternatePhone: optionalPhoneSchema,
+    cnic: optionalCnicSchema,
     email: optionalEmailSchema,
     address: z.string().trim().max(300).optional().nullable(),
     city: z.string().trim().max(80).optional().nullable(),
@@ -191,6 +210,14 @@ export const checkoutSchema = z.object({
   idempotencyKey: z.string().trim().min(8).max(120).optional(),
   customerId: z.number().int().positive().optional().nullable(),
   newCustomer: createCustomerSchema.optional().nullable(),
+  customerUpdate: z
+    .object({
+      name: z.string().trim().min(2).max(120).optional(),
+      phone: optionalPhoneSchema,
+      cnic: optionalCnicSchema,
+    })
+    .optional()
+    .nullable(),
   items: z.array(checkoutItemSchema).min(1, 'Cart cannot be empty'),
   discountPkr: pkrAmountSchema.default(0),
   discountReason: z.string().trim().max(200).optional().nullable(),
@@ -222,6 +249,7 @@ export const addOrderPaymentSchema = z.object({
   referenceNumber: z.string().trim().max(100).optional().nullable(),
   notes: z.string().trim().max(300).optional().nullable(),
   receivedAt: z.string().trim().max(40).optional().nullable(),
+  waiveLateFee: z.boolean().optional().default(false),
 });
 
 export const cancelOrderSchema = z.object({

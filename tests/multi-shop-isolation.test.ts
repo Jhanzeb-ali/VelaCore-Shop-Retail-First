@@ -410,7 +410,7 @@ describe('VelaCore Multi-Shop Architecture, Strict Branch Isolation & Security S
     assert.match(pur1.json.purchase.purchaseNumber, /^PUR-SHP001-/);
 
     const cu1 = await sk1Client.request('POST', '/api/customers', {
-      body: { name: 'Hyderabad Client', phone: '0301-9991111', city: 'Hyderabad' },
+      body: { name: 'Hyderabad Client', phone: '0301-9991111', cnic: '41304-9991111-1', city: 'Hyderabad' },
     });
     assert.equal(cu1.status, 201);
     cust1Id = cu1.json.customer.id;
@@ -523,7 +523,7 @@ describe('VelaCore Multi-Shop Architecture, Strict Branch Isolation & Security S
     assert.match(pur2.json.purchase.purchaseNumber, /^PUR-SHP002-/);
 
     const cu2 = await sk2Client.request('POST', '/api/customers', {
-      body: { name: 'Karachi Client', phone: '0322-6662222', city: 'Karachi' },
+      body: { name: 'Karachi Client', phone: '0322-6662222', cnic: '42101-6662222-2', city: 'Karachi' },
     });
     assert.equal(cu2.status, 201);
     cust2Id = cu2.json.customer.id;
