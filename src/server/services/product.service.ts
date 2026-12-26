@@ -23,7 +23,10 @@ import {
   sanitizeBatchForRole,
 } from './batch.service.ts';
 import { postOpeningStockJournalInTx } from './accounting.service.ts';
-import { triggerProductStockEvaluationsSafe } from './notification-triggers.service.ts';
+import {
+  triggerProductStockEvaluationsSafe,
+  triggerShopkeeperProductChangeNotificationSafe,
+} from './notification-triggers.service.ts';
 
 export function sanitizeProductForRole<
   T extends Record<string, unknown> & {
@@ -894,6 +897,98 @@ export async function updateProduct(
     };
   }
 
+  // Anti-fraud: Shopkeepers can only edit safe descriptive fields (name, brand, category, unit, barcode, description, image).
+  // Prices, SKU, supplier, reorder thresholds, and batch/expiry rules are strictly Owner-only.
+  if (actor.role !== 'owner') {
+    const blockedFields: string[] = [];
+    if (
+      input.purchasePricePkr !== undefined &&
+      input.purchasePricePkr !== existing.purchasePricePaisa
+    ) {
+      blockedFields.push('purchasePrice');
+    }
+    if (
+      input.sellingPricePkr !== undefined &&
+      input.sellingPricePkr !== existing.sellingPricePaisa
+    ) {
+      blockedFields.push('sellingPrice');
+    }
+    if (input.sku !== undefined && normalizeSku(input.sku) !== existing.normalizedSku) {
+      blockedFields.push('sku');
+    }
+    if (input.minStockLevel !== undefined && input.minStockLevel !== existing.minStockLevel) {
+      blockedFields.push('minStockLevel');
+    }
+    if (
+      input.targetStockLevel !== undefined &&
+      input.targetStockLevel !== existing.targetStockLevel
+    ) {
+      blockedFields.push('targetStockLevel');
+    }
+    if (
+      input.preferredSupplierId !== undefined &&
+      input.preferredSupplierId !== existing.preferredSupplierId
+    ) {
+      blockedFields.push('preferredSupplier');
+    }
+    if (
+      input.batchTrackingEnabled !== undefined &&
+      Boolean(input.batchTrackingEnabled) !== Boolean(existing.batchTrackingEnabled)
+    ) {
+      blockedFields.push('batchTracking');
+    }
+    if (
+      input.expiryTrackingEnabled !== undefined &&
+      Boolean(input.expiryTrackingEnabled) !== Boolean(existing.expiryTrackingEnabled)
+    ) {
+      blockedFields.push('expiryTracking');
+    }
+    if (
+      input.defaultExpiryAlertDays !== undefined &&
+      input.defaultExpiryAlertDays !== existing.defaultExpiryAlertDays
+    ) {
+      blockedFields.push('expiryAlertDays');
+    }
+
+    if (blockedFields.length > 0) {
+      await writeAuditLog({
+        shopId: existing.shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'SHOPKEEPER_FORBIDDEN_PRODUCT_EDIT',
+        actionResult: 'denied',
+        entityType: 'product',
+        entityId: id,
+        newValues: { blockedFields },
+        ipAddress,
+      }).catch(() => {});
+      await triggerShopkeeperProductChangeNotificationSafe({
+        shopId: existing.shopId,
+        productId: id,
+        productName: existing.name,
+        sku: existing.sku,
+        actorUserId: actor.id,
+        eventKind: 'BLOCKED_SENSITIVE_EDIT',
+        summary: `Attempted to modify Owner-only field(s): ${blockedFields.join(', ')}.`,
+      });
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'OWNER_ONLY_PRODUCT_FIELD',
+        error: `Only the Owner can change ${blockedFields.join(', ')}. You can update product name, image, brand, category, unit, barcode, or description.`,
+      };
+    }
+
+    if (existing.status !== 'active') {
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'ARCHIVED_PRODUCT_LOCKED',
+        error: 'Archived products cannot be edited by shopkeepers.',
+      };
+    }
+  }
+
   if (
     input.categoryId !== undefined &&
     input.categoryId !== null &&
@@ -1209,7 +1304,8 @@ export async function updateProduct(
           shopId: existing.shopId,
           userId: actor.id,
           userRole: actor.role,
-          action: 'PRODUCT_UPDATED',
+          action:
+            actor.role === 'seller' ? 'PRODUCT_UPDATED_BY_SHOPKEEPER' : 'PRODUCT_UPDATED',
           entityType: 'product',
           entityId: id,
           previousValues: existing,
@@ -1224,6 +1320,28 @@ export async function updateProduct(
 
     if (imageChanged && existing.imageStorageKey) {
       await deleteAssetIfUnreferenced(existing.imageStorageKey);
+    }
+
+    if (actor.role === 'seller') {
+      const changes: string[] = [];
+      if (updated.name !== existing.name) changes.push(`Name: "${existing.name}" → "${updated.name}"`);
+      if (updated.brand !== existing.brand) changes.push(`Brand: "${existing.brand || '—'}" → "${updated.brand || '—'}"`);
+      if (updated.categoryId !== existing.categoryId) changes.push('Category changed');
+      if (updated.unit !== existing.unit) changes.push(`Unit: "${existing.unit}" → "${updated.unit}"`);
+      if (updated.barcode !== existing.barcode) changes.push(`Barcode: "${existing.barcode || '—'}" → "${updated.barcode || '—'}"`);
+      if (updated.description !== existing.description) changes.push('Description updated');
+      if (imageChanged) changes.push(updated.imageStorageKey ? 'Image replaced' : 'Image removed');
+      if (changes.length > 0) {
+        await triggerShopkeeperProductChangeNotificationSafe({
+          shopId: existing.shopId,
+          productId: id,
+          productName: updated.name,
+          sku: updated.sku,
+          actorUserId: actor.id,
+          eventKind: 'PRODUCT_EDITED',
+          summary: changes.join('; '),
+        });
+      }
     }
 
     return { ok: true as const, product: updated };
@@ -1285,6 +1403,36 @@ export async function setProductStatus(
       status: 403,
       code: 'CROSS_SHOP_ACCESS_DENIED',
       error: 'Access denied: Product belongs to another shop.',
+    };
+  }
+
+  // Anti-fraud: Shopkeepers cannot archive or restore (hide/unhide) products.
+  if (actor.role !== 'owner') {
+    await writeAuditLog({
+      shopId: existing.shopId,
+      userId: actor.id,
+      userRole: actor.role,
+      action: 'SHOPKEEPER_FORBIDDEN_ARCHIVE_ATTEMPT',
+      actionResult: 'denied',
+      entityType: 'product',
+      entityId: id,
+      newValues: { targetStatus },
+      ipAddress,
+    }).catch(() => {});
+    await triggerShopkeeperProductChangeNotificationSafe({
+      shopId: existing.shopId,
+      productId: id,
+      productName: existing.name,
+      sku: existing.sku,
+      actorUserId: actor.id,
+      eventKind: 'BLOCKED_ARCHIVE',
+      summary: `Attempted to set product status to "${targetStatus}".`,
+    });
+    return {
+      ok: false as const,
+      status: 403,
+      code: 'OWNER_ONLY_ARCHIVE',
+      error: 'Only the Owner can archive or restore products.',
     };
   }
 
@@ -1411,6 +1559,18 @@ export async function removeProductImage(
 
   if (previousKey) {
     await deleteAssetIfUnreferenced(previousKey);
+  }
+
+  if (actor.role === 'seller' && previousKey) {
+    await triggerShopkeeperProductChangeNotificationSafe({
+      shopId: existing.shopId,
+      productId: id,
+      productName: existing.name,
+      sku: existing.sku,
+      actorUserId: actor.id,
+      eventKind: 'IMAGE_REMOVED',
+      summary: 'Removed the product image.',
+    });
   }
 
   return { ok: true as const, product: updated };

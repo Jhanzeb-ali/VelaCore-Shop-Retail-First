@@ -2,12 +2,17 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Archive, Edit2, Plus, RotateCcw, Search, X } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import { useAuth } from '../context/AuthContext.tsx';
+import { useShopScope } from '../context/ShopScopeContext.tsx';
 import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
+import { OwnerShopTabs, ShopBadge } from '../components/ShopBadge.tsx';
 import { OwnerPasswordConfirmModal } from '../components/OwnerPasswordConfirmModal.tsx';
 import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface CategoryRow {
   id: number;
+  shopId?: number;
+  shopCode?: string | null;
+  shopName?: string | null;
   name: string;
   slug: string;
   description: string | null;
@@ -20,6 +25,8 @@ interface CategoryRow {
 export const CategoriesPage: React.FC = () => {
   const { user } = useAuth();
   const isOwner = user?.role === 'owner';
+  const { isAllShopsMode } = useShopScope();
+  const showShopCol = isOwner && isAllShopsMode;
   const { overrideShopId, setOverrideShopId, shopHeaders, needsSelection } = useTargetWriteShop();
 
   const [categories, setCategories] = useState<CategoryRow[]>([]);
@@ -154,6 +161,8 @@ export const CategoriesPage: React.FC = () => {
     }
   };
 
+  const colCount = 5 + (showShopCol ? 1 : 0);
+
   return (
     <div className="space-y-4">
       <TargetShopBanner
@@ -161,6 +170,7 @@ export const CategoriesPage: React.FC = () => {
         overrideShopId={overrideShopId}
         setOverrideShopId={setOverrideShopId}
       />
+      <OwnerShopTabs label="Categories by Shop" />
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
       <form
@@ -249,6 +259,7 @@ export const CategoriesPage: React.FC = () => {
               <thead className="bg-slate-50 text-xs font-medium text-slate-500 border-b border-slate-200">
                 <tr>
                   <th className="px-5 py-3">Name</th>
+                  {showShopCol && <th className="px-4 py-3">Shop</th>}
                   <th className="px-4 py-3">Description</th>
                   <th className="px-4 py-3 text-right">Products</th>
                   <th className="px-4 py-3">Status</th>
@@ -257,10 +268,10 @@ export const CategoriesPage: React.FC = () => {
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {loading ? (
-                  <TableRowsSkeleton columns={5} rows={5} />
+                  <TableRowsSkeleton columns={colCount} rows={5} />
                 ) : categories.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="px-5 py-8 text-center text-slate-500">
+                    <td colSpan={colCount} className="px-5 py-8 text-center text-slate-500">
                       No categories found.
                     </td>
                   </tr>
@@ -268,6 +279,11 @@ export const CategoriesPage: React.FC = () => {
                   categories.map((c) => (
                     <tr key={c.id} className="hover:bg-slate-50">
                       <td className="px-5 py-3 font-medium text-slate-900">{c.name}</td>
+                      {showShopCol && (
+                        <td className="px-4 py-3">
+                          <ShopBadge shopId={c.shopId} shopCode={c.shopCode} shopName={c.shopName} compact />
+                        </td>
+                      )}
                       <td className="px-4 py-3 text-xs text-slate-500 max-w-xs truncate">
                         {c.description || '—'}
                       </td>

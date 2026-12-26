@@ -1,19 +1,24 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, CheckCircle2, SlidersHorizontal } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, ShieldCheck, SlidersHorizontal } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatPKR } from '../lib/format.ts';
 import { useAuth } from '../context/AuthContext.tsx';
+import { useShopScope } from '../context/ShopScopeContext.tsx';
 import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
+import { formatShopLabel } from '../components/ShopBadge.tsx';
 import { SettingsPanelSkeleton } from '../components/Loaders.tsx';
 import type { InventoryAdjustmentType } from '../shared/catalog.ts';
 
 interface ProductInventoryOption {
   id: number;
+  shopId?: number;
+  shopCode?: string | null;
+  shopName?: string | null;
   name: string;
   sku: string;
   unit: string;
   quantityOnHand: number;
-  weightedAverageCostPaisa: number;
+  weightedAverageCostPaisa?: number;
 }
 
 interface ProductBatchOption {
@@ -31,6 +36,7 @@ export const StockAdjustmentPage: React.FC<{
 }> = ({ onNavigate, initialProductId }) => {
   const { user } = useAuth();
   const isOwner = user?.role === 'owner';
+  const { isAllShopsMode } = useShopScope();
   const base = isOwner ? '/owner' : '/seller';
   const { overrideShopId, setOverrideShopId, shopHeaders, needsSelection, effectiveShopId } =
     useTargetWriteShop();
@@ -45,8 +51,9 @@ export const StockAdjustmentPage: React.FC<{
   const [selectedId, setSelectedId] = useState<string>(
     initialProductId ? String(initialProductId) : ''
   );
-  const [adjustmentType, setAdjustmentType] =
-    useState<InventoryAdjustmentType>('manual_decrease');
+  const [adjustmentType, setAdjustmentType] = useState<InventoryAdjustmentType>(
+    isOwner ? 'manual_decrease' : 'manual_increase'
+  );
   const [quantity, setQuantity] = useState('1');
   const [countedQuantity, setCountedQuantity] = useState('0');
   const [unitCostPkr, setUnitCostPkr] = useState('');
@@ -200,7 +207,7 @@ export const StockAdjustmentPage: React.FC<{
         payload.adjustmentType = adjustmentType;
         payload.quantity = parseInt(quantity, 10);
         if (adjustmentType === 'manual_increase') {
-          if (unitCostPkr.trim() !== '') payload.unitCostPkr = unitCostPkr.trim();
+          if (isOwner && unitCostPkr.trim() !== '') payload.unitCostPkr = unitCostPkr.trim();
           if (batchNumber.trim()) payload.batchNumber = batchNumber.trim();
           if (manufacturingDate) payload.manufacturingDate = manufacturingDate;
           if (expiryDate) payload.expiryDate = expiryDate;
@@ -274,13 +281,27 @@ export const StockAdjustmentPage: React.FC<{
       >
         <div>
           <h2 className="font-display text-base font-semibold text-slate-900">
-            Stock Adjustment & Damaged / Expired Removal
+            {isOwner
+              ? 'Stock Adjustment & Damaged / Expired Removal'
+              : 'Add Stock & Report Damaged / Expired Items'}
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
             Every adjustment creates a permanent, audited movement in the inventory ledger. Negative
             stock is strictly blocked.
           </p>
         </div>
+
+        {!isOwner && (
+          <div className="rounded-lg border border-blue-200 bg-blue-50/70 px-3.5 py-2.5 text-xs text-blue-900 flex items-start gap-2">
+            <ShieldCheck className="h-4 w-4 text-blue-700 shrink-0 mt-0.5" />
+            <span>
+              <strong>Branch Anti-Fraud Controls:</strong> Unexplained manual stock decreases, lost
+              stock write-offs, and unit cost changes are restricted to the Owner. Every stock
+              adjustment you submit permanently records your name and sends an instant alert to the
+              Owner.
+            </span>
+          </div>
+        )}
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
@@ -309,6 +330,9 @@ export const StockAdjustmentPage: React.FC<{
             >
               {filteredProducts.map((p) => (
                 <option key={p.id} value={p.id}>
+                  {isOwner && isAllShopsMode && (p.shopCode || p.shopName)
+                    ? `[${formatShopLabel(p)}] `
+                    : ''}
                   {p.name} ({p.sku}) — {p.quantityOnHand} {p.unit}
                 </option>
               ))}
@@ -317,19 +341,23 @@ export const StockAdjustmentPage: React.FC<{
         </div>
 
         {selectedProduct && (
-          <div className="grid grid-cols-3 gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
+          <div
+            className={`grid ${isOwner ? 'grid-cols-3' : 'grid-cols-2'} gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs`}
+          >
             <div>
               <div className="text-slate-500">Current System Stock</div>
               <div className="font-mono text-sm font-semibold text-slate-900 mt-0.5">
                 {selectedProduct.quantityOnHand} {selectedProduct.unit}
               </div>
             </div>
-            <div>
-              <div className="text-slate-500">Weighted Avg Cost</div>
-              <div className="font-mono text-sm font-semibold text-slate-900 mt-0.5">
-                {formatPKR(selectedProduct.weightedAverageCostPaisa)}
+            {isOwner && (
+              <div>
+                <div className="text-slate-500">Weighted Avg Cost</div>
+                <div className="font-mono text-sm font-semibold text-slate-900 mt-0.5">
+                  {formatPKR(selectedProduct.weightedAverageCostPaisa ?? 0)}
+                </div>
               </div>
-            </div>
+            )}
             <div>
               <div className="text-slate-500">Projected Stock After</div>
               <div
@@ -354,11 +382,11 @@ export const StockAdjustmentPage: React.FC<{
               onChange={(e) => setAdjustmentType(e.target.value as InventoryAdjustmentType)}
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
             >
-              <option value="manual_decrease">Manual Stock Decrease (-)</option>
               <option value="manual_increase">Manual Stock Increase (+)</option>
+              {isOwner && <option value="manual_decrease">Manual Stock Decrease (-)</option>}
               <option value="damaged">Damaged Stock (-)</option>
               <option value="expired">Expired Stock (-)</option>
-              <option value="lost">Lost / Missing Stock (-)</option>
+              {isOwner && <option value="lost">Lost / Missing Stock (-)</option>}
               <option value="stock_correction">Physical Stock Count Correction</option>
             </select>
           </div>
@@ -397,25 +425,27 @@ export const StockAdjustmentPage: React.FC<{
         </div>
 
         {adjustmentType === 'manual_increase' ? (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Unit Cost Override (PKR)
-              </label>
-              <input
-                type="number"
-                min={0}
-                step="0.01"
-                value={unitCostPkr}
-                onChange={(e) => setUnitCostPkr(e.target.value)}
-                placeholder={
-                  selectedProduct
-                    ? (selectedProduct.weightedAverageCostPaisa / 100).toFixed(2)
-                    : '0.00'
-                }
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
-              />
-            </div>
+          <div className={`grid grid-cols-1 sm:grid-cols-2 ${isOwner ? 'lg:grid-cols-4' : 'lg:grid-cols-3'} gap-3`}>
+            {isOwner && (
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Unit Cost Override (PKR)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="0.01"
+                  value={unitCostPkr}
+                  onChange={(e) => setUnitCostPkr(e.target.value)}
+                  placeholder={
+                    selectedProduct
+                      ? ((selectedProduct.weightedAverageCostPaisa ?? 0) / 100).toFixed(2)
+                      : '0.00'
+                  }
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
+                />
+              </div>
+            )}
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
                 Batch # (Optional)

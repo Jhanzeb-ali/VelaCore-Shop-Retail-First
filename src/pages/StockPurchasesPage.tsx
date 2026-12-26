@@ -9,11 +9,16 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import { useAuth } from '../context/AuthContext.tsx';
+import { useShopScope } from '../context/ShopScopeContext.tsx';
 import { formatDateKarachi, formatPKR } from '../lib/format.ts';
+import { OwnerShopTabs, ShopBadge } from '../components/ShopBadge.tsx';
 import { MobileCardsSkeleton, TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface PurchaseRow {
   id: number;
+  shopId?: number;
+  shopCode?: string | null;
+  shopName?: string | null;
   purchaseNumber: string;
   supplierId: number | null;
   supplierName: string | null;
@@ -58,6 +63,8 @@ export const StockPurchasesPage: React.FC<{ onNavigate: (path: string) => void }
 }) => {
   const { user } = useAuth();
   const isOwner = user?.role === 'owner';
+  const { isAllShopsMode } = useShopScope();
+  const showShopCol = isOwner && isAllShopsMode;
   const base = isOwner ? '/owner' : '/seller';
 
   const [purchases, setPurchases] = useState<PurchaseRow[]>([]);
@@ -117,8 +124,11 @@ export const StockPurchasesPage: React.FC<{ onNavigate: (path: string) => void }
     setPage(1);
   };
 
+  const colCount = 9 + (showShopCol ? 1 : 0);
+
   return (
     <div className="space-y-4">
+      <OwnerShopTabs label="Purchases by Shop" />
       {/* Top Action Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -260,6 +270,7 @@ export const StockPurchasesPage: React.FC<{ onNavigate: (path: string) => void }
             <thead className="bg-slate-50 text-xs font-medium text-slate-500 border-b border-slate-200">
               <tr>
                 <th className="px-5 py-3">Purchase #</th>
+                {showShopCol && <th className="px-4 py-3">Shop</th>}
                 <th className="px-4 py-3">Date</th>
                 <th className="px-4 py-3">Supplier</th>
                 <th className="px-4 py-3">Items</th>
@@ -272,10 +283,10 @@ export const StockPurchasesPage: React.FC<{ onNavigate: (path: string) => void }
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
-                <TableRowsSkeleton columns={9} rows={6} />
+                <TableRowsSkeleton columns={colCount} rows={6} />
               ) : purchases.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="px-5 py-10 text-center text-slate-500">
+                  <td colSpan={colCount} className="px-5 py-10 text-center text-slate-500">
                     <div className="flex flex-col items-center gap-2">
                       <ShoppingBag className="h-6 w-6 text-slate-300" />
                       <span>No stock purchases match your filters.</span>
@@ -301,6 +312,11 @@ export const StockPurchasesPage: React.FC<{ onNavigate: (path: string) => void }
                           </div>
                         )}
                       </td>
+                      {showShopCol && (
+                        <td className="px-4 py-3">
+                          <ShopBadge shopId={p.shopId} shopCode={p.shopCode} shopName={p.shopName} compact />
+                        </td>
+                      )}
                       <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap">
                         {formatDateKarachi(p.purchaseDate)}
                       </td>
@@ -399,13 +415,18 @@ export const StockPurchasesPage: React.FC<{ onNavigate: (path: string) => void }
               <div key={p.id} className="p-4 space-y-2">
                 <div className="flex items-start justify-between gap-2">
                   <div>
-                    <button
-                      type="button"
-                      onClick={() => onNavigate(`${base}/purchases/${p.id}`)}
-                      className="font-mono text-xs font-semibold text-blue-700"
-                    >
-                      {p.purchaseNumber}
-                    </button>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => onNavigate(`${base}/purchases/${p.id}`)}
+                        className="font-mono text-xs font-semibold text-blue-700"
+                      >
+                        {p.purchaseNumber}
+                      </button>
+                      {showShopCol && (
+                        <ShopBadge shopId={p.shopId} shopCode={p.shopCode} shopName={p.shopName} compact />
+                      )}
+                    </div>
                     <div className="text-sm font-medium text-slate-900">
                       {p.supplierName || 'No Supplier'}
                     </div>

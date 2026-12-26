@@ -15,12 +15,16 @@ import {
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatDateTimeKarachi, formatPKR, makeIdempotencyKey } from '../lib/format.ts';
 import { useAuth } from '../context/AuthContext.tsx';
+import { useShopScope } from '../context/ShopScopeContext.tsx';
 import { useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
+import { OwnerShopTabs, ShopBadge } from '../components/ShopBadge.tsx';
 import { InlineLoader, TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface BatchRow {
   id: number;
   shopId?: number;
+  shopCode?: string | null;
+  shopName?: string | null;
   batchNumber: string;
   productId: number;
   productName: string;
@@ -106,6 +110,8 @@ function StatusBadge({ status, days }: { status: string; days: number | null }) 
 export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void }> = ({ onNavigate }) => {
   const { user } = useAuth();
   const isOwner = user?.role === 'owner';
+  const { isAllShopsMode } = useShopScope();
+  const showShopCol = isOwner && isAllShopsMode;
   const base = isOwner ? '/owner' : '/seller';
   const { shopHeaders } = useTargetWriteShop();
 
@@ -269,8 +275,11 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
     }
   };
 
+  const colCount = (isOwner ? 9 : 6) + (showShopCol ? 1 : 0);
+
   return (
     <div className="space-y-5">
+      <OwnerShopTabs label="Batches by Shop" />
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <p className="text-xs text-slate-500">
@@ -416,6 +425,7 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
               <tr>
                 <th className="px-5 py-3">Batch #</th>
                 <th className="px-4 py-3">Product</th>
+                {showShopCol && <th className="px-4 py-3">Shop</th>}
                 {isOwner && <th className="px-4 py-3">Supplier / Purchase</th>}
                 <th className="px-4 py-3">Expiry (PKT)</th>
                 <th className="px-4 py-3">Status</th>
@@ -427,10 +437,10 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
-                <TableRowsSkeleton columns={isOwner ? 9 : 6} rows={6} />
+                <TableRowsSkeleton columns={colCount} rows={6} />
               ) : batches.length === 0 ? (
                 <tr>
-                  <td colSpan={isOwner ? 9 : 6} className="px-5 py-10 text-center text-slate-500">
+                  <td colSpan={colCount} className="px-5 py-10 text-center text-slate-500">
                     No stock batches match your current filters.
                   </td>
                 </tr>
@@ -460,6 +470,11 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
                           {b.sku} · {b.categoryName || 'Uncategorized'}
                         </div>
                       </td>
+                      {showShopCol && (
+                        <td className="px-4 py-3">
+                          <ShopBadge shopId={b.shopId} shopCode={b.shopCode} shopName={b.shopName} compact />
+                        </td>
+                      )}
                       {isOwner && (
                         <td className="px-4 py-3 text-xs text-slate-600">
                           <div>{b.supplierName || (b.isLegacy ? 'Legacy Opening Balance' : 'Manual / Direct')}</div>

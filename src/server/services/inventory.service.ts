@@ -27,6 +27,7 @@ import {
 import {
   triggerInventoryAdjustmentNotificationSafe,
   triggerProductStockEvaluationsSafe,
+  triggerShopkeeperProductChangeNotificationSafe,
 } from './notification-triggers.service.ts';
 import { assertShopActiveForWrite, ShopAccessError } from './shop-scope.service.ts';
 
@@ -1298,6 +1299,43 @@ export async function recordInventoryAdjustment(
 
     await assertShopActiveForWrite(tx, locked.product.shopId, actor);
 
+    // Anti-fraud: Shopkeepers cannot perform unexplained manual stock reductions or mark stock as lost.
+    if (
+      actor.role === 'seller' &&
+      (input.adjustmentType === 'manual_decrease' || input.adjustmentType === 'lost')
+    ) {
+      await writeAuditLog({
+        shopId: locked.product.shopId,
+        userId: actor.id,
+        userRole: actor.role,
+        action: 'SHOPKEEPER_FORBIDDEN_STOCK_REDUCTION',
+        actionResult: 'denied',
+        entityType: 'product',
+        entityId: input.productId,
+        newValues: {
+          adjustmentType: input.adjustmentType,
+          quantity: input.quantity ?? null,
+          reason: input.reason.trim(),
+        },
+        ipAddress,
+      }).catch(() => {});
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'OWNER_ONLY_STOCK_REDUCTION',
+        error:
+          'Shopkeepers cannot manually reduce or mark stock as lost. Please contact the Owner for approval.',
+        _blockedReduction: {
+          shopId: locked.product.shopId,
+          productId: input.productId,
+          productName: locked.product.name,
+          sku: locked.product.sku,
+          adjustmentType: input.adjustmentType,
+          quantity: input.quantity ?? null,
+        },
+      };
+    }
+
     const previousQty = locked.balance.quantityOnHand;
     let delta = 0;
 
@@ -1349,7 +1387,8 @@ export async function recordInventoryAdjustment(
     let unitCostSnapshotPaisa = currentWac;
     let nextWacPaisa = locked.balance.weightedAverageCostPaisa;
 
-    if (delta > 0 && input.unitCostPkr !== undefined) {
+    // Anti-fraud: Shopkeepers can never override unitCostPkr or distort Weighted Average Cost.
+    if (actor.role === 'owner' && delta > 0 && input.unitCostPkr !== undefined) {
       unitCostSnapshotPaisa = input.unitCostPkr;
       const addedTotal = Number(BigInt(delta) * BigInt(unitCostSnapshotPaisa));
       nextWacPaisa = calculateWeightedAverageCostPaisa(
@@ -1638,6 +1677,25 @@ export async function recordInventoryAdjustment(
     throw err;
   }
 
+  if (!txRes.ok && '_blockedReduction' in txRes && txRes._blockedReduction) {
+    const br = txRes._blockedReduction;
+    await triggerShopkeeperProductChangeNotificationSafe({
+      shopId: br.shopId,
+      productId: br.productId,
+      productName: br.productName,
+      sku: br.sku,
+      actorUserId: actor.id,
+      eventKind: 'BLOCKED_STOCK_REDUCTION',
+      summary: `Attempted ${br.adjustmentType.replace(/_/g, ' ')} of ${br.quantity ?? '?'} unit(s). Reason: ${input.reason.trim()}`,
+    });
+    return {
+      ok: false as const,
+      status: txRes.status,
+      code: txRes.code,
+      error: txRes.error,
+    };
+  }
+
   if (txRes.ok && !txRes.deduplicated && txRes._productName !== undefined && txRes._sku !== undefined) {
     await triggerInventoryAdjustmentNotificationSafe({
       shopId: txRes._shopId,
@@ -1650,6 +1708,8 @@ export async function recordInventoryAdjustment(
       totalCostPaisa: txRes.movement.totalCostPaisa,
       reason: input.reason.trim(),
       batchNumber: txRes.movement.batchNumberSnapshot,
+      actorRole: actor.role,
+      actorUserId: actor.id,
     });
     return {
       ok: true as const,

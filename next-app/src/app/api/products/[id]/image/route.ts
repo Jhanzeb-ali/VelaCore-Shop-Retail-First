@@ -1,5 +1,5 @@
 import type { NextRequest } from 'next/server';
-import { removeProductImage } from '@velacore/server/services/product.service.ts';
+import { removeProductImage, sanitizeProductForRole } from '@velacore/server/services/product.service.ts';
 import {
   apiError,
   authenticateRequest,
@@ -44,7 +44,12 @@ export async function DELETE(
       return apiError(result.status, result.code, result.error);
     }
 
-    return jsonOk({ success: true, product: result.product });
+    const product =
+      auth.auth.user.role === 'owner'
+        ? result.product
+        : sanitizeProductForRole(result.product, auth.auth.user.role);
+
+    return jsonOk({ success: true, product });
   } catch (error) {
     return handleApiError('Next.js DELETE /api/products/[id]/image error:', error, {
       fallbackMessage: 'Failed to remove product image',

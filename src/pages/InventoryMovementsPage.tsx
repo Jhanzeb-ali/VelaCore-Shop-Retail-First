@@ -4,10 +4,15 @@ import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import { formatMovementTypeLabel } from '../shared/catalog.ts';
 import { useAuth } from '../context/AuthContext.tsx';
+import { useShopScope } from '../context/ShopScopeContext.tsx';
+import { OwnerShopTabs, ShopBadge } from '../components/ShopBadge.tsx';
 import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface MovementRow {
   id: number;
+  shopId?: number;
+  shopCode?: string | null;
+  shopName?: string | null;
   productId: number;
   productName: string;
   sku: string;
@@ -29,6 +34,8 @@ export const InventoryMovementsPage: React.FC<{ onNavigate: (path: string) => vo
 }) => {
   const { user } = useAuth();
   const isOwner = user?.role === 'owner';
+  const { isAllShopsMode } = useShopScope();
+  const showShopCol = isOwner && isAllShopsMode;
   const base = isOwner ? '/owner' : '/seller';
 
   const [movements, setMovements] = useState<MovementRow[]>([]);
@@ -70,8 +77,11 @@ export const InventoryMovementsPage: React.FC<{ onNavigate: (path: string) => vo
     return () => clearTimeout(timer);
   }, [loadMovements]);
 
+  const colCount = (isOwner ? 9 : 7) + (showShopCol ? 1 : 0);
+
   return (
     <div className="space-y-4">
+      <OwnerShopTabs label="Movements by Shop" />
       <div className="flex flex-wrap items-center justify-between gap-3">
         <button
           type="button"
@@ -161,6 +171,7 @@ export const InventoryMovementsPage: React.FC<{ onNavigate: (path: string) => vo
               <tr>
                 <th className="px-5 py-3">Date (PKT)</th>
                 <th className="px-4 py-3">Product</th>
+                {showShopCol && <th className="px-4 py-3">Shop</th>}
                 <th className="px-4 py-3">Type</th>
                 <th className="px-4 py-3 text-right">Change</th>
                 <th className="px-4 py-3 text-right">Before → After</th>
@@ -172,10 +183,10 @@ export const InventoryMovementsPage: React.FC<{ onNavigate: (path: string) => vo
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
-                <TableRowsSkeleton columns={isOwner ? 9 : 7} rows={6} />
+                <TableRowsSkeleton columns={colCount} rows={6} />
               ) : movements.length === 0 ? (
                 <tr>
-                  <td colSpan={isOwner ? 9 : 7} className="px-5 py-8 text-center text-slate-500">
+                  <td colSpan={colCount} className="px-5 py-8 text-center text-slate-500">
                     No inventory movements match the current filters.
                   </td>
                 </tr>
@@ -195,6 +206,11 @@ export const InventoryMovementsPage: React.FC<{ onNavigate: (path: string) => vo
                       </button>
                       <div className="text-xs font-mono text-slate-400">{m.sku}</div>
                     </td>
+                    {showShopCol && (
+                      <td className="px-4 py-3">
+                        <ShopBadge shopId={m.shopId} shopCode={m.shopCode} shopName={m.shopName} compact />
+                      </td>
+                    )}
                     <td className="px-4 py-3 text-xs text-slate-700 whitespace-nowrap">
                       {formatMovementTypeLabel(m.movementType)}
                     </td>

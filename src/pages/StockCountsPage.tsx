@@ -9,11 +9,16 @@ import {
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi, makeIdempotencyKey } from '../lib/format.ts';
 import { useAuth } from '../context/AuthContext.tsx';
+import { useShopScope } from '../context/ShopScopeContext.tsx';
 import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
+import { OwnerShopTabs, ShopBadge } from '../components/ShopBadge.tsx';
 import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface StockCountRow {
   id: number;
+  shopId?: number;
+  shopCode?: string | null;
+  shopName?: string | null;
   countNumber: string;
   status: 'in_progress' | 'completed' | 'cancelled';
   scopeType: 'full' | 'category' | 'custom';
@@ -46,6 +51,8 @@ interface ProductOption {
 export const StockCountsPage: React.FC<{ onNavigate: (path: string) => void }> = ({ onNavigate }) => {
   const { user } = useAuth();
   const isOwner = user?.role === 'owner';
+  const { isAllShopsMode } = useShopScope();
+  const showShopCol = isOwner && isAllShopsMode;
   const base = isOwner ? '/owner' : '/seller';
   const { overrideShopId, setOverrideShopId, shopHeaders, needsSelection } = useTargetWriteShop();
 
@@ -152,6 +159,8 @@ export const StockCountsPage: React.FC<{ onNavigate: (path: string) => void }> =
     return p.name.toLowerCase().includes(q) || p.sku.toLowerCase().includes(q);
   });
 
+  const colCount = 8 + (showShopCol ? 1 : 0);
+
   return (
     <div className="space-y-5">
       <TargetShopBanner
@@ -159,6 +168,7 @@ export const StockCountsPage: React.FC<{ onNavigate: (path: string) => void }> =
         overrideShopId={overrideShopId}
         setOverrideShopId={setOverrideShopId}
       />
+      <OwnerShopTabs label="Stock Counts by Shop" />
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
           {(
@@ -217,6 +227,7 @@ export const StockCountsPage: React.FC<{ onNavigate: (path: string) => void }> =
             <thead className="bg-slate-50 text-xs font-medium text-slate-500 border-b border-slate-200">
               <tr>
                 <th className="px-5 py-3">Count #</th>
+                {showShopCol && <th className="px-4 py-3">Shop</th>}
                 <th className="px-4 py-3">Scope</th>
                 <th className="px-4 py-3">Status</th>
                 <th className="px-4 py-3">Progress</th>
@@ -228,10 +239,10 @@ export const StockCountsPage: React.FC<{ onNavigate: (path: string) => void }> =
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
-                <TableRowsSkeleton columns={8} rows={5} />
+                <TableRowsSkeleton columns={colCount} rows={5} />
               ) : counts.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="px-5 py-10 text-center text-slate-500">
+                  <td colSpan={colCount} className="px-5 py-10 text-center text-slate-500">
                     No physical stock count sessions found. Click &quot;Start Physical Stock Count&quot; to begin an audit.
                   </td>
                 </tr>
@@ -245,6 +256,11 @@ export const StockCountsPage: React.FC<{ onNavigate: (path: string) => void }> =
                     <td className="px-5 py-3 font-mono text-xs font-semibold text-blue-700">
                       {sc.countNumber}
                     </td>
+                    {showShopCol && (
+                      <td className="px-4 py-3">
+                        <ShopBadge shopId={sc.shopId} shopCode={sc.shopCode} shopName={sc.shopName} compact />
+                      </td>
+                    )}
                     <td className="px-4 py-3 text-xs text-slate-700 capitalize">
                       {sc.scopeType === 'category' && sc.categoryName
                         ? `Category: ${sc.categoryName}`

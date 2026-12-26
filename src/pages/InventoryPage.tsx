@@ -12,16 +12,23 @@ import {
   Search,
   ShoppingBag,
   SlidersHorizontal,
+  Store,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import { formatMovementTypeLabel } from '../shared/catalog.ts';
 import { useAuth } from '../context/AuthContext.tsx';
+import { useShopScope } from '../context/ShopScopeContext.tsx';
 import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
+import { OwnerShopTabs, ShopBadge, groupRowsByShop } from '../components/ShopBadge.tsx';
+import { AddStockModal, type AddStockTarget } from '../components/AddStockModal.tsx';
 import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface InventoryRow {
   id: number;
+  shopId?: number;
+  shopCode?: string | null;
+  shopName?: string | null;
   sku: string;
   barcode: string | null;
   name: string;
@@ -55,6 +62,9 @@ interface SummaryData {
   };
   attentionProducts: Array<{
     id: number;
+    shopId?: number;
+    shopCode?: string | null;
+    shopName?: string | null;
     name: string;
     sku: string;
     unit: string;
@@ -65,6 +75,9 @@ interface SummaryData {
   }>;
   recentMovements: Array<{
     id: number;
+    shopId?: number;
+    shopCode?: string | null;
+    shopName?: string | null;
     productId: number;
     productName: string;
     sku: string;
@@ -78,6 +91,9 @@ interface SummaryData {
   }>;
   recentPurchases?: Array<{
     id: number;
+    shopId?: number;
+    shopCode?: string | null;
+    shopName?: string | null;
     purchaseNumber: string;
     supplierName: string | null;
     purchaseDate: string;
@@ -98,6 +114,8 @@ export const InventoryPage: React.FC<{
 }> = ({ onNavigate, initialStockFilter = 'all' }) => {
   const { user } = useAuth();
   const isOwner = user?.role === 'owner';
+  const { isAllShopsMode, setSelectedShopId } = useShopScope();
+  const showShopGrouping = isOwner && isAllShopsMode;
   const base = isOwner ? '/owner' : '/seller';
   const { overrideShopId, setOverrideShopId, shopHeaders, needsSelection } = useTargetWriteShop();
 
@@ -128,6 +146,9 @@ export const InventoryPage: React.FC<{
   const [openingNotes, setOpeningNotes] = useState('');
   const [submittingOpening, setSubmittingOpening] = useState(false);
 
+  // Quick Add Stock Modal
+  const [addStockTarget, setAddStockTarget] = useState<AddStockTarget | null>(null);
+
   const loadCategories = useCallback(async () => {
     try {
       const res = await apiFetch<{ categories: CategoryOption[] }>('/api/categories?status=active');
@@ -143,7 +164,7 @@ export const InventoryPage: React.FC<{
     try {
       const qs = new URLSearchParams({
         page: String(page),
-        pageSize: activeTab === 'opening' ? '50' : '20',
+        pageSize: activeTab === 'opening' ? '50' : showShopGrouping ? '40' : '20',
         stock: activeTab === 'opening' ? 'all' : stockFilter,
         openingStatus: activeTab === 'opening' ? 'pending' : 'all',
       });
@@ -165,7 +186,7 @@ export const InventoryPage: React.FC<{
     } finally {
       setLoading(false);
     }
-  }, [activeTab, categoryId, page, search, stockFilter]);
+  }, [activeTab, categoryId, page, search, showShopGrouping, stockFilter]);
 
   useEffect(() => {
     loadCategories();
@@ -233,6 +254,111 @@ export const InventoryPage: React.FC<{
 
   const sum = summaryData?.summary;
 
+  const colCount = (isOwner ? 9 : 7) + (showShopGrouping ? 1 : 0);
+  const groupedItems = showShopGrouping && activeTab === 'balances' ? groupRowsByShop(items) : null;
+
+  const renderInventoryRow = (p: InventoryRow) => (
+    <tr key={p.id} className="hover:bg-slate-50">
+      <td className="px-5 py-3">
+        <button
+          type="button"
+          onClick={() => onNavigate(`${base}/products/${p.id}`)}
+          className="font-medium text-slate-900 hover:text-blue-700 text-left"
+        >
+          {p.name}
+        </button>
+        {p.brand && <div className="text-xs text-slate-400">{p.brand}</div>}
+      </td>
+      {showShopGrouping && (
+        <td className="px-4 py-3">
+          <ShopBadge shopId={p.shopId} shopCode={p.shopCode} shopName={p.shopName} compact />
+        </td>
+      )}
+      <td className="px-4 py-3 font-mono text-xs text-slate-500">{p.sku}</td>
+      <td className="px-4 py-3 text-xs text-slate-600">{p.categoryName || 'Uncategorized'}</td>
+      <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-900">
+        <div className="font-semibold">
+          {p.saleableQty ?? p.quantityOnHand}{' '}
+          <span className="text-xs font-normal text-slate-500">{p.unit}</span>
+        </div>
+        {((p.expiredOnHandQty || 0) > 0 || (p.quarantinedQty || 0) > 0) && (
+          <div className="text-[11px] text-rose-700">
+            On hand: {p.quantityOnHand} (Exp {p.expiredOnHandQty || 0} / Quar{' '}
+            {p.quarantinedQty || 0})
+          </div>
+        )}
+        {p.nearestExpiryDate && (
+          <div className="text-[11px] text-slate-400">
+            Exp: {formatDateKarachi(p.nearestExpiryDate)}
+          </div>
+        )}
+      </td>
+      <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-500">
+        {p.minStockLevel}
+      </td>
+      <td className="px-4 py-3 text-xs font-medium">
+        {p.stockStatus === 'out' ? (
+          <span className="text-rose-700">Out of Stock</span>
+        ) : p.stockStatus === 'low' ? (
+          <span className="text-amber-700">Low Stock</span>
+        ) : (
+          <span className="text-emerald-700">In Stock</span>
+        )}
+      </td>
+      {isOwner && (
+        <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-700">
+          {formatPKR(p.weightedAverageCostPaisa ?? 0)}
+        </td>
+      )}
+      {isOwner && (
+        <td className="px-4 py-3 text-right font-mono font-medium tabular-nums text-slate-900">
+          {formatPKR(p.inventoryValuePaisa ?? 0)}
+        </td>
+      )}
+      <td className="px-5 py-3 text-right whitespace-nowrap">
+        <div className="inline-flex items-center gap-1.5">
+          {!p.openingStockInitialized && p.quantityOnHand === 0 && (
+            <button
+              type="button"
+              onClick={() => openOpeningModal(p)}
+              className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-100"
+            >
+              <PackagePlus className="h-3 w-3" />
+              Set Opening
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() =>
+              setAddStockTarget({
+                id: p.id,
+                name: p.name,
+                sku: p.sku,
+                unit: p.unit,
+                currentQty: p.quantityOnHand,
+                shopId: p.shopId,
+                shopCode: p.shopCode,
+                shopName: p.shopName,
+              })
+            }
+            className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-medium text-emerald-800 hover:bg-emerald-100"
+          >
+            <PackagePlus className="h-3 w-3" />
+            Add Stock
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate(`${base}/inventory/adjust?productId=${p.id}`)}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+          >
+            <SlidersHorizontal className="h-3 w-3" />
+            Adjust
+          </button>
+        </div>
+      </td>
+    </tr>
+  );
+
   return (
     <div className="space-y-6">
       <TargetShopBanner
@@ -240,6 +366,7 @@ export const InventoryPage: React.FC<{
         overrideShopId={overrideShopId}
         setOverrideShopId={setOverrideShopId}
       />
+      <OwnerShopTabs label="Inventory by Shop" />
       {/* Top Action Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
@@ -462,6 +589,7 @@ export const InventoryPage: React.FC<{
                 <thead className="bg-slate-50 text-xs font-medium text-slate-500 border-b border-slate-200">
                   <tr>
                     <th className="px-5 py-3">Product</th>
+                    {showShopGrouping && <th className="px-4 py-3">Shop</th>}
                     <th className="px-4 py-3">SKU</th>
                     <th className="px-4 py-3">Category</th>
                     <th className="px-4 py-3 text-right">On Hand</th>
@@ -474,95 +602,47 @@ export const InventoryPage: React.FC<{
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {loading ? (
-                    <TableRowsSkeleton columns={isOwner ? 9 : 7} rows={6} />
+                    <TableRowsSkeleton columns={colCount} rows={6} />
                   ) : items.length === 0 ? (
                     <tr>
-                      <td colSpan={isOwner ? 9 : 7} className="px-5 py-10 text-center text-slate-500">
+                      <td colSpan={colCount} className="px-5 py-10 text-center text-slate-500">
                         {activeTab === 'opening'
                           ? 'All active products already have opening stock initialized.'
                           : 'No inventory records match your current filters.'}
                       </td>
                     </tr>
-                  ) : (
-                    items.map((p) => (
-                      <tr key={p.id} className="hover:bg-slate-50">
-                        <td className="px-5 py-3">
-                          <button
-                            type="button"
-                            onClick={() => onNavigate(`${base}/products/${p.id}`)}
-                            className="font-medium text-slate-900 hover:text-blue-700 text-left"
-                          >
-                            {p.name}
-                          </button>
-                          {p.brand && <div className="text-xs text-slate-400">{p.brand}</div>}
-                        </td>
-                        <td className="px-4 py-3 font-mono text-xs text-slate-500">{p.sku}</td>
-                        <td className="px-4 py-3 text-xs text-slate-600">
-                          {p.categoryName || 'Uncategorized'}
-                        </td>
-                        <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-900">
-                          <div className="font-semibold">
-                            {p.saleableQty ?? p.quantityOnHand}{' '}
-                            <span className="text-xs font-normal text-slate-500">{p.unit}</span>
-                          </div>
-                          {((p.expiredOnHandQty || 0) > 0 || (p.quarantinedQty || 0) > 0) && (
-                            <div className="text-[11px] text-rose-700">
-                              On hand: {p.quantityOnHand} (Exp {p.expiredOnHandQty || 0} / Quar{' '}
-                              {p.quarantinedQty || 0})
+                  ) : groupedItems ? (
+                    groupedItems.map((group) => (
+                      <React.Fragment key={group.key}>
+                        <tr className="bg-blue-50/75 border-y border-blue-200/80">
+                          <td colSpan={colCount} className="px-5 py-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <Store className="h-4 w-4 text-blue-700 shrink-0" />
+                                <span className="text-xs font-semibold text-blue-950">
+                                  {group.label}
+                                </span>
+                                <span className="text-[11px] font-mono text-blue-700 bg-white border border-blue-200 rounded px-1.5 py-0.5">
+                                  {group.items.length} item{group.items.length === 1 ? '' : 's'}
+                                </span>
+                              </div>
+                              {group.shopId !== null && (
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedShopId(group.shopId!)}
+                                  className="text-[11px] font-semibold text-blue-700 hover:text-blue-900 hover:underline whitespace-nowrap"
+                                >
+                                  Open only this shop →
+                                </button>
+                              )}
                             </div>
-                          )}
-                          {p.nearestExpiryDate && (
-                            <div className="text-[11px] text-slate-400">
-                              Exp: {formatDateKarachi(p.nearestExpiryDate)}
-                            </div>
-                          )}
-                        </td>
-                        <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-500">
-                          {p.minStockLevel}
-                        </td>
-                        <td className="px-4 py-3 text-xs font-medium">
-                          {p.stockStatus === 'out' ? (
-                            <span className="text-rose-700">Out of Stock</span>
-                          ) : p.stockStatus === 'low' ? (
-                            <span className="text-amber-700">Low Stock</span>
-                          ) : (
-                            <span className="text-emerald-700">In Stock</span>
-                          )}
-                        </td>
-                        {isOwner && (
-                          <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-700">
-                            {formatPKR(p.weightedAverageCostPaisa ?? 0)}
                           </td>
-                        )}
-                        {isOwner && (
-                          <td className="px-4 py-3 text-right font-mono font-medium tabular-nums text-slate-900">
-                            {formatPKR(p.inventoryValuePaisa ?? 0)}
-                          </td>
-                        )}
-                        <td className="px-5 py-3 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1.5">
-                            {!p.openingStockInitialized && p.quantityOnHand === 0 && (
-                              <button
-                                type="button"
-                                onClick={() => openOpeningModal(p)}
-                                className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-100"
-                              >
-                                <PackagePlus className="h-3 w-3" />
-                                Set Opening
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => onNavigate(`${base}/inventory/adjust?productId=${p.id}`)}
-                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                            >
-                              <SlidersHorizontal className="h-3 w-3" />
-                              Adjust
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
+                        </tr>
+                        {group.items.map((p) => renderInventoryRow(p))}
+                      </React.Fragment>
                     ))
+                  ) : (
+                    items.map((p) => renderInventoryRow(p))
                   )}
                 </tbody>
               </table>
@@ -626,13 +706,18 @@ export const InventoryPage: React.FC<{
                     className="px-5 py-3 flex items-center justify-between gap-3 text-xs hover:bg-slate-50"
                   >
                     <div>
-                      <button
-                        type="button"
-                        onClick={() => onNavigate(`${base}/products/${ap.id}`)}
-                        className="font-medium text-slate-900 hover:text-blue-700"
-                      >
-                        {ap.name}
-                      </button>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => onNavigate(`${base}/products/${ap.id}`)}
+                          className="font-medium text-slate-900 hover:text-blue-700"
+                        >
+                          {ap.name}
+                        </button>
+                        {showShopGrouping && (
+                          <ShopBadge shopId={ap.shopId} shopCode={ap.shopCode} shopName={ap.shopName} compact />
+                        )}
+                      </div>
                       <div className="text-slate-500 font-mono">
                         {ap.sku} · {ap.categoryName || 'Uncategorized'}
                       </div>
@@ -681,7 +766,12 @@ export const InventoryPage: React.FC<{
                   summaryData?.recentMovements.map((m) => (
                     <div key={m.id} className="px-5 py-2.5 flex items-center justify-between text-xs">
                       <div className="min-w-0 pr-3">
-                        <div className="font-medium text-slate-900 truncate">{m.productName}</div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-medium text-slate-900 truncate">{m.productName}</span>
+                          {showShopGrouping && (
+                            <ShopBadge shopId={m.shopId} shopCode={m.shopCode} shopName={m.shopName} compact />
+                          )}
+                        </div>
                         <div className="text-slate-500 truncate">
                           {formatMovementTypeLabel(m.movementType)} ·{' '}
                           {formatDateTimeKarachi(m.createdAt)}
@@ -737,8 +827,13 @@ export const InventoryPage: React.FC<{
                         className="w-full text-left px-5 py-2.5 flex items-center justify-between text-xs hover:bg-slate-50"
                       >
                         <div>
-                          <div className="font-mono font-semibold text-blue-700">
-                            {p.purchaseNumber}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono font-semibold text-blue-700">
+                              {p.purchaseNumber}
+                            </span>
+                            {showShopGrouping && (
+                              <ShopBadge shopId={p.shopId} shopCode={p.shopCode} shopName={p.shopName} compact />
+                            )}
                           </div>
                           <div className="text-slate-500">
                             {p.supplierName || 'No Supplier'} · {formatDateKarachi(p.purchaseDate)}
@@ -901,6 +996,16 @@ export const InventoryPage: React.FC<{
           </form>
         </div>
       )}
+
+      <AddStockModal
+        target={addStockTarget}
+        onClose={() => setAddStockTarget(null)}
+        onAdded={async ({ productName, addedQty, newQty }) => {
+          setAddStockTarget(null);
+          setSuccessMsg(`Added +${addedQty} unit(s) to "${productName}". New stock: ${newQty}.`);
+          await loadInventory();
+        }}
+      />
     </div>
   );
 };

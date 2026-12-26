@@ -3,8 +3,11 @@ import {
   Archive,
   ArrowLeft,
   CheckCircle2,
+  Lock,
   Package,
+  PackagePlus,
   RotateCcw,
+  ShieldCheck,
   SlidersHorizontal,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
@@ -16,10 +19,15 @@ import {
   ProductImagePicker,
   type SelectedImagePayload,
 } from '../components/ProductImagePicker.tsx';
+import { ShopBadge } from '../components/ShopBadge.tsx';
+import { AddStockModal, type AddStockTarget } from '../components/AddStockModal.tsx';
 
 interface ProductDetailData {
   product: {
     id: number;
+    shopId?: number | null;
+    shopCode?: string | null;
+    shopName?: string | null;
     sku: string;
     barcode: string | null;
     name: string;
@@ -124,8 +132,9 @@ export const ProductDetailPage: React.FC<{
   const [error, setError] = useState<string | null>(null);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [confirmArchive, setConfirmArchive] = useState(false);
+  const [addStockTarget, setAddStockTarget] = useState<AddStockTarget | null>(null);
 
-  // Editable owner form state
+  // Editable form state (Shopkeepers only submit safe fields)
   const [name, setName] = useState('');
   const [sku, setSku] = useState('');
   const [barcode, setBarcode] = useState('');
@@ -154,9 +163,9 @@ export const ProductDetailPage: React.FC<{
     try {
       const [detail, cats, sups] = await Promise.all([
         apiFetch<ProductDetailData>(`/api/products/${productId}`),
-        isOwner
-          ? apiFetch<{ categories: CategoryOption[] }>('/api/categories?status=all')
-          : Promise.resolve(null),
+        apiFetch<{ categories: CategoryOption[] }>(
+          isOwner ? '/api/categories?status=all' : '/api/categories?status=active'
+        ),
         isOwner
           ? apiFetch<{ suppliers: SupplierOption[] }>('/api/suppliers?status=all')
           : Promise.resolve(null),
@@ -272,46 +281,70 @@ export const ProductDetailPage: React.FC<{
     setError(null);
     setSavedMsg(null);
 
-    if (!name.trim() || !sku.trim()) {
-      setError('Product name and SKU are required.');
+    if (!name.trim()) {
+      setError('Product name is required.');
       return;
     }
 
-    try {
-      parsePkrToPaisaStrict(purchasePricePkr || '0');
-      parsePkrToPaisaStrict(sellingPricePkr || '0');
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Invalid PKR price');
-      return;
+    if (isOwner) {
+      if (!sku.trim()) {
+        setError('SKU is required.');
+        return;
+      }
+      try {
+        parsePkrToPaisaStrict(purchasePricePkr || '0');
+        parsePkrToPaisaStrict(sellingPricePkr || '0');
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : 'Invalid PKR price');
+        return;
+      }
     }
 
     setSaving(true);
     try {
+      const payload = isOwner
+        ? {
+            name: name.trim(),
+            sku: sku.trim(),
+            barcode: barcode.trim() || null,
+            categoryId: categoryId ? Number(categoryId) : null,
+            brand: brand.trim() || null,
+            unit,
+            description: description.trim() || null,
+            purchasePricePkr: purchasePricePkr.trim() || '0',
+            sellingPricePkr: sellingPricePkr.trim() || '0',
+            minStockLevel: parseInt(minStockLevel || '0', 10),
+            targetStockLevel: parseInt(targetStockLevel || '0', 10),
+            batchTrackingEnabled,
+            expiryTrackingEnabled,
+            defaultExpiryAlertDays: Math.min(365, Math.max(1, parseInt(defaultExpiryAlertDays || '30', 10) || 30)),
+            preferredSupplierId: preferredSupplierId ? Number(preferredSupplierId) : null,
+            priceChangeReason: priceChangeReason.trim() || undefined,
+            imageUrl: imageUrl || null,
+            imageStorageKey: imageStorageKey || null,
+          }
+        : {
+            // Shopkeeper safe-only fields — never send prices, SKU, or Owner tracking controls
+            name: name.trim(),
+            barcode: barcode.trim() || null,
+            categoryId: categoryId ? Number(categoryId) : null,
+            brand: brand.trim() || null,
+            unit,
+            description: description.trim() || null,
+            imageUrl: imageUrl || null,
+            imageStorageKey: imageStorageKey || null,
+          };
+
       await apiFetch(`/api/products/${productId}`, {
         method: 'PATCH',
-        body: JSON.stringify({
-          name: name.trim(),
-          sku: sku.trim(),
-          barcode: barcode.trim() || null,
-          categoryId: categoryId ? Number(categoryId) : null,
-          brand: brand.trim() || null,
-          unit,
-          description: description.trim() || null,
-          purchasePricePkr: purchasePricePkr.trim() || '0',
-          sellingPricePkr: sellingPricePkr.trim() || '0',
-          minStockLevel: parseInt(minStockLevel || '0', 10),
-          targetStockLevel: parseInt(targetStockLevel || '0', 10),
-          batchTrackingEnabled,
-          expiryTrackingEnabled,
-          defaultExpiryAlertDays: Math.min(365, Math.max(1, parseInt(defaultExpiryAlertDays || '30', 10) || 30)),
-          preferredSupplierId: preferredSupplierId ? Number(preferredSupplierId) : null,
-          priceChangeReason: priceChangeReason.trim() || undefined,
-          imageUrl: imageUrl || null,
-          imageStorageKey: imageStorageKey || null,
-        }),
+        body: JSON.stringify(payload),
       });
       setPriceChangeReason('');
-      setSavedMsg('Product updated. Historical invoices retain original transaction prices.');
+      setSavedMsg(
+        isOwner
+          ? 'Product updated. Historical invoices retain original transaction prices.'
+          : 'Product details updated and logged for the Owner.'
+      );
       await loadProduct();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Update failed');
@@ -361,74 +394,232 @@ export const ProductDetailPage: React.FC<{
 
   const p = data.product;
 
-  // Read-only Seller Detail View (never displays purchase cost or price history)
+  // Shopkeeper Safe Edit View (name, brand, category, unit, barcode, description, image, and + Add Stock only)
+  // Prices, SKU, archive, delete, cost, and price history are strictly Owner-only.
   if (!isOwner) {
     return (
       <div className="max-w-3xl space-y-5">
-        <button
-          type="button"
-          onClick={() => onNavigate(backPath)}
-          className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-slate-900"
-        >
-          <ArrowLeft className="h-4 w-4" />
-          Back to Products
-        </button>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <button
+            type="button"
+            onClick={() => onNavigate(backPath)}
+            className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-slate-900"
+          >
+            <ArrowLeft className="h-4 w-4" />
+            Back to Products
+          </button>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-6">
-          <div className="flex flex-col sm:flex-row gap-5 items-start">
-            {p.imageUrl ? (
-              <img
-                src={p.imageUrl}
-                alt={p.name}
-                referrerPolicy="no-referrer"
-                className="h-28 w-28 rounded-xl object-cover border border-slate-200 shrink-0"
-              />
-            ) : (
-              <div className="h-28 w-28 rounded-xl bg-slate-100 border border-slate-200 flex items-center justify-center shrink-0">
-                <Package className="h-8 w-8 text-slate-400" />
-              </div>
-            )}
-            <div className="space-y-2 flex-1 min-w-0">
-              <div className="text-xs font-medium text-emerald-700 uppercase tracking-wide">
-                Active Product
-              </div>
-              <h2 className="font-display text-xl font-bold text-slate-900">{p.name}</h2>
-              <div className="text-sm text-slate-600">
-                {p.categoryName || 'Uncategorized'}
-                {p.brand ? ` · ${p.brand}` : ''} · Unit: {p.unit}
-              </div>
-              <div className="font-mono text-2xl font-bold text-blue-700 pt-1">
-                {formatPKR(p.sellingPricePaisa)}
-              </div>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-4 border-t border-slate-100 text-sm">
-            <div>
-              <div className="text-xs text-slate-500">SKU</div>
-              <div className="font-mono font-medium text-slate-900 mt-0.5">{p.sku}</div>
-            </div>
-            <div>
-              <div className="text-xs text-slate-500">Barcode</div>
-              <div className="font-mono font-medium text-slate-900 mt-0.5">{p.barcode || '—'}</div>
-            </div>
-            <div>
-              <div className="text-xs text-slate-500">Saleable Stock Availability</div>
-              <div className="font-mono font-semibold text-slate-900 mt-0.5">
-                {(p.saleableQty ?? p.currentQty) > 0
-                  ? `${p.saleableQty ?? p.currentQty} ${p.unit} available`
-                  : <span className="text-rose-700 font-bold">SOLD OUT</span>}
-              </div>
-            </div>
-          </div>
-
-          {p.description && (
-            <div className="pt-4 border-t border-slate-100">
-              <div className="text-xs font-medium text-slate-500 mb-1">Description</div>
-              <p className="text-sm text-slate-700 whitespace-pre-line">{p.description}</p>
-            </div>
+          {p.status === 'active' && (
+            <button
+              type="button"
+              onClick={() =>
+                setAddStockTarget({
+                  id: p.id,
+                  name: p.name,
+                  sku: p.sku,
+                  unit: p.unit,
+                  currentQty: p.onHandQty ?? p.currentQty,
+                  shopId: p.shopId,
+                  shopCode: p.shopCode,
+                  shopName: p.shopName,
+                })
+              }
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-800"
+            >
+              <PackagePlus className="h-3.5 w-3.5" />
+              Add New Stock
+            </button>
           )}
         </div>
+
+        <div className="rounded-xl border border-blue-200 bg-blue-50/70 px-4 py-2.5 text-xs text-blue-900 flex items-start gap-2">
+          <ShieldCheck className="h-4 w-4 text-blue-700 shrink-0 mt-0.5" />
+          <span>
+            You can update product <strong>name, image, brand, category, unit, barcode, and description</strong>, or <strong>add new stock</strong>. Selling price, SKU, archiving, and deletion are locked for the Owner. All changes are logged and alerted to the Owner.
+          </span>
+        </div>
+
+        {/* Summary Card with Locked Owner-Only Fields */}
+        <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row gap-4 items-start justify-between">
+            <div className="flex gap-4 items-start min-w-0">
+              {p.imageUrl ? (
+                <img
+                  src={p.imageUrl}
+                  alt={p.name}
+                  referrerPolicy="no-referrer"
+                  className="h-20 w-20 rounded-xl object-cover border border-slate-200 shrink-0"
+                />
+              ) : (
+                <div className="h-20 w-20 rounded-xl bg-slate-100 border border-slate-200 flex items-center justify-center shrink-0">
+                  <Package className="h-7 w-7 text-slate-400" />
+                </div>
+              )}
+              <div className="space-y-1.5 min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <ShopBadge shopId={p.shopId} shopCode={p.shopCode} shopName={p.shopName} />
+                  <span className="text-[11px] font-medium text-emerald-700 uppercase tracking-wide">
+                    {p.status}
+                  </span>
+                </div>
+                <h2 className="font-display text-lg font-bold text-slate-900">{p.name}</h2>
+                <div className="grid grid-cols-3 gap-4 pt-1 text-xs">
+                  <div>
+                    <div className="text-slate-500 flex items-center gap-1">
+                      <Lock className="h-3 w-3" /> SKU
+                    </div>
+                    <div className="font-mono font-semibold text-slate-900">{p.sku}</div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500 flex items-center gap-1">
+                      <Lock className="h-3 w-3" /> Selling Price
+                    </div>
+                    <div className="font-mono font-bold text-blue-700">
+                      {formatPKR(p.sellingPricePaisa)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500">Saleable Stock</div>
+                    <div className="font-mono font-semibold text-slate-900">
+                      {(p.saleableQty ?? p.currentQty) > 0
+                        ? `${p.saleableQty ?? p.currentQty} ${p.unit}`
+                        : <span className="text-rose-700 font-bold">SOLD OUT</span>}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {error && (
+          <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-sm text-rose-700">
+            {error}
+          </div>
+        )}
+        {savedMsg && (
+          <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm text-emerald-800 flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 shrink-0" />
+            {savedMsg}
+          </div>
+        )}
+
+        <form
+          onSubmit={handleSave}
+          className="rounded-xl border border-slate-200 bg-white p-6 space-y-4"
+        >
+          <h3 className="font-display text-sm font-semibold text-slate-900">
+            Update Safe Product Details
+          </h3>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-medium text-slate-700 mb-1">Product Name *</label>
+              <input
+                type="text"
+                required
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Barcode</label>
+              <input
+                type="text"
+                value={barcode}
+                onChange={(e) => setBarcode(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Category</label>
+              <select
+                value={categoryId}
+                onChange={(e) => setCategoryId(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+              >
+                <option value="">Uncategorized</option>
+                {categories.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Brand</label>
+              <input
+                type="text"
+                value={brand}
+                onChange={(e) => setBrand(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Unit</label>
+              <select
+                value={unit}
+                onChange={(e) => setUnit(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+              >
+                {PRODUCT_UNITS.map((u) => (
+                  <option key={u} value={u}>
+                    {u}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="sm:col-span-2">
+              <ProductImagePicker
+                label="Product Image (Browse or Take Photo)"
+                imageUrl={imageUrl}
+                localPreviewUrl={localImagePreview}
+                uploading={uploading}
+                disabled={saving}
+                error={imageError}
+                onSelectImage={handleSelectImage}
+                onRemoveImage={handleRemoveImage}
+                onRetryUpload={pendingImagePayload ? handleRetryImageUpload : undefined}
+              />
+            </div>
+
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-medium text-slate-700 mb-1">Description</label>
+              <textarea
+                rows={2}
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+          </div>
+
+          <div className="flex justify-end pt-2">
+            <button
+              type="submit"
+              disabled={saving || uploading}
+              className="rounded-lg bg-blue-700 px-5 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-60"
+            >
+              {saving ? 'Saving...' : 'Save Safe Changes'}
+            </button>
+          </div>
+        </form>
+
+        <AddStockModal
+          target={addStockTarget}
+          onClose={() => setAddStockTarget(null)}
+          onAdded={async ({ addedQty, newQty, productName }) => {
+            setAddStockTarget(null);
+            setSavedMsg(`Added +${addedQty} stock to "${productName}" (new total: ${newQty}). Owner notified.`);
+            await loadProduct();
+          }}
+        />
       </div>
     );
   }
@@ -437,16 +628,40 @@ export const ProductDetailPage: React.FC<{
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <button
-          type="button"
-          onClick={() => onNavigate(backPath)}
-          className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-slate-900"
-        >
-          <ArrowLeft className="h-4 w-4" />
-          Back to Products
-        </button>
+        <div className="flex items-center gap-3 flex-wrap">
+          <button
+            type="button"
+            onClick={() => onNavigate(backPath)}
+            className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-slate-900"
+          >
+            <ArrowLeft className="h-4 w-4" />
+            Back to Products
+          </button>
+          <ShopBadge shopId={p.shopId} shopCode={p.shopCode} shopName={p.shopName} />
+        </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2.5 flex-wrap">
+          {p.status === 'active' && (
+            <button
+              type="button"
+              onClick={() =>
+                setAddStockTarget({
+                  id: p.id,
+                  name: p.name,
+                  sku: p.sku,
+                  unit: p.unit,
+                  currentQty: p.onHandQty ?? p.currentQty,
+                  shopId: p.shopId,
+                  shopCode: p.shopCode,
+                  shopName: p.shopName,
+                })
+              }
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-800"
+            >
+              <PackagePlus className="h-3.5 w-3.5" />
+              Add Stock
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onNavigate(`/owner/inventory/adjust?productId=${p.id}`)}
@@ -476,6 +691,16 @@ export const ProductDetailPage: React.FC<{
           )}
         </div>
       </div>
+
+      <AddStockModal
+        target={addStockTarget}
+        onClose={() => setAddStockTarget(null)}
+        onAdded={async ({ addedQty, newQty, productName }) => {
+          setAddStockTarget(null);
+          setSavedMsg(`Added +${addedQty} stock to "${productName}" (new total: ${newQty}).`);
+          await loadProduct();
+        }}
+      />
 
       {/* Owner-only Inventory Valuation & Stock Summary Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">

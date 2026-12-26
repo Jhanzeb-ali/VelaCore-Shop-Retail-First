@@ -1,22 +1,30 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Archive,
   ChevronLeft,
   ChevronRight,
   Download,
-  Eye,
+  Edit2,
   Package,
+  PackagePlus,
   Plus,
   RotateCcw,
   Search,
+  Store,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
+import { useShopScope } from '../context/ShopScopeContext.tsx';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatPKR } from '../lib/format.ts';
 import { MobileCardsSkeleton, TableRowsSkeleton } from '../components/Loaders.tsx';
+import { OwnerShopTabs, ShopBadge, groupRowsByShop } from '../components/ShopBadge.tsx';
+import { AddStockModal, type AddStockTarget } from '../components/AddStockModal.tsx';
 
 interface ProductRow {
   id: number;
+  shopId?: number | null;
+  shopCode?: string | null;
+  shopName?: string | null;
   sku: string;
   barcode: string | null;
   name: string;
@@ -45,13 +53,14 @@ interface CategoryOption {
   status?: string;
 }
 
-const PAGE_SIZE = 15;
+const PAGE_SIZE = 30;
 
 export const ProductsPage: React.FC<{
   onNavigate: (path: string) => void;
   initialQuery?: string;
 }> = ({ onNavigate, initialQuery = '' }) => {
   const { user } = useAuth();
+  const { isAllShopsMode, setSelectedShopId, selectedShop } = useShopScope();
   const isOwner = user?.role === 'owner';
 
   const [products, setProducts] = useState<ProductRow[]>([]);
@@ -72,9 +81,12 @@ export const ProductsPage: React.FC<{
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmTarget, setConfirmTarget] = useState<ProductRow | null>(null);
+  const [addStockTarget, setAddStockTarget] = useState<AddStockTarget | null>(null);
   const [actionBusyId, setActionBusyId] = useState<number | null>(null);
 
   const detailBase = isOwner ? '/owner/products' : '/seller/products';
+  const showShopGrouping = isOwner && isAllShopsMode;
+  const shopGroups = useMemo(() => groupRowsByShop(products), [products]);
 
   const loadProducts = useCallback(async () => {
     setLoading(true);
@@ -152,11 +164,22 @@ export const ProductsPage: React.FC<{
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="font-display text-lg font-semibold text-slate-900">Products</h2>
+          <div className="flex items-center gap-2 flex-wrap">
+            <h2 className="font-display text-lg font-semibold text-slate-900">Products</h2>
+            {isOwner && selectedShop && (
+              <ShopBadge
+                shopId={selectedShop.id}
+                shopCode={selectedShop.code}
+                shopName={selectedShop.name}
+              />
+            )}
+          </div>
           <p className="text-xs text-slate-500">
             {isOwner
-              ? 'Manage shop products, SKU/barcodes, pricing, images, and active/archived visibility.'
-              : 'Browse active shop products, SKU/barcodes, selling prices, and current availability.'}
+              ? isAllShopsMode
+                ? 'Products are grouped clearly by branch shop below. Select a shop tab to focus on one branch.'
+                : `Managing products strictly in ${selectedShop?.name || 'selected branch'}.`
+              : 'Update safe product details (name, image, barcode, description) and add newly received stock. Prices, SKU, and deletion are Owner-only.'}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -180,6 +203,8 @@ export const ProductsPage: React.FC<{
           </button>
         </div>
       </div>
+
+      {isOwner && <OwnerShopTabs label="Shop Products" />}
 
       <div className="rounded-xl border border-slate-200 bg-white p-4">
         <form
@@ -291,6 +316,7 @@ export const ProductsPage: React.FC<{
             <thead className="bg-slate-50 text-xs font-medium text-slate-500 border-b border-slate-200">
               <tr>
                 <th className="px-5 py-3">Product</th>
+                {isOwner && isAllShopsMode && <th className="px-4 py-3">Shop</th>}
                 <th className="px-4 py-3">SKU / Barcode</th>
                 <th className="px-4 py-3">Category</th>
                 <th className="px-4 py-3">Brand</th>
@@ -303,127 +329,192 @@ export const ProductsPage: React.FC<{
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
-                <TableRowsSkeleton columns={isOwner ? 9 : 8} rows={6} />
+                <TableRowsSkeleton columns={isOwner ? (isAllShopsMode ? 10 : 9) : 8} rows={6} />
               ) : products.length === 0 ? (
                 <tr>
-                  <td colSpan={isOwner ? 9 : 8} className="px-5 py-10 text-center text-slate-500">
+                  <td
+                    colSpan={isOwner ? (isAllShopsMode ? 10 : 9) : 8}
+                    className="px-5 py-10 text-center text-slate-500"
+                  >
                     No matching products found.
                   </td>
                 </tr>
               ) : (
-                products.map((p) => {
-                  const isOut = p.currentQty <= 0;
-                  const isLow = p.currentQty > 0 && p.currentQty <= p.minStockLevel;
-                  return (
-                    <tr
-                      key={p.id}
-                      onClick={() => onNavigate(`${detailBase}/${p.id}`)}
-                      className="hover:bg-slate-50 cursor-pointer"
-                    >
-                      <td className="px-5 py-3">
-                        <div className="flex items-center gap-3">
-                          {p.imageUrl ? (
-                            <img
-                              src={p.imageUrl}
-                              alt={p.name}
-                              referrerPolicy="no-referrer"
-                              className="h-10 w-10 rounded-lg object-cover border border-slate-200 shrink-0"
-                            />
-                          ) : (
-                            <div className="h-10 w-10 rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center shrink-0">
-                              <Package className="h-4 w-4 text-slate-400" />
+                (showShopGrouping ? shopGroups : [{ key: 'single', shopId: null, shopCode: null, shopName: null, label: '', items: products }]).map(
+                  (grp) => (
+                    <React.Fragment key={grp.key}>
+                      {showShopGrouping && (
+                        <tr className="bg-blue-50/70 border-y border-blue-200/80">
+                          <td colSpan={10} className="px-5 py-2.5">
+                            <div className="flex items-center justify-between gap-3">
+                              <div className="flex items-center gap-2 text-xs font-semibold text-blue-950">
+                                <Store className="h-3.5 w-3.5 text-blue-700" />
+                                <span className="font-mono">{grp.shopCode || `#${grp.shopId ?? '?'}`}</span>
+                                <span>· {grp.shopName || grp.label}</span>
+                                <span className="rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-medium text-blue-800">
+                                  {grp.items.length} {grp.items.length === 1 ? 'product' : 'products'}
+                                </span>
+                              </div>
+                              {grp.shopId && (
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedShopId(grp.shopId!)}
+                                  className="text-[11px] font-medium text-blue-700 hover:underline"
+                                >
+                                  Open only this shop →
+                                </button>
+                              )}
                             </div>
-                          )}
-                          <div>
-                            <div className="font-medium text-slate-900">{p.name}</div>
-                            <div className="text-xs text-slate-500">{p.unit}</div>
-                          </div>
-                        </div>
-                      </td>
-                      <td className="px-4 py-3 font-mono text-xs text-slate-600">
-                        <div>{p.sku}</div>
-                        {p.barcode && <div className="text-slate-400">{p.barcode}</div>}
-                      </td>
-                      <td className="px-4 py-3 text-slate-600 text-xs">
-                        {p.categoryName || 'Uncategorized'}
-                      </td>
-                      <td className="px-4 py-3 text-slate-600 text-xs">{p.brand || '—'}</td>
-                      {isOwner && (
-                        <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-600">
-                          {formatPKR(p.purchasePricePaisa ?? 0)}
-                        </td>
+                          </td>
+                        </tr>
                       )}
-                      <td className="px-4 py-3 text-right font-mono font-semibold tabular-nums text-slate-900">
-                        {formatPKR(p.sellingPricePaisa)}
-                      </td>
-                      <td className="px-4 py-3 text-right font-mono tabular-nums text-xs">
-                        {isOut ? (
-                          <span className="inline-flex items-center gap-1.5">
-                            <span className="rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-rose-700">
-                              SOLD OUT
-                            </span>
-                            <span className="text-slate-400">/ min {p.minStockLevel}</span>
-                          </span>
-                        ) : (
-                          <>
-                            <span className={isLow ? 'text-amber-700 font-semibold' : 'text-slate-900'}>
-                              {p.currentQty}
-                            </span>
-                            <span className="text-slate-400"> / min {p.minStockLevel}</span>
-                          </>
-                        )}
-                      </td>
-                      <td className="px-4 py-3 text-xs">
-                        <span
-                          className={
-                            p.status === 'active'
-                              ? 'font-medium text-emerald-700'
-                              : 'font-medium text-slate-400'
-                          }
-                        >
-                          {p.status === 'active' ? 'Active' : 'Archived'}
-                        </span>
-                      </td>
-                      <td
-                        className="px-5 py-3 text-right space-x-2 whitespace-nowrap"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => onNavigate(`${detailBase}/${p.id}`)}
-                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-100"
-                        >
-                          <Eye className="h-3 w-3" />
-                          {isOwner ? 'Edit' : 'View'}
-                        </button>
-                        {isOwner && (
-                          <button
-                            type="button"
-                            disabled={actionBusyId === p.id}
-                            onClick={() =>
-                              p.status === 'archived'
-                                ? executeStatusChange(p)
-                                : setConfirmTarget(p)
-                            }
-                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs text-slate-600 hover:bg-slate-100 disabled:opacity-50"
+                      {grp.items.map((p) => {
+                        const isOut = p.currentQty <= 0;
+                        const isLow = p.currentQty > 0 && p.currentQty <= p.minStockLevel;
+                        return (
+                          <tr
+                            key={p.id}
+                            onClick={() => onNavigate(`${detailBase}/${p.id}`)}
+                            className="hover:bg-slate-50 cursor-pointer"
                           >
-                            {p.status === 'archived' ? (
-                              <>
-                                <RotateCcw className="h-3 w-3" />
-                                Restore
-                              </>
-                            ) : (
-                              <>
-                                <Archive className="h-3 w-3" />
-                                Archive
-                              </>
+                            <td className="px-5 py-3">
+                              <div className="flex items-center gap-3">
+                                {p.imageUrl ? (
+                                  <img
+                                    src={p.imageUrl}
+                                    alt={p.name}
+                                    referrerPolicy="no-referrer"
+                                    className="h-10 w-10 rounded-lg object-cover border border-slate-200 shrink-0"
+                                  />
+                                ) : (
+                                  <div className="h-10 w-10 rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center shrink-0">
+                                    <Package className="h-4 w-4 text-slate-400" />
+                                  </div>
+                                )}
+                                <div>
+                                  <div className="font-medium text-slate-900">{p.name}</div>
+                                  <div className="text-xs text-slate-500">{p.unit}</div>
+                                </div>
+                              </div>
+                            </td>
+                            {isOwner && isAllShopsMode && (
+                              <td className="px-4 py-3">
+                                <ShopBadge
+                                  shopId={p.shopId}
+                                  shopCode={p.shopCode}
+                                  shopName={p.shopName}
+                                  compact
+                                />
+                              </td>
                             )}
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })
+                            <td className="px-4 py-3 font-mono text-xs text-slate-600">
+                              <div>{p.sku}</div>
+                              {p.barcode && <div className="text-slate-400">{p.barcode}</div>}
+                            </td>
+                            <td className="px-4 py-3 text-slate-600 text-xs">
+                              {p.categoryName || 'Uncategorized'}
+                            </td>
+                            <td className="px-4 py-3 text-slate-600 text-xs">{p.brand || '—'}</td>
+                            {isOwner && (
+                              <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-600">
+                                {formatPKR(p.purchasePricePaisa ?? 0)}
+                              </td>
+                            )}
+                            <td className="px-4 py-3 text-right font-mono font-semibold tabular-nums text-slate-900">
+                              {formatPKR(p.sellingPricePaisa)}
+                            </td>
+                            <td className="px-4 py-3 text-right font-mono tabular-nums text-xs">
+                              {isOut ? (
+                                <span className="inline-flex items-center gap-1.5">
+                                  <span className="rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-rose-700">
+                                    SOLD OUT
+                                  </span>
+                                  <span className="text-slate-400">/ min {p.minStockLevel}</span>
+                                </span>
+                              ) : (
+                                <>
+                                  <span className={isLow ? 'text-amber-700 font-semibold' : 'text-slate-900'}>
+                                    {p.currentQty}
+                                  </span>
+                                  <span className="text-slate-400"> / min {p.minStockLevel}</span>
+                                </>
+                              )}
+                            </td>
+                            <td className="px-4 py-3 text-xs">
+                              <span
+                                className={
+                                  p.status === 'active'
+                                    ? 'font-medium text-emerald-700'
+                                    : 'font-medium text-slate-400'
+                                }
+                              >
+                                {p.status === 'active' ? 'Active' : 'Archived'}
+                              </span>
+                            </td>
+                            <td
+                              className="px-5 py-3 text-right space-x-1.5 whitespace-nowrap"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              {p.status === 'active' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setAddStockTarget({
+                                      id: p.id,
+                                      name: p.name,
+                                      sku: p.sku,
+                                      unit: p.unit,
+                                      currentQty: p.currentQty,
+                                      shopId: p.shopId,
+                                      shopCode: p.shopCode,
+                                      shopName: p.shopName,
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-100"
+                                >
+                                  <PackagePlus className="h-3 w-3" />
+                                  Add Stock
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => onNavigate(`${detailBase}/${p.id}`)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-100"
+                              >
+                                <Edit2 className="h-3 w-3" />
+                                Edit
+                              </button>
+                              {isOwner && (
+                                <button
+                                  type="button"
+                                  disabled={actionBusyId === p.id}
+                                  onClick={() =>
+                                    p.status === 'archived'
+                                      ? executeStatusChange(p)
+                                      : setConfirmTarget(p)
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs text-slate-600 hover:bg-slate-100 disabled:opacity-50"
+                                >
+                                  {p.status === 'archived' ? (
+                                    <>
+                                      <RotateCcw className="h-3 w-3" />
+                                      Restore
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Archive className="h-3 w-3" />
+                                      Archive
+                                    </>
+                                  )}
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </React.Fragment>
+                  )
+                )
               )}
             </tbody>
           </table>
@@ -439,82 +530,138 @@ export const ProductsPage: React.FC<{
             No matching products found.
           </div>
         ) : (
-          products.map((p) => (
-            <div
-              key={p.id}
-              onClick={() => onNavigate(`${detailBase}/${p.id}`)}
-              className="rounded-xl border border-slate-200 bg-white p-4 space-y-3 cursor-pointer"
-            >
-              <div className="flex items-start justify-between gap-3">
-                <div className="flex items-center gap-3 min-w-0">
-                  {p.imageUrl ? (
-                    <img
-                      src={p.imageUrl}
-                      alt={p.name}
-                      referrerPolicy="no-referrer"
-                      className="h-11 w-11 rounded-lg object-cover border border-slate-200 shrink-0"
-                    />
-                  ) : (
-                    <div className="h-11 w-11 rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center shrink-0">
-                      <Package className="h-5 w-5 text-slate-400" />
+          (showShopGrouping ? shopGroups : [{ key: 'single', shopId: null, shopCode: null, shopName: null, label: '', items: products }]).map(
+            (grp) => (
+              <div key={grp.key} className="space-y-3">
+                {showShopGrouping && (
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-blue-950">
+                      <Store className="h-3.5 w-3.5 text-blue-700" />
+                      <span className="font-mono">{grp.shopCode || `#${grp.shopId ?? '?'}`}</span>
+                      <span>· {grp.shopName || grp.label}</span>
+                      <span className="text-blue-700 font-normal">({grp.items.length})</span>
                     </div>
-                  )}
-                  <div className="min-w-0">
-                    <div className="font-medium text-sm text-slate-900 truncate">{p.name}</div>
-                    <div className="text-xs font-mono text-slate-500">
-                      SKU: {p.sku}
-                      {p.barcode ? ` · ${p.barcode}` : ''}
-                    </div>
-                    <div className="text-xs text-slate-500">
-                      {p.categoryName || 'Uncategorized'}
-                      {p.brand ? ` · ${p.brand}` : ''} · {p.unit}
-                    </div>
+                    {grp.shopId && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedShopId(grp.shopId!)}
+                        className="text-[11px] font-medium text-blue-700 hover:underline shrink-0"
+                      >
+                        Only this shop
+                      </button>
+                    )}
                   </div>
-                </div>
-                <span
-                  className={`text-xs font-medium shrink-0 ${
-                    p.status === 'active' ? 'text-emerald-700' : 'text-slate-400'
-                  }`}
-                >
-                  {p.status === 'active' ? 'Active' : 'Archived'}
-                </span>
-              </div>
+                )}
+                {grp.items.map((p) => (
+                  <div
+                    key={p.id}
+                    onClick={() => onNavigate(`${detailBase}/${p.id}`)}
+                    className="rounded-xl border border-slate-200 bg-white p-4 space-y-3 cursor-pointer"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        {p.imageUrl ? (
+                          <img
+                            src={p.imageUrl}
+                            alt={p.name}
+                            referrerPolicy="no-referrer"
+                            className="h-11 w-11 rounded-lg object-cover border border-slate-200 shrink-0"
+                          />
+                        ) : (
+                          <div className="h-11 w-11 rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center shrink-0">
+                            <Package className="h-5 w-5 text-slate-400" />
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                          <div className="font-medium text-sm text-slate-900 truncate">{p.name}</div>
+                          <div className="text-xs font-mono text-slate-500">
+                            SKU: {p.sku}
+                            {p.barcode ? ` · ${p.barcode}` : ''}
+                          </div>
+                          <div className="text-xs text-slate-500">
+                            {p.categoryName || 'Uncategorized'}
+                            {p.brand ? ` · ${p.brand}` : ''} · {p.unit}
+                          </div>
+                          {isOwner && isAllShopsMode && (
+                            <div className="mt-1">
+                              <ShopBadge
+                                shopId={p.shopId}
+                                shopCode={p.shopCode}
+                                shopName={p.shopName}
+                                compact
+                              />
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                      <span
+                        className={`text-xs font-medium shrink-0 ${
+                          p.status === 'active' ? 'text-emerald-700' : 'text-slate-400'
+                        }`}
+                      >
+                        {p.status === 'active' ? 'Active' : 'Archived'}
+                      </span>
+                    </div>
 
-              <div className="flex items-center justify-between pt-2 border-t border-slate-100 text-xs">
-                <div className="space-y-0.5">
-                  <div className="font-mono font-semibold text-slate-900">
-                    Sell: {formatPKR(p.sellingPricePaisa)}
-                  </div>
-                  {isOwner && (
-                    <div className="font-mono text-slate-500">
-                      Cost: {formatPKR(p.purchasePricePaisa ?? 0)}
+                    <div className="flex items-center justify-between pt-2 border-t border-slate-100 text-xs flex-wrap gap-2">
+                      <div className="space-y-0.5">
+                        <div className="font-mono font-semibold text-slate-900">
+                          Sell: {formatPKR(p.sellingPricePaisa)}
+                        </div>
+                        {isOwner && (
+                          <div className="font-mono text-slate-500">
+                            Cost: {formatPKR(p.purchasePricePaisa ?? 0)}
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 flex-wrap" onClick={(e) => e.stopPropagation()}>
+                        {p.currentQty <= 0 ? (
+                          <span className="rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-rose-700">
+                            SOLD OUT
+                          </span>
+                        ) : (
+                          <span className="font-mono text-slate-600">Qty: {p.currentQty}</span>
+                        )}
+                        {p.status === 'active' && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setAddStockTarget({
+                                id: p.id,
+                                name: p.name,
+                                sku: p.sku,
+                                unit: p.unit,
+                                currentQty: p.currentQty,
+                                shopId: p.shopId,
+                                shopCode: p.shopCode,
+                                shopName: p.shopName,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-100"
+                          >
+                            <PackagePlus className="h-3 w-3" />
+                            Add Stock
+                          </button>
+                        )}
+                        {isOwner && (
+                          <button
+                            type="button"
+                            disabled={actionBusyId === p.id}
+                            onClick={() =>
+                              p.status === 'archived' ? executeStatusChange(p) : setConfirmTarget(p)
+                            }
+                            className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                          >
+                            {p.status === 'archived' ? 'Restore' : 'Archive'}
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  )}
-                </div>
-                <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
-                  {p.currentQty <= 0 ? (
-                    <span className="rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-rose-700">
-                      SOLD OUT
-                    </span>
-                  ) : (
-                    <span className="font-mono text-slate-600">Qty: {p.currentQty}</span>
-                  )}
-                  {isOwner && (
-                    <button
-                      type="button"
-                      disabled={actionBusyId === p.id}
-                      onClick={() =>
-                        p.status === 'archived' ? executeStatusChange(p) : setConfirmTarget(p)
-                      }
-                      className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                    >
-                      {p.status === 'archived' ? 'Restore' : 'Archive'}
-                    </button>
-                  )}
-                </div>
+                  </div>
+                ))}
               </div>
-            </div>
-          ))
+            )
+          )
         )}
       </div>
 
@@ -549,6 +696,17 @@ export const ProductsPage: React.FC<{
           </button>
         </div>
       </div>
+
+      {/* Add Stock Modal (Owner & Shopkeeper) */}
+      <AddStockModal
+        target={addStockTarget}
+        onClose={() => setAddStockTarget(null)}
+        onAdded={async ({ addedQty, newQty, productName }) => {
+          setAddStockTarget(null);
+          setNotice(`Added +${addedQty} stock to "${productName}" (new total: ${newQty}).`);
+          await loadProducts();
+        }}
+      />
 
       {/* Archive Confirmation Modal */}
       {confirmTarget && (

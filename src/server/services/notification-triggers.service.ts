@@ -66,6 +66,8 @@ export async function triggerInventoryAdjustmentNotificationSafe(params: {
   totalCostPaisa: number;
   reason: string;
   batchNumber?: string | null;
+  actorRole?: string | null;
+  actorUserId?: number | null;
 }): Promise<void> {
   try {
     await evaluateProductStockNotifications(params.productId);
@@ -87,26 +89,44 @@ export async function triggerInventoryAdjustmentNotificationSafe(params: {
         : { largeAdjustmentThresholdUnits: 20, largeStockLossThresholdPaisa: 500_000 };
     const absQty = Math.abs(params.quantityChange);
     const isLoss = ['damaged', 'expired', 'lost'].includes(params.movementType);
+    const isShopkeeperAction = params.actorRole === 'seller';
     const exceedsUnits = absQty >= shopCfg.largeAdjustmentThresholdUnits;
     const exceedsLossCost = isLoss && params.totalCostPaisa >= shopCfg.largeStockLossThresholdPaisa;
 
-    if (exceedsUnits || exceedsLossCost) {
-      const severity = isLoss || params.quantityChange < 0 ? 'critical' : 'warning';
-      const directionLabel = params.quantityChange < 0 ? 'Reduction / Write-Off' : 'Increase';
+    if (exceedsUnits || exceedsLossCost || isShopkeeperAction) {
+      let actorLabel = '';
+      if (isShopkeeperAction && params.actorUserId) {
+        try {
+          const db = getRuntimeDb();
+          const { users } = getRuntimeTables();
+          const [u] = await db
+            .select({ fullName: users.fullName, username: users.username })
+            .from(users)
+            .where(eq(users.id, params.actorUserId))
+            .limit(1);
+          actorLabel = u ? ` by shopkeeper ${u.fullName || u.username}` : ' by shopkeeper';
+        } catch {
+          actorLabel = ' by shopkeeper';
+        }
+      }
+
+      const severity =
+        isLoss || params.quantityChange < 0 ? 'critical' : 'warning';
+      const directionLabel = params.quantityChange < 0 ? 'Reduction / Write-Off' : 'Stock Added';
       const batchPart = params.batchNumber ? ` (Batch ${params.batchNumber})` : '';
       const branchPrefix = shopInfo.shopName ? `[${shopInfo.shopName}] ` : '';
 
       const res = await notifyOwners(() => ({
         shopId: shopInfo.shopId,
-        title: `${branchPrefix}Large Stock ${directionLabel}: ${params.productName}`,
-        message: `${params.movementType.replace(/_/g, ' ')} on ${params.productName} (${params.sku})${batchPart}: ${
+        title: `${branchPrefix}${isShopkeeperAction ? 'Shopkeeper ' : 'Large '}Stock ${directionLabel}: ${params.productName}`,
+        message: `${params.movementType.replace(/_/g, ' ')}${actorLabel} on ${params.productName} (${params.sku})${batchPart}: ${
           params.quantityChange > 0 ? '+' : ''
         }${params.quantityChange} unit(s), cost impact ${formatPkrCompact(params.totalCostPaisa)}. Reason: ${params.reason}`,
         notificationType: 'inventory',
         severity,
         relatedEntityType: 'inventory_movement',
         relatedEntityId: params.movementId,
-        actionUrl: '/owner/inventory',
+        actionUrl: `/owner/products/${params.productId}`,
         metadataJson: {
           shopId: shopInfo.shopId,
           shopName: shopInfo.shopName,
@@ -116,29 +136,92 @@ export async function triggerInventoryAdjustmentNotificationSafe(params: {
           movementType: params.movementType,
           quantityChange: params.quantityChange,
           totalCostPaisa: params.totalCostPaisa,
+          actorRole: params.actorRole ?? null,
+          actorUserId: params.actorUserId ?? null,
         },
+        bypassUserPreference: isShopkeeperAction && params.quantityChange < 0,
         deduplicationKey: `large-inv-adj:m${params.movementId}`,
       }));
 
       if (res.createdCount > 0) {
         await writeAuditLog({
           shopId: shopInfo.shopId,
-          userId: null,
+          userId: params.actorUserId ?? null,
           userRole: 'system',
           action: 'OWNER_ALERT_NOTIFICATION_TRIGGERED',
           entityType: 'inventory_movement',
           entityId: params.movementId,
           newValues: {
             shopId: shopInfo.shopId,
-            alertKind: 'large_inventory_adjustment',
+            alertKind: isShopkeeperAction
+              ? 'shopkeeper_inventory_adjustment'
+              : 'large_inventory_adjustment',
             quantityChange: params.quantityChange,
             totalCostPaisa: params.totalCostPaisa,
+            actorRole: params.actorRole ?? null,
           },
         });
       }
     }
   } catch (err) {
     console.error('Non-fatal inventory adjustment notification error:', err);
+  }
+}
+
+export async function triggerShopkeeperProductChangeNotificationSafe(params: {
+  shopId: number;
+  productId: number;
+  productName: string;
+  sku: string;
+  actorUserId: number;
+  eventKind: 'PRODUCT_EDITED' | 'IMAGE_REMOVED' | 'BLOCKED_SENSITIVE_EDIT' | 'BLOCKED_ARCHIVE' | 'BLOCKED_STOCK_REDUCTION';
+  summary: string;
+}): Promise<void> {
+  try {
+    const db = getRuntimeDb();
+    const { users } = getRuntimeTables();
+    const [shopInfo, actorRows] = await Promise.all([
+      resolveShopLabel(params.shopId, null),
+      db
+        .select({ fullName: users.fullName, username: users.username })
+        .from(users)
+        .where(eq(users.id, params.actorUserId))
+        .limit(1),
+    ]);
+    const actorName = actorRows[0]?.fullName || actorRows[0]?.username || `User #${params.actorUserId}`;
+    const branchPrefix = shopInfo.shopName ? `[${shopInfo.shopName}] ` : '';
+    const isBlocked = params.eventKind.startsWith('BLOCKED_');
+
+    const titleMap: Record<typeof params.eventKind, string> = {
+      PRODUCT_EDITED: `${branchPrefix}Shopkeeper Updated Product: ${params.productName}`,
+      IMAGE_REMOVED: `${branchPrefix}Shopkeeper Removed Image: ${params.productName}`,
+      BLOCKED_SENSITIVE_EDIT: `${branchPrefix}Blocked Price/SKU Change Attempt: ${params.productName}`,
+      BLOCKED_ARCHIVE: `${branchPrefix}Blocked Archive/Restore Attempt: ${params.productName}`,
+      BLOCKED_STOCK_REDUCTION: `${branchPrefix}Blocked Stock Reduction Attempt: ${params.productName}`,
+    };
+
+    await notifyOwners(() => ({
+      shopId: shopInfo.shopId,
+      title: titleMap[params.eventKind],
+      message: `${actorName} on ${params.productName} (${params.sku}): ${params.summary}`,
+      notificationType: isBlocked ? 'security' : 'inventory',
+      severity: isBlocked ? 'critical' : 'info',
+      relatedEntityType: 'product',
+      relatedEntityId: params.productId,
+      actionUrl: `/owner/products/${params.productId}`,
+      metadataJson: {
+        shopId: shopInfo.shopId,
+        shopName: shopInfo.shopName,
+        productId: params.productId,
+        sku: params.sku,
+        actorUserId: params.actorUserId,
+        eventKind: params.eventKind,
+      },
+      bypassUserPreference: isBlocked,
+      deduplicationKey: `sk-prod:${params.eventKind}:p${params.productId}:u${params.actorUserId}:${Date.now()}`,
+    }));
+  } catch (err) {
+    console.error('Non-fatal shopkeeper product notification error:', err);
   }
 }
 

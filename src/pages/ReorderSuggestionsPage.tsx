@@ -3,10 +3,15 @@ import { Download, Search, ShoppingBag } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatPKR } from '../lib/format.ts';
 import { useAuth } from '../context/AuthContext.tsx';
+import { useShopScope } from '../context/ShopScopeContext.tsx';
+import { OwnerShopTabs, ShopBadge } from '../components/ShopBadge.tsx';
 import { TableRowsSkeleton } from '../components/Loaders.tsx';
 
 interface ReorderSuggestion {
   productId: number;
+  shopId?: number;
+  shopCode?: string | null;
+  shopName?: string | null;
   sku: string;
   name: string;
   brand: string | null;
@@ -59,6 +64,8 @@ export const ReorderSuggestionsPage: React.FC<{ onNavigate: (path: string) => vo
 }) => {
   const { user } = useAuth();
   const isOwner = user?.role === 'owner';
+  const { isAllShopsMode } = useShopScope();
+  const showShopCol = isOwner && isAllShopsMode;
   const base = isOwner ? '/owner' : '/seller';
 
   const [data, setData] = useState<ReorderResponse | null>(null);
@@ -147,8 +154,11 @@ export const ReorderSuggestionsPage: React.FC<{ onNavigate: (path: string) => vo
 
   const s = data?.summary;
 
+  const colCount = (isOwner ? 9 : 7) + (showShopCol ? 1 : 0);
+
   return (
     <div className="space-y-5">
+      <OwnerShopTabs label="Reorder by Shop" />
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-xs text-slate-500">
           Reorder suggestions are based on <strong>saleable stock</strong> (excluding expired &amp;
@@ -286,6 +296,7 @@ export const ReorderSuggestionsPage: React.FC<{ onNavigate: (path: string) => vo
                   />
                 </th>
                 <th className="px-4 py-3">Product</th>
+                {showShopCol && <th className="px-4 py-3">Shop</th>}
                 <th className="px-4 py-3">Urgency</th>
                 <th className="px-4 py-3 text-right">Saleable / Min / Target</th>
                 <th className="px-4 py-3">{isOwner ? 'Preferred / Last Supplier' : 'Preferred Supplier'}</th>
@@ -297,10 +308,10 @@ export const ReorderSuggestionsPage: React.FC<{ onNavigate: (path: string) => vo
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
-                <TableRowsSkeleton columns={isOwner ? 9 : 7} rows={6} />
+                <TableRowsSkeleton columns={colCount} rows={6} />
               ) : !data || data.suggestions.length === 0 ? (
                 <tr>
-                  <td colSpan={isOwner ? 9 : 7} className="px-5 py-10 text-center text-slate-500">
+                  <td colSpan={colCount} className="px-5 py-10 text-center text-slate-500">
                     All active products meet their configured stock thresholds.
                   </td>
                 </tr>
@@ -335,6 +346,11 @@ export const ReorderSuggestionsPage: React.FC<{ onNavigate: (path: string) => vo
                           {row.sku} · {row.categoryName || 'Uncategorized'}
                         </div>
                       </td>
+                      {showShopCol && (
+                        <td className="px-4 py-3">
+                          <ShopBadge shopId={row.shopId} shopCode={row.shopCode} shopName={row.shopName} compact />
+                        </td>
+                      )}
                       <td className="px-4 py-3 text-xs">
                         {row.urgency === 'out_of_stock' ? (
                           <span className="inline-flex rounded-md border border-rose-200 bg-rose-50 px-2 py-0.5 font-medium text-rose-800">
