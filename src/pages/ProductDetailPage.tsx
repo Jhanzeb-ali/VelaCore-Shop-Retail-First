@@ -9,12 +9,14 @@ import {
   Package,
   PackagePlus,
   RotateCcw,
+  ScanBarcode,
   ShieldCheck,
   SlidersHorizontal,
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { apiFetch } from '../lib/api.ts';
+import { normalizeScannedCode } from '../lib/barcode.ts';
 import { formatDateKarachi, formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import {
   PRODUCT_UNIT_GROUPS,
@@ -32,6 +34,7 @@ import {
 } from '../components/ProductImagePicker.tsx';
 import { ShopBadge } from '../components/ShopBadge.tsx';
 import { AddStockModal, type AddStockTarget } from '../components/AddStockModal.tsx';
+import { BarcodeScannerModal } from '../components/BarcodeScannerModal.tsx';
 
 interface ProductDetailData {
   product: {
@@ -166,6 +169,7 @@ export const ProductDetailPage: React.FC<{
   const [name, setName] = useState('');
   const [sku, setSku] = useState('');
   const [barcode, setBarcode] = useState('');
+  const [showBarcodeScanner, setShowBarcodeScanner] = useState(false);
   const [categoryId, setCategoryId] = useState('');
   const [preferredSupplierId, setPreferredSupplierId] = useState('');
   const [brand, setBrand] = useState('');
@@ -647,12 +651,27 @@ export const ProductDetailPage: React.FC<{
 
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">Barcode</label>
-              <input
-                type="text"
-                value={barcode}
-                onChange={(e) => setBarcode(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
-              />
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={barcode}
+                  onChange={(e) => setBarcode(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') e.preventDefault();
+                  }}
+                  placeholder="EAN / UPC (type or scan)"
+                  className="flex-1 min-w-0 rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowBarcodeScanner(true)}
+                  title="Scan barcode with camera"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-medium text-blue-700 hover:bg-blue-100 whitespace-nowrap shrink-0"
+                >
+                  <ScanBarcode className="h-4 w-4 shrink-0" />
+                  <span>Scan</span>
+                </button>
+              </div>
             </div>
 
             <div>
@@ -850,6 +869,30 @@ export const ProductDetailPage: React.FC<{
             await loadProduct();
           }}
         />
+        <BarcodeScannerModal
+          open={showBarcodeScanner}
+          onClose={() => setShowBarcodeScanner(false)}
+          title="Scan Product Barcode"
+          defaultContinuous={false}
+          showModeToggle={false}
+          hideSessionCount
+          doneLabel="Close"
+          inputPlaceholder="Type or scan barcode manually..."
+          helperText="Scan the item's barcode with your camera or upload a photo to update the Barcode field."
+          onScanCode={async (rawCode) => {
+            const cleaned = normalizeScannedCode(rawCode);
+            if (!cleaned) {
+              return { status: 'error', code: rawCode, detail: 'Empty barcode detected.' };
+            }
+            setBarcode(cleaned);
+            return {
+              status: 'added',
+              code: cleaned,
+              productName: cleaned,
+              detail: 'Barcode updated — click Save Changes to apply',
+            };
+          }}
+        />
       </div>
     );
   }
@@ -1042,12 +1085,27 @@ export const ProductDetailPage: React.FC<{
 
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">Barcode</label>
-            <input
-              type="text"
-              value={barcode}
-              onChange={(e) => setBarcode(e.target.value)}
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
-            />
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={barcode}
+                onChange={(e) => setBarcode(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') e.preventDefault();
+                }}
+                placeholder="EAN / UPC (type or scan)"
+                className="flex-1 min-w-0 rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+              />
+              <button
+                type="button"
+                onClick={() => setShowBarcodeScanner(true)}
+                title="Scan barcode with camera"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-medium text-blue-700 hover:bg-blue-100 whitespace-nowrap shrink-0"
+              >
+                <ScanBarcode className="h-4 w-4 shrink-0" />
+                <span>Scan</span>
+              </button>
+            </div>
           </div>
 
           <div>
@@ -1538,6 +1596,30 @@ export const ProductDetailPage: React.FC<{
           </div>
         </div>
       )}
+      <BarcodeScannerModal
+        open={showBarcodeScanner}
+        onClose={() => setShowBarcodeScanner(false)}
+        title="Scan Product Barcode"
+        defaultContinuous={false}
+        showModeToggle={false}
+        hideSessionCount
+        doneLabel="Close"
+        inputPlaceholder="Type or scan barcode manually..."
+        helperText="Scan the item's barcode with your camera or upload a photo to update the Barcode field."
+        onScanCode={async (rawCode) => {
+          const cleaned = normalizeScannedCode(rawCode);
+          if (!cleaned) {
+            return { status: 'error', code: rawCode, detail: 'Empty barcode detected.' };
+          }
+          setBarcode(cleaned);
+          return {
+            status: 'added',
+            code: cleaned,
+            productName: cleaned,
+            detail: 'Barcode updated — click Save Changes to apply',
+          };
+        }}
+      />
     </div>
   );
 };

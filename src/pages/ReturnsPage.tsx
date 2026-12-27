@@ -8,13 +8,16 @@ import {
   Download,
   FileText,
   Loader2,
+  QrCode,
   RotateCcw,
   Search,
 } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi, formatPKR, makeIdempotencyKey } from '../lib/format.ts';
+import { extractLookupCodeFromQr } from '../shared/qr.ts';
 import { useAuth } from '../context/AuthContext.tsx';
 import { SkeletonBlock, TableRowsSkeleton } from '../components/Loaders.tsx';
+import { BarcodeScannerModal } from '../components/BarcodeScannerModal.tsx';
 import {
   REFUND_METHOD_LABELS,
   REFUND_METHODS,
@@ -197,6 +200,7 @@ export const ReturnsPage: React.FC<{
   const [idempotencyKey, setIdempotencyKey] = useState(() => makeIdempotencyKey('ret'));
   const [submitting, setSubmitting] = useState(false);
   const [exportingCsv, setExportingCsv] = useState(false);
+  const [showQrScanner, setShowQrScanner] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successReturn, setSuccessReturn] = useState<{
     id: number;
@@ -529,13 +533,24 @@ export const ReturnsPage: React.FC<{
               className="w-full rounded-lg border border-slate-300 pl-9 pr-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
             />
           </div>
-          <button
-            type="submit"
-            disabled={searching}
-            className="rounded-lg bg-blue-700 px-5 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-60 whitespace-nowrap"
-          >
-            {searching ? 'Searching...' : 'Search Original Sale'}
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowQrScanner(true)}
+              title="Scan invoice or receipt QR code"
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-4 py-2 text-sm font-medium text-blue-700 hover:bg-blue-100 whitespace-nowrap shrink-0"
+            >
+              <QrCode className="h-4 w-4 shrink-0" />
+              <span>Scan QR</span>
+            </button>
+            <button
+              type="submit"
+              disabled={searching}
+              className="rounded-lg bg-blue-700 px-5 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-60 whitespace-nowrap shrink-0"
+            >
+              {searching ? 'Searching...' : 'Search Original Sale'}
+            </button>
+          </div>
         </form>
 
         {error && (
@@ -1246,6 +1261,71 @@ export const ReturnsPage: React.FC<{
           </div>
         )}
       </div>
+
+      <BarcodeScannerModal
+        open={showQrScanner}
+        onClose={() => setShowQrScanner(false)}
+        title="Scan Receipt QR for Return"
+        defaultContinuous={false}
+        showModeToggle={false}
+        hideSessionCount
+        doneLabel="Close"
+        inputPlaceholder="Scan or type invoice # / order #..."
+        helperText="Point your camera at the QR code on the customer's invoice or receipt to load it for return."
+        onSearchFallback={(raw) => {
+          const { code } = extractLookupCodeFromQr(raw);
+          setLookupQuery(code);
+          void runLookup(code);
+        }}
+        onScanCode={async (rawCode) => {
+          const { code } = extractLookupCodeFromQr(rawCode);
+          if (!code) {
+            return { status: 'error', code: rawCode, detail: 'Empty QR code payload.' };
+          }
+          setLookupQuery(code);
+          setError(null);
+          setSuccessReturn(null);
+          const res = await apiFetch<{ orders: LookupOrder[] }>(
+            `/api/returns/lookup?q=${encodeURIComponent(code)}`
+          );
+          setLookupResults(res.orders);
+          const exact =
+            res.orders.find(
+              (o) =>
+                o.invoiceNumber.toLowerCase() === code.toLowerCase() ||
+                o.orderNumber.toLowerCase() === code.toLowerCase()
+            ) || (res.orders.length === 1 ? res.orders[0] : null);
+          if (exact) {
+            selectOrder(exact);
+            return {
+              status: 'added',
+              code,
+              productName: `${exact.invoiceNumber} · ${exact.customerName}`,
+              detail: exact.hasReturnableItems
+                ? 'Loaded order for return'
+                : 'Order loaded (all items already returned)',
+              priceLabel: formatPKR(exact.grandTotalPaisa),
+            };
+          }
+          if (res.orders.length > 1) {
+            setSelectedOrder(null);
+            return {
+              status: 'added',
+              code,
+              productName: `${res.orders.length} matching orders`,
+              detail: 'Select the order from the search results list.',
+            };
+          }
+          setSelectedOrder(null);
+          return {
+            status: 'not_found',
+            code,
+            detail: isOwner
+              ? `No active order found matching "${code}".`
+              : `No active branch order found matching "${code}".`,
+          };
+        }}
+      />
     </div>
   );
 };

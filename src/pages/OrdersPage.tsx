@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { ChevronLeft, ChevronRight, Download, Loader2, Search } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Download, Loader2, QrCode, Search } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
+import { extractLookupCodeFromQr } from '../shared/qr.ts';
 import type { UdharChargeCalculation } from '../shared/udhar.ts';
 import { useAuth } from '../context/AuthContext.tsx';
 import { TableRowsSkeleton } from '../components/Loaders.tsx';
+import { BarcodeScannerModal } from '../components/BarcodeScannerModal.tsx';
 
 interface OrderRow {
   id: number;
@@ -67,6 +69,7 @@ export const OrdersPage: React.FC<{
   const [totalPages, setTotalPages] = useState(1);
   const [loading, setLoading] = useState(true);
   const [exportingCsv, setExportingCsv] = useState(false);
+  const [showQrScanner, setShowQrScanner] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const loadOrders = async (targetPage = page) => {
@@ -245,15 +248,26 @@ export const OrdersPage: React.FC<{
           onSubmit={handleSearchSubmit}
           className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3"
         >
-          <div className="relative lg:col-span-2">
-            <Search className="h-4 w-4 text-slate-400 absolute left-3 top-2.5" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search order #, invoice #, customer, phone, CNIC, or product..."
-              className="w-full rounded-lg border border-slate-300 pl-9 pr-3 py-2 text-xs focus:border-blue-600 focus:outline-none"
-            />
+          <div className="relative lg:col-span-2 flex gap-2">
+            <div className="relative flex-1 min-w-0">
+              <Search className="h-4 w-4 text-slate-400 absolute left-3 top-2.5" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search order #, invoice #, customer, phone, CNIC, or product..."
+                className="w-full rounded-lg border border-slate-300 pl-9 pr-3 py-2 text-xs focus:border-blue-600 focus:outline-none"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowQrScanner(true)}
+              title="Scan receipt or invoice QR code"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3 py-2 text-xs font-medium text-white hover:bg-blue-800 whitespace-nowrap shrink-0"
+            >
+              <QrCode className="h-3.5 w-3.5 shrink-0" />
+              <span>Scan QR</span>
+            </button>
           </div>
 
           <select
@@ -474,6 +488,73 @@ export const OrdersPage: React.FC<{
           </div>
         )}
       </div>
+
+      <BarcodeScannerModal
+        open={showQrScanner}
+        onClose={() => setShowQrScanner(false)}
+        title="Scan Invoice / Receipt QR"
+        defaultContinuous={false}
+        showModeToggle={false}
+        hideSessionCount
+        doneLabel="Close"
+        inputPlaceholder="Scan or type invoice # / order #..."
+        helperText="Point your camera at the QR code printed on any VelaCore invoice or receipt to open the order immediately."
+        onSearchFallback={(raw) => {
+          const { code } = extractLookupCodeFromQr(raw);
+          setSearch(code);
+          setPage(1);
+          void loadOrders(1);
+        }}
+        onScanCode={async (rawCode) => {
+          const { code } = extractLookupCodeFromQr(rawCode);
+          if (!code) {
+            return { status: 'error', code: rawCode, detail: 'Empty QR code payload.' };
+          }
+          const params = new URLSearchParams({
+            preset: 'custom',
+            start: '2020-01-01',
+            end: '2099-12-31',
+            page: '1',
+            pageSize: '20',
+            q: code,
+          });
+          const res = await apiFetch<{ orders: OrderRow[] }>(`/api/orders?${params.toString()}`);
+          const exact =
+            res.orders.find(
+              (o) =>
+                o.invoiceNumber.toLowerCase() === code.toLowerCase() ||
+                o.orderNumber.toLowerCase() === code.toLowerCase()
+            ) || (res.orders.length === 1 ? res.orders[0] : null);
+          if (exact) {
+            const targetPath = isOwner ? `/owner/orders/${exact.id}` : `/seller/orders/${exact.id}`;
+            window.setTimeout(() => onNavigate(targetPath), 220);
+            return {
+              status: 'added',
+              code,
+              productName: `${exact.invoiceNumber} · ${exact.orderNumber}`,
+              detail: `Opening order for ${exact.customerName}`,
+              priceLabel: formatPKR(exact.grandTotalPaisa),
+            };
+          }
+          if (res.orders.length > 1) {
+            setSearch(code);
+            setOrders(res.orders);
+            setTotalPages(1);
+            setShowQrScanner(false);
+            return {
+              status: 'added',
+              code,
+              productName: `${res.orders.length} orders found`,
+              detail: `Filtered list by "${code}"`,
+            };
+          }
+          return {
+            status: 'not_found',
+            code,
+            detail: 'No order found matching that QR code in your accessible shop(s).',
+          };
+        }}
+      />
     </div>
   );
 };

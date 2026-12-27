@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, CheckCircle2, Loader2, Sparkles } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, Loader2, ScanBarcode, Sparkles } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
+import { normalizeScannedCode } from '../lib/barcode.ts';
 import { useAuth } from '../context/AuthContext.tsx';
 import { isPathPending, useNavigationStatus } from '../context/NavigationContext.tsx';
 import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
@@ -8,6 +9,7 @@ import {
   ProductImagePicker,
   type SelectedImagePayload,
 } from '../components/ProductImagePicker.tsx';
+import { BarcodeScannerModal } from '../components/BarcodeScannerModal.tsx';
 import {
   PRODUCT_UNIT_GROUPS,
   calcAmountPaisaForQty,
@@ -78,6 +80,7 @@ export const ProductFormPage: React.FC<{
   const [suppliers, setSuppliers] = useState<SupplierOption[]>([]);
   const [sku, setSku] = useState('');
   const [barcode, setBarcode] = useState('');
+  const [showBarcodeScanner, setShowBarcodeScanner] = useState(false);
   const [name, setName] = useState('');
   const [categoryId, setCategoryId] = useState<string>('');
   const [preferredSupplierId, setPreferredSupplierId] = useState<string>('');
@@ -598,17 +601,35 @@ export const ProductFormPage: React.FC<{
             <label className="block text-xs font-medium text-slate-700 mb-1">
               Barcode (optional)
             </label>
-            <input
-              type="text"
-              value={barcode}
-              onChange={(e) => setBarcode(e.target.value)}
-              onKeyDown={(e) => {
-                // Prevent USB barcode scanners sending Enter from submitting prematurely
-                if (e.key === 'Enter') e.preventDefault();
-              }}
-              placeholder="EAN / UPC (scanner ready)"
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-blue-600 focus:outline-none"
-            />
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={barcode}
+                onChange={(e) => {
+                  setBarcode(e.target.value);
+                  clearFieldError('barcode');
+                }}
+                onKeyDown={(e) => {
+                  // Prevent USB barcode scanners sending Enter from submitting prematurely
+                  if (e.key === 'Enter') e.preventDefault();
+                }}
+                placeholder="EAN / UPC (type or scan)"
+                className="flex-1 min-w-0 rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-blue-600 focus:outline-none"
+              />
+              <button
+                type="button"
+                disabled={submitting || needsSelection}
+                onClick={() => setShowBarcodeScanner(true)}
+                title="Scan barcode with camera"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <ScanBarcode className="h-4 w-4 shrink-0" />
+                <span>Scan</span>
+              </button>
+            </div>
+            {fieldErrors.barcode && (
+              <p className="mt-1 text-xs text-rose-600">{fieldErrors.barcode}</p>
+            )}
           </div>
 
           <div>
@@ -992,6 +1013,36 @@ export const ProductFormPage: React.FC<{
           </button>
         </div>
       </form>
+
+      <BarcodeScannerModal
+        open={showBarcodeScanner}
+        onClose={() => setShowBarcodeScanner(false)}
+        title="Scan Product Barcode"
+        defaultContinuous={false}
+        showModeToggle={false}
+        hideSessionCount
+        doneLabel="Close"
+        inputPlaceholder="Type or scan barcode manually..."
+        helperText="Scan the item's barcode with your camera or upload a photo to fill the Barcode field."
+        onScanCode={async (rawCode) => {
+          const cleaned = normalizeScannedCode(rawCode);
+          if (!cleaned) {
+            return {
+              status: 'error',
+              code: rawCode,
+              detail: 'Empty barcode detected. Please try again.',
+            };
+          }
+          setBarcode(cleaned);
+          clearFieldError('barcode');
+          return {
+            status: 'added',
+            code: cleaned,
+            productName: cleaned,
+            detail: 'Barcode filled into form',
+          };
+        }}
+      />
     </div>
   );
 };

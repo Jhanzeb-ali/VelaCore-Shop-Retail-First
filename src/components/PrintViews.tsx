@@ -4,6 +4,7 @@ import { formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import { apiDownload } from '../lib/api.ts';
 import { formatQty } from '../shared/catalog.ts';
 import type { ShopSettings } from '../context/AuthContext.tsx';
+import { QrCodeSvg } from './QrCodeSvg.tsx';
 
 export type PrintPaperSize = '58mm' | '80mm' | 'A4';
 export type InvoiceLayoutStyle = 'classic' | 'compact' | 'modern';
@@ -723,26 +724,63 @@ export const SalesInvoicePrint: React.FC<{
           </div>
         )}
 
-        {/* Footer */}
-        <div
-          className={`print-avoid-break text-center space-y-1 text-[10px] ${
-            isBw
-              ? `text-neutral-900 ${isThermal ? '' : 'border-t border-dashed border-black pt-3'}`
-              : `text-slate-600 ${
-                  isThermal
-                    ? 'rounded bg-slate-50 px-2 py-2'
-                    : 'border-t border-blue-100 bg-slate-50/80 rounded-b-lg -mx-6 -mb-6 sm:-mx-8 sm:-mb-8 px-6 py-4 mt-4'
-                }`
-          }`}
-        >
-          {thankYouMsg && (
-            <p className={`font-semibold ${isBw ? 'text-black' : 'text-blue-900'}`}>
-              {thankYouMsg}
-            </p>
-          )}
-          {showReturnPolicy && returnPolicy && <p>{returnPolicy}</p>}
-          {invoiceFooter && invoiceFooter !== thankYouMsg && <p>{invoiceFooter}</p>}
-        </div>
+        {/* Footer with Scannable QR Code for Rapid Order & Return Lookup */}
+        {isThermal ? (
+          <div
+            className={`print-avoid-break text-center space-y-2 text-[10px] ${
+              isBw
+                ? 'text-neutral-900'
+                : 'text-slate-600 rounded bg-slate-50 px-2 py-2.5'
+            }`}
+          >
+            {invoiceNumber && invoiceNumber !== '—' && (
+              <div className="flex justify-center pt-0.5">
+                <QrCodeSvg
+                  value={invoiceNumber}
+                  size={paperSize === '58mm' ? 76 : 88}
+                  caption={invoiceNumber}
+                  subCaption="Scan for order / return"
+                />
+              </div>
+            )}
+            <div className="space-y-1">
+              {thankYouMsg && (
+                <p className={`font-semibold ${isBw ? 'text-black' : 'text-blue-900'}`}>
+                  {thankYouMsg}
+                </p>
+              )}
+              {showReturnPolicy && returnPolicy && <p>{returnPolicy}</p>}
+              {invoiceFooter && invoiceFooter !== thankYouMsg && <p>{invoiceFooter}</p>}
+            </div>
+          </div>
+        ) : (
+          <div
+            className={`print-avoid-break flex items-center justify-between gap-6 text-[10px] ${
+              isBw
+                ? 'text-neutral-900 border-t border-dashed border-black pt-3'
+                : 'text-slate-600 border-t border-blue-100 bg-slate-50/80 rounded-b-lg -mx-6 -mb-6 sm:-mx-8 sm:-mb-8 px-6 py-4 mt-4'
+            }`}
+          >
+            <div className="space-y-1 flex-1 min-w-0">
+              {thankYouMsg && (
+                <p className={`font-semibold text-xs ${isBw ? 'text-black' : 'text-blue-900'}`}>
+                  {thankYouMsg}
+                </p>
+              )}
+              {showReturnPolicy && returnPolicy && <p>{returnPolicy}</p>}
+              {invoiceFooter && invoiceFooter !== thankYouMsg && <p>{invoiceFooter}</p>}
+            </div>
+            {invoiceNumber && invoiceNumber !== '—' && (
+              <QrCodeSvg
+                value={invoiceNumber}
+                size={84}
+                caption={invoiceNumber}
+                subCaption="Scan for order / return"
+                className="shrink-0"
+              />
+            )}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -892,7 +930,17 @@ export const PaymentReceiptPrint: React.FC<{
           </div>
         </div>
 
-        <div className="text-center text-[10px] text-slate-500">
+        <div className="print-avoid-break text-center space-y-2 text-[10px] text-slate-500">
+          {(receipt.invoiceNumberSnapshot || receipt.receiptNumber) && (
+            <div className="flex justify-center">
+              <QrCodeSvg
+                value={receipt.invoiceNumberSnapshot || receipt.receiptNumber}
+                size={paperSize === '58mm' ? 74 : 84}
+                caption={receipt.invoiceNumberSnapshot || receipt.receiptNumber}
+                subCaption="Scan to open invoice"
+              />
+            </div>
+          )}
           <p>Official payment receipt supplementing invoice {receipt.invoiceNumberSnapshot}.</p>
         </div>
       </div>
@@ -1107,7 +1155,17 @@ export const ReturnReceiptPrint: React.FC<{
           </div>
         </div>
 
-        <div className="text-center text-[10px] text-slate-500">
+        <div className="print-avoid-break text-center space-y-2 text-[10px] text-slate-500">
+          {(returnRecord.invoiceNumber || returnRecord.returnNumber) && (
+            <div className="flex justify-center">
+              <QrCodeSvg
+                value={returnRecord.invoiceNumber || returnRecord.returnNumber}
+                size={paperSize === '58mm' ? 74 : 84}
+                caption={returnRecord.invoiceNumber || returnRecord.returnNumber}
+                subCaption="Scan for original order"
+              />
+            </div>
+          )}
           <p>{settings?.invoiceFooter || 'Thank you for shopping with VelaCore!'}</p>
         </div>
       </div>

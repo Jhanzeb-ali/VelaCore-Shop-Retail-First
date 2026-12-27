@@ -1,5 +1,6 @@
 import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFImage, type PDFPage } from 'pdf-lib';
 import { formatQty } from '../../shared/catalog.ts';
+import { generateQrMatrix } from '../../shared/qr.ts';
 import { loadAssetBufferForPdf } from './image.service.ts';
 import type { getInvoiceDetail, getPaymentReceiptDetail } from './invoice.service.ts';
 
@@ -101,6 +102,64 @@ async function tryEmbedShopLogo(
     return null;
   }
   return null;
+}
+
+/**
+ * Renders a razor-sharp vector QR code directly into a PDF page with a pure white
+ * background quiet zone so thermal and laser printouts scan reliably.
+ */
+function drawQrCodeOnPdf(
+  page: PDFPage,
+  value: string,
+  x: number,
+  yBottom: number,
+  boxSize: number
+): boolean {
+  try {
+    const matrix = generateQrMatrix(value, 1);
+    if (!matrix) return false;
+    const { size, modules } = matrix;
+    const pad = Math.max(2, boxSize * 0.04);
+    const innerSize = boxSize - pad * 2;
+    const cell = innerSize / size;
+
+    page.drawRectangle({
+      x,
+      y: yBottom,
+      width: boxSize,
+      height: boxSize,
+      color: rgb(1, 1, 1),
+      borderColor: rgb(0.8, 0.84, 0.88),
+      borderWidth: 0.5,
+    });
+
+    const black = rgb(0, 0, 0);
+    for (let row = 0; row < size; row++) {
+      let col = 0;
+      while (col < size) {
+        if (!modules[row * size + col]) {
+          col++;
+          continue;
+        }
+        const startCol = col;
+        while (col < size && modules[row * size + col]) {
+          col++;
+        }
+        const runLen = col - startCol;
+        page.drawRectangle({
+          x: x + pad + startCol * cell,
+          y: yBottom + pad + (size - 1 - row) * cell,
+          width: runLen * cell,
+          height: cell,
+          color: black,
+        });
+      }
+    }
+    return true;
+  } catch (err) {
+    console.warn('[PDF QR] Failed rendering QR code:', err instanceof Error ? err.message : err);
+    return false;
+  }
 }
 
 export async function generateInvoicePdfBuffer(
@@ -369,6 +428,37 @@ export async function generateInvoicePdfBuffer(
       });
       y -= smallSize + 3;
     }
+
+    // Scannable QR Code for rapid order/return lookup
+    if (invoice.invoiceNumber) {
+      const qrSize = paperSize === '58mm' ? 64 : 74;
+      ensureSpace(qrSize + 24);
+      y -= 5;
+      const qrX = (pageWidth - qrSize) / 2;
+      if (drawQrCodeOnPdf(page, invoice.invoiceNumber, qrX, y - qrSize, qrSize)) {
+        y -= qrSize + 8;
+        const cap = sanitizeWinAnsi(invoice.invoiceNumber);
+        const capW = fontMonoBold.widthOfTextAtSize(cap, smallSize);
+        page.drawText(cap, {
+          x: Math.max(margin, (pageWidth - capW) / 2),
+          y,
+          size: smallSize,
+          font: fontMonoBold,
+          color: dark,
+        });
+        y -= smallSize + 2;
+        const hint = 'Scan for order / return';
+        const hintW = fontRegular.widthOfTextAtSize(hint, Math.max(5.5, smallSize - 0.8));
+        page.drawText(hint, {
+          x: Math.max(margin, (pageWidth - hintW) / 2),
+          y,
+          size: Math.max(5.5, smallSize - 0.8),
+          font: fontRegular,
+          color: muted,
+        });
+        y -= smallSize + 2;
+      }
+    }
   } else {
     // Professional A4 Layout
     let headerLeftX = margin;
@@ -624,21 +714,49 @@ export async function generateInvoicePdfBuffer(
     page.drawLine({ start: { x: margin, y }, end: { x: pageWidth - margin, y }, thickness: 0.6, color: lineColor });
     y -= 14;
 
-    for (const fl of wrapText(invoice.thankYouMessageSnapshot, fontBold, 9.5, contentWidth)) {
-      ensureSpace(14);
-      page.drawText(fl, { x: margin, y, size: 9.5, font: fontBold, color: dark });
-      y -= 13;
+    const qrSize = 72;
+    const footerTextWidth = contentWidth - qrSize - 24;
+    ensureSpace(qrSize + 28);
+    const footerTopY = y;
+
+    let textY = footerTopY;
+    for (const fl of wrapText(invoice.thankYouMessageSnapshot, fontBold, 9.5, footerTextWidth)) {
+      page.drawText(fl, { x: margin, y: textY, size: 9.5, font: fontBold, color: dark });
+      textY -= 13;
     }
-    for (const pl of wrapText(`Return Policy: ${invoice.returnPolicySnapshot}`, fontRegular, 8.5, contentWidth)) {
-      ensureSpace(12);
-      page.drawText(pl, { x: margin, y, size: 8.5, font: fontRegular, color: muted });
-      y -= 11;
+    for (const pl of wrapText(`Return Policy: ${invoice.returnPolicySnapshot}`, fontRegular, 8.5, footerTextWidth)) {
+      page.drawText(pl, { x: margin, y: textY, size: 8.5, font: fontRegular, color: muted });
+      textY -= 11;
     }
     if (invoice.invoiceFooterSnapshot && invoice.invoiceFooterSnapshot !== invoice.thankYouMessageSnapshot) {
-      for (const ft of wrapText(invoice.invoiceFooterSnapshot, fontRegular, 8.5, contentWidth)) {
-        ensureSpace(12);
-        page.drawText(ft, { x: margin, y, size: 8.5, font: fontRegular, color: muted });
-        y -= 11;
+      for (const ft of wrapText(invoice.invoiceFooterSnapshot, fontRegular, 8.5, footerTextWidth)) {
+        page.drawText(ft, { x: margin, y: textY, size: 8.5, font: fontRegular, color: muted });
+        textY -= 11;
+      }
+    }
+
+    if (invoice.invoiceNumber) {
+      const qrX = pageWidth - margin - qrSize;
+      const qrBottomY = footerTopY - qrSize + 8;
+      if (drawQrCodeOnPdf(page, invoice.invoiceNumber, qrX, qrBottomY, qrSize)) {
+        const cap = sanitizeWinAnsi(invoice.invoiceNumber);
+        const capW = fontMonoBold.widthOfTextAtSize(cap, 7.2);
+        page.drawText(cap, {
+          x: qrX + (qrSize - capW) / 2,
+          y: qrBottomY - 9,
+          size: 7.2,
+          font: fontMonoBold,
+          color: dark,
+        });
+        const hint = 'Scan for order / return';
+        const hintW = fontRegular.widthOfTextAtSize(hint, 6.8);
+        page.drawText(hint, {
+          x: qrX + (qrSize - hintW) / 2,
+          y: qrBottomY - 17,
+          size: 6.8,
+          font: fontRegular,
+          color: muted,
+        });
       }
     }
   }
@@ -660,7 +778,7 @@ export async function generatePaymentReceiptPdfBuffer(receipt: ReceiptData): Pro
   const fontMonoBold = await pdfDoc.embedFont(StandardFonts.CourierBold);
 
   const pageWidth = 420;
-  const pageHeight = branchLabel ? 480 : 460;
+  const pageHeight = branchLabel ? 540 : 520;
   const margin = 32;
   const page = pdfDoc.addPage([pageWidth, pageHeight]);
   const dark = rgb(0.06, 0.09, 0.16);
@@ -733,13 +851,44 @@ export async function generatePaymentReceiptPdfBuffer(receipt: ReceiptData): Pro
   }
 
   y -= 10;
-  page.drawText('Note: This payment receipt supplements your original invoice without altering it.', {
-    x: margin,
-    y,
-    size: 8,
-    font: fontRegular,
-    color: muted,
-  });
+  const receiptQrValue = receipt.invoiceNumberSnapshot || receipt.receiptNumber;
+  const receiptQrSize = 68;
+  const noteMaxW = pageWidth - margin * 2 - receiptQrSize - 16;
+  const noteLines = wrapText(
+    'Note: This payment receipt supplements your original invoice without altering it.',
+    fontRegular,
+    8,
+    noteMaxW
+  );
+  let noteY = y;
+  for (const nl of noteLines) {
+    page.drawText(nl, { x: margin, y: noteY, size: 8, font: fontRegular, color: muted });
+    noteY -= 11;
+  }
+  if (receiptQrValue) {
+    const qrX = pageWidth - margin - receiptQrSize;
+    const qrBottomY = Math.max(margin + 14, y - receiptQrSize + 8);
+    if (drawQrCodeOnPdf(page, receiptQrValue, qrX, qrBottomY, receiptQrSize)) {
+      const cap = sanitizeWinAnsi(receiptQrValue);
+      const capW = fontMonoBold.widthOfTextAtSize(cap, 6.8);
+      page.drawText(cap, {
+        x: qrX + (receiptQrSize - capW) / 2,
+        y: qrBottomY - 9,
+        size: 6.8,
+        font: fontMonoBold,
+        color: dark,
+      });
+      const hint = 'Scan to open invoice';
+      const hintW = fontRegular.widthOfTextAtSize(hint, 6.4);
+      page.drawText(hint, {
+        x: qrX + (receiptQrSize - hintW) / 2,
+        y: qrBottomY - 16,
+        size: 6.4,
+        font: fontRegular,
+        color: muted,
+      });
+    }
+  }
 
   const pdfBytes = await pdfDoc.save();
   return Buffer.from(pdfBytes);

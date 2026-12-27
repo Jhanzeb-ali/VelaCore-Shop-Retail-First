@@ -53,6 +53,12 @@ interface BarcodeScannerModalProps {
   onScanCode: (code: string) => Promise<ScanOutcome>;
   onSearchFallback?: (code: string) => void;
   title?: string;
+  defaultContinuous?: boolean;
+  showModeToggle?: boolean;
+  inputPlaceholder?: string;
+  helperText?: string;
+  doneLabel?: string;
+  hideSessionCount?: boolean;
 }
 
 interface NativeBarcodeDetectorResult {
@@ -108,6 +114,12 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
   onScanCode,
   onSearchFallback,
   title = 'Scan Product Barcode',
+  defaultContinuous = true,
+  showModeToggle = true,
+  inputPlaceholder = 'Type or scan barcode / SKU manually...',
+  helperText = 'Supports EAN-13, EAN-8, UPC-A, UPC-E, Code 128, Code 39, ITF, Codabar, and QR codes.',
+  doneLabel = 'Done Scanning',
+  hideSessionCount = false,
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -134,7 +146,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
-  const [continuousMode, setContinuousMode] = useState(true);
+  const [continuousMode, setContinuousMode] = useState(defaultContinuous);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => getScannerSoundEnabled());
   const [manualCode, setManualCode] = useState('');
   const [busyLookup, setBusyLookup] = useState(false);
@@ -452,6 +464,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
     lastScannedRef.current = null;
     setLastOutcome(null);
     setSessionAddedCount(0);
+    setContinuousMode(defaultContinuous);
     setManualCode('');
     setScanFlash(null);
     void startCamera({ facing: facingMode, deviceId: selectedDeviceId || undefined });
@@ -600,7 +613,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
             <h3 className="font-display text-sm sm:text-base font-semibold text-slate-900 truncate">
               {title}
             </h3>
-            {sessionAddedCount > 0 && (
+            {!hideSessionCount && sessionAddedCount > 0 && (
               <span className="text-xs font-mono text-emerald-700 tabular-nums shrink-0">
                 · {sessionAddedCount} added
               </span>
@@ -720,30 +733,34 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
 
           {/* Camera controls & scan mode */}
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div
-              role="group"
-              aria-label="Scan mode"
-              className="inline-flex items-center rounded-lg bg-slate-100 p-0.5 border border-slate-200"
-            >
-              <button
-                type="button"
-                onClick={() => setContinuousMode(true)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                  continuousMode ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-                }`}
+            {showModeToggle ? (
+              <div
+                role="group"
+                aria-label="Scan mode"
+                className="inline-flex items-center rounded-lg bg-slate-100 p-0.5 border border-slate-200"
               >
-                Continuous
-              </button>
-              <button
-                type="button"
-                onClick={() => setContinuousMode(false)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                  !continuousMode ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Single Item
-              </button>
-            </div>
+                <button
+                  type="button"
+                  onClick={() => setContinuousMode(true)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    continuousMode ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Continuous
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setContinuousMode(false)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    !continuousMode ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Single Item
+                </button>
+              </div>
+            ) : (
+              <span className="text-xs text-slate-500">Single scan · auto-fills on detect</span>
+            )}
 
             <div className="flex items-center gap-1.5">
               {torchSupported && !cameraError && (
@@ -870,7 +887,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
                   type="text"
                   value={manualCode}
                   onChange={(e) => setManualCode(e.target.value)}
-                  placeholder="Type or scan barcode / SKU manually..."
+                  placeholder={inputPlaceholder}
                   className="w-full rounded-lg border border-slate-300 pl-8 pr-3 py-2 text-xs font-mono focus:border-blue-600 focus:outline-none"
                 />
               </div>
@@ -880,12 +897,10 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
                 className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
               >
                 {busyLookup && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                Add
+                {continuousMode ? 'Add' : 'Apply'}
               </button>
             </div>
-            <p className="text-[11px] text-slate-500 mt-1.5">
-              Supports EAN-13, EAN-8, UPC-A, UPC-E, Code 128, Code 39, ITF, Codabar, and QR codes.
-            </p>
+            <p className="text-[11px] text-slate-500 mt-1.5">{helperText}</p>
           </form>
         </div>
 
@@ -899,7 +914,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
             onClick={onClose}
             className="rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap shrink-0"
           >
-            Done Scanning
+            {doneLabel}
           </button>
         </div>
       </div>
