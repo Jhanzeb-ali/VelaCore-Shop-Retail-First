@@ -7,7 +7,7 @@ import {
   getRuntimeTables,
   getRuntimeTursoClient,
 } from '../../db/runtime.ts';
-import type { AutomationJobName } from '../../shared/catalog.ts';
+import { formatQty, type AutomationJobName } from '../../shared/catalog.ts';
 import { withLockLease } from '../lib/turso/primitives.ts';
 import {
   diffKarachiDays,
@@ -939,7 +939,7 @@ export async function generateWeeklySummary() {
       db
         .select({
           productName: orderItems.productNameSnapshot,
-          unitsSold: sqlCastInt(sql`coalesce(sum(${orderItems.quantity}), 0)`),
+          unitsSold: sql<number>`ROUND(coalesce(sum(${orderItems.quantity}), 0), 3)`,
           revenuePaisa: sqlCastInt(sql`coalesce(sum(${orderItems.netLineTotalPaisa}), 0)`),
         })
         .from(orderItems)
@@ -1020,7 +1020,7 @@ export async function generateWeeklySummary() {
     const supplierPayablesPaisa = Number(supPayablesRow?.payablesPaisa || 0);
     const bestSellersText =
       topProducts.length > 0
-        ? topProducts.map((t) => `${t.productName} (${t.unitsSold}u)`).join(', ')
+        ? topProducts.map((t) => `${t.productName} (${formatQty(t.unitsSold)}u)`).join(', ')
         : 'None';
 
     const summaryPayload = {

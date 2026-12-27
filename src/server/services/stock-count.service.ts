@@ -15,6 +15,13 @@ import { lockProductAndBalance } from './inventory.service.ts';
 import { postInventoryAdjustmentJournalInTx } from './accounting.service.ts';
 import { triggerStockCountCompletedNotificationSafe } from './notification-triggers.service.ts';
 import { assertShopActiveForWrite, ShopAccessError } from './shop-scope.service.ts';
+import {
+  addQty,
+  calcAmountPaisaForQty,
+  compareQty,
+  normalizeQty,
+  subQty,
+} from '../../shared/catalog.ts';
 
 class StockCountAbortError extends Error {
   readonly payload: {
@@ -88,7 +95,7 @@ export async function listStockCounts(params: {
         totalLines: sql<number>`(SELECT CAST(COUNT(*) AS INTEGER) FROM stock_count_items sci WHERE sci.stock_count_id = ${stockCounts.id})`,
         countedLines: sql<number>`(SELECT CAST(COUNT(*) AS INTEGER) FROM stock_count_items sci WHERE sci.stock_count_id = ${stockCounts.id} AND sci.counted_quantity IS NOT NULL)`,
         varianceLines: sql<number>`(SELECT CAST(COUNT(*) AS INTEGER) FROM stock_count_items sci WHERE sci.stock_count_id = ${stockCounts.id} AND sci.counted_quantity IS NOT NULL AND sci.difference_quantity != 0)`,
-        netVarianceQty: sql<number>`COALESCE((SELECT CAST(SUM(sci.difference_quantity) AS INTEGER) FROM stock_count_items sci WHERE sci.stock_count_id = ${stockCounts.id}), 0)`,
+        netVarianceQty: sql<number>`COALESCE((SELECT ROUND(SUM(sci.difference_quantity), 3) FROM stock_count_items sci WHERE sci.stock_count_id = ${stockCounts.id}), 0)`,
       })
       .from(stockCounts)
       .leftJoin(shops, eq(stockCounts.shopId, shops.id))
@@ -477,13 +484,17 @@ export async function getStockCountDetail(
   const isOwner = actor?.role === 'owner';
 
   const enrichedItems = items.map((it) => {
-    const liveSystemQty =
-      it.batchId !== null ? Number(it.liveBatchRemainingQty ?? 0) : Number(it.liveProductOnHandQty ?? 0);
-    const hasLiveDrift = session.status === 'in_progress' && liveSystemQty !== it.expectedQuantity;
-    const variancePaisa =
+    const liveSystemQty = normalizeQty(
+      it.batchId !== null ? Number(it.liveBatchRemainingQty ?? 0) : Number(it.liveProductOnHandQty ?? 0)
+    );
+    const hasLiveDrift =
+      session.status === 'in_progress' && compareQty(liveSystemQty, it.expectedQuantity) !== 0;
+    const rawDiffPaisa =
       it.countedQuantity !== null
-        ? Number(BigInt(it.differenceQuantity) * BigInt(Math.max(0, Number(it.wacPaisa || 0))))
+        ? calcAmountPaisaForQty(Math.max(0, Number(it.wacPaisa || 0)), Math.abs(it.differenceQuantity))
         : 0;
+    const variancePaisa =
+      it.differenceQuantity < 0 ? -rawDiffPaisa : rawDiffPaisa;
     if (!isOwner) {
       const { wacPaisa: _hiddenWac, ...safeItem } = it;
       void _hiddenWac;
@@ -583,15 +594,19 @@ export async function updateStockCountItems(
           error: `Stock count item #${upd.itemId} does not belong to this session`,
         };
       }
-      const diff =
+      const countedNormalized =
         upd.countedQuantity !== null && upd.countedQuantity !== undefined
-          ? upd.countedQuantity - target.expectedQuantity
+          ? normalizeQty(upd.countedQuantity)
+          : null;
+      const diff =
+        countedNormalized !== null
+          ? subQty(countedNormalized, target.expectedQuantity)
           : 0;
 
       await tx
         .update(stockCountItems)
         .set({
-          countedQuantity: upd.countedQuantity,
+          countedQuantity: countedNormalized,
           differenceQuantity: diff,
           adjustmentReason:
             upd.adjustmentReason !== undefined ? upd.adjustmentReason?.trim() || null : target.adjustmentReason,
@@ -924,12 +939,13 @@ export async function completeStockCount(
     const discrepancyNoteRequired = settingsRow?.stockCountDiscrepancyNoteRequired ?? true;
 
     for (const it of items) {
-      const liveQty =
+      const liveQty = normalizeQty(
         it.batchId !== null
           ? lockedBatches.get(it.batchId)?.remainingQuantity ?? 0
-          : lockedByProduct.get(it.productId)!.balance.quantityOnHand;
+          : lockedByProduct.get(it.productId)!.balance.quantityOnHand
+      );
 
-      if (liveQty !== it.expectedQuantity) {
+      if (compareQty(liveQty, it.expectedQuantity) !== 0) {
         staleItems.push({
           itemId: it.id,
           productId: it.productId,
@@ -940,8 +956,8 @@ export async function completeStockCount(
         });
       }
 
-      const effectiveDelta = it.countedQuantity! - liveQty;
-      if (effectiveDelta !== 0 && discrepancyNoteRequired) {
+      const effectiveDelta = subQty(it.countedQuantity!, liveQty);
+      if (compareQty(effectiveDelta, 0) !== 0 && discrepancyNoteRequired) {
         const hasReason = Boolean(
           it.adjustmentReason?.trim() || it.notes?.trim() || input.notes?.trim() || sc.notes?.trim()
         );
@@ -985,24 +1001,25 @@ export async function completeStockCount(
     // Track running product balance per product across multi-batch count lines
     const runningOnHandByProduct = new Map<number, number>();
     for (const pid of distinctProductIds) {
-      runningOnHandByProduct.set(pid, lockedByProduct.get(pid)!.balance.quantityOnHand);
+      runningOnHandByProduct.set(pid, normalizeQty(lockedByProduct.get(pid)!.balance.quantityOnHand));
     }
 
     for (const it of items) {
-      const counted = it.countedQuantity!;
-      const liveLineQty =
+      const counted = normalizeQty(it.countedQuantity!);
+      const liveLineQty = normalizeQty(
         it.batchId !== null
           ? lockedBatches.get(it.batchId)?.remainingQuantity ?? 0
-          : runningOnHandByProduct.get(it.productId)!;
+          : runningOnHandByProduct.get(it.productId)!
+      );
 
-      const delta = counted - liveLineQty;
-      const hadConcurrentDrift = liveLineQty !== it.expectedQuantity;
+      const delta = subQty(counted, liveLineQty);
+      const hadConcurrentDrift = compareQty(liveLineQty, it.expectedQuantity) !== 0;
 
-      if (delta === 0) {
+      if (compareQty(delta, 0) === 0) {
         await tx
           .update(stockCountItems)
           .set({
-            differenceQuantity: counted - it.expectedQuantity,
+            differenceQuantity: subQty(counted, it.expectedQuantity),
             concurrentMovementDetected: hadConcurrentDrift,
             currentSystemQtyAtConfirm: liveLineQty,
             updatedAt: now,
@@ -1013,8 +1030,8 @@ export async function completeStockCount(
 
       const lockedProd = lockedByProduct.get(it.productId)!;
       const prevOnHand = runningOnHandByProduct.get(it.productId)!;
-      const newOnHand = prevOnHand + delta;
-      if (newOnHand < 0) {
+      const newOnHand = addQty(prevOnHand, delta);
+      if (compareQty(newOnHand, 0) < 0) {
         throw new StockCountAbortError({
           ok: false,
           status: 400,
@@ -1027,15 +1044,15 @@ export async function completeStockCount(
         lockedProd.balance.weightedAverageCostPaisa > 0
           ? lockedProd.balance.weightedAverageCostPaisa
           : lockedProd.product.purchasePricePaisa;
-      const totalCostPaisa = Number(BigInt(Math.abs(delta)) * BigInt(currentWac));
+      const totalCostPaisa = calcAmountPaisaForQty(Math.max(0, currentWac), Math.abs(delta));
 
       let targetBatchId = it.batchId;
       let targetBatchNumber = it.batchNumberSnapshot;
 
       if (it.batchId !== null) {
         const b = lockedBatches.get(it.batchId)!;
-        const nextBatchQty = b.remainingQuantity + delta;
-        if (nextBatchQty < 0) {
+        const nextBatchQty = addQty(b.remainingQuantity, delta);
+        if (compareQty(nextBatchQty, 0) < 0) {
           throw new StockCountAbortError({
             ok: false,
             status: 400,
@@ -1044,7 +1061,7 @@ export async function completeStockCount(
           });
         }
         const nextStatus =
-          nextBatchQty === 0 ? 'depleted' : b.status === 'depleted' ? 'active' : b.status;
+          compareQty(nextBatchQty, 0) === 0 ? 'depleted' : b.status === 'depleted' ? 'active' : b.status;
         await tx
           .update(inventoryBatches)
           .set({
@@ -1139,7 +1156,7 @@ export async function completeStockCount(
         .where(eq(stockCountItems.id, it.id));
 
       adjustmentsApplied += 1;
-      totalAbsVarianceUnits += Math.abs(delta);
+      totalAbsVarianceUnits = addQty(totalAbsVarianceUnits, Math.abs(delta));
       if (delta < 0) {
         totalLossCostPaisa += totalCostPaisa;
       }

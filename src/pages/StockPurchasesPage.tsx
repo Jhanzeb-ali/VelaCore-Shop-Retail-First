@@ -3,12 +3,14 @@ import {
   Building2,
   Edit2,
   Eye,
+  Loader2,
   Plus,
   Search,
   ShoppingBag,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import { useAuth } from '../context/AuthContext.tsx';
+import { isPathPending, useNavigationStatus } from '../context/NavigationContext.tsx';
 import { useShopScope } from '../context/ShopScopeContext.tsx';
 import { formatDateKarachi, formatPKR } from '../lib/format.ts';
 import { OwnerShopTabs, ShopBadge } from '../components/ShopBadge.tsx';
@@ -66,6 +68,7 @@ export const StockPurchasesPage: React.FC<{ onNavigate: (path: string) => void }
   const { isAllShopsMode } = useShopScope();
   const showShopCol = isOwner && isAllShopsMode;
   const base = isOwner ? '/owner' : '/seller';
+  const { isNavigating, pendingPath } = useNavigationStatus();
 
   const [purchases, setPurchases] = useState<PurchaseRow[]>([]);
   const [pagination, setPagination] = useState({ total: 0, page: 1, pageSize: 20, totalPages: 1 });
@@ -141,19 +144,29 @@ export const StockPurchasesPage: React.FC<{ onNavigate: (path: string) => void }
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            disabled={isNavigating}
             onClick={() => onNavigate(`${base}/suppliers`)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap disabled:opacity-60"
           >
-            <Building2 className="h-3.5 w-3.5" />
-            Suppliers
+            {isPathPending(`${base}/suppliers`, pendingPath, isNavigating) ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-700" />
+            ) : (
+              <Building2 className="h-3.5 w-3.5" />
+            )}
+            {isPathPending(`${base}/suppliers`, pendingPath, isNavigating) ? 'Opening...' : 'Suppliers'}
           </button>
           <button
             type="button"
+            disabled={isNavigating}
             onClick={() => onNavigate(`${base}/purchases/new`)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 whitespace-nowrap disabled:opacity-75"
           >
-            <Plus className="h-3.5 w-3.5" />
-            New Purchase
+            {isPathPending(`${base}/purchases/new`, pendingPath, isNavigating) ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Plus className="h-3.5 w-3.5" />
+            )}
+            {isPathPending(`${base}/purchases/new`, pendingPath, isNavigating) ? 'Opening...' : 'New Purchase'}
           </button>
         </div>
       </div>
@@ -374,19 +387,29 @@ export const StockPurchasesPage: React.FC<{ onNavigate: (path: string) => void }
                         <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
+                            disabled={isNavigating}
                             onClick={() => onNavigate(`${base}/purchases/${p.id}`)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-60"
                           >
-                            <Eye className="h-3 w-3" />
-                            View
+                            {isPathPending(`${base}/purchases/${p.id}`, pendingPath, isNavigating) ? (
+                              <Loader2 className="h-3 w-3 animate-spin text-blue-700" />
+                            ) : (
+                              <Eye className="h-3 w-3" />
+                            )}
+                            {isPathPending(`${base}/purchases/${p.id}`, pendingPath, isNavigating) ? 'Opening...' : 'View'}
                           </button>
                           {isOwner && p.purchaseStatus === 'draft' && (
                             <button
                               type="button"
+                              disabled={isNavigating}
                               onClick={() => onNavigate(`/owner/purchases/${p.id}/edit`)}
-                              className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-100"
+                              className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-60"
                             >
-                              <Edit2 className="h-3 w-3" />
+                              {isPathPending(`/owner/purchases/${p.id}/edit`, pendingPath, isNavigating) ? (
+                                <Loader2 className="h-3 w-3 animate-spin text-blue-700" />
+                              ) : (
+                                <Edit2 className="h-3 w-3" />
+                              )}
                               Edit
                             </button>
                           )}

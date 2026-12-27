@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { PRODUCT_UNITS, parsePkrToPaisaStrict } from '../../../shared/catalog.ts';
+import { nonNegativeQuantitySchema } from './quantity.ts';
 
 export function normalizeCategoryName(name: string): string {
   return name.trim().replace(/\s+/g, ' ').toLowerCase();
@@ -94,13 +95,8 @@ export const createProductSchema = z.object({
   unit: z.enum(PRODUCT_UNITS).default('Piece'),
   purchasePricePkr: priceInputSchema,
   sellingPricePkr: priceInputSchema,
-  openingQty: z
-    .number()
-    .int('Opening stock must be a whole number')
-    .min(0, 'Opening stock cannot be negative')
-    .max(1_000_000, 'Opening stock cannot exceed 1,000,000')
-    .default(0),
-  minStockLevel: z.number().int().min(0, 'Minimum stock threshold cannot be negative').default(5),
+  openingQty: nonNegativeQuantitySchema('Opening stock').default(0),
+  minStockLevel: nonNegativeQuantitySchema('Minimum stock threshold').default(5),
   batchTrackingEnabled: z.boolean().optional().default(false),
   expiryTrackingEnabled: z.boolean().optional().default(false),
   defaultExpiryAlertDays: z.coerce
@@ -110,13 +106,7 @@ export const createProductSchema = z.object({
     .max(365, 'Expiry alert days cannot exceed 365')
     .optional()
     .default(30),
-  targetStockLevel: z.coerce
-    .number()
-    .int()
-    .min(0, 'Target stock level cannot be negative')
-    .max(1_000_000)
-    .optional()
-    .default(0),
+  targetStockLevel: nonNegativeQuantitySchema('Target stock level').optional().default(0),
   preferredSupplierId: z.number().int().positive('Invalid preferred supplier').optional().nullable(),
   openingBatchNumber: z.string().trim().max(80).optional().nullable(),
   openingManufacturingDate: z
@@ -149,7 +139,7 @@ export const updateProductSchema = z.object({
   unit: z.enum(PRODUCT_UNITS).optional(),
   purchasePricePkr: priceInputSchema.optional(),
   sellingPricePkr: priceInputSchema.optional(),
-  minStockLevel: z.number().int().min(0, 'Minimum stock threshold cannot be negative').optional(),
+  minStockLevel: nonNegativeQuantitySchema('Minimum stock threshold').optional(),
   batchTrackingEnabled: z.boolean().optional(),
   expiryTrackingEnabled: z.boolean().optional(),
   defaultExpiryAlertDays: z.coerce
@@ -158,12 +148,7 @@ export const updateProductSchema = z.object({
     .min(1, 'Expiry alert days must be at least 1')
     .max(365, 'Expiry alert days cannot exceed 365')
     .optional(),
-  targetStockLevel: z.coerce
-    .number()
-    .int()
-    .min(0, 'Target stock level cannot be negative')
-    .max(1_000_000)
-    .optional(),
+  targetStockLevel: nonNegativeQuantitySchema('Target stock level').optional(),
   preferredSupplierId: z.number().int().positive('Invalid preferred supplier').optional().nullable(),
   priceChangeReason: z.string().trim().max(200).optional().nullable(),
 });

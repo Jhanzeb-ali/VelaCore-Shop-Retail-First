@@ -28,6 +28,7 @@ import {
   triggerShopkeeperProductChangeNotificationSafe,
   type ShopkeeperProductDiff,
 } from './notification-triggers.service.ts';
+import { calcAmountPaisaForQty, formatQty } from '../../shared/catalog.ts';
 
 function formatPkrForDiff(paisa: number | null | undefined): string {
   const num = Number(paisa ?? 0) / 100;
@@ -255,7 +256,7 @@ export async function listProducts(params: {
       const onHandQty = Number(p.currentQty ?? 0);
       const saleableQty = bd ? bd.saleableQty : Math.max(0, onHandQty);
       const wac = Number(p.weightedAverageCostPaisa ?? p.purchasePricePaisa ?? 0);
-      const valuation = Number(BigInt(Math.max(0, onHandQty)) * BigInt(Math.max(0, wac)));
+      const valuation = calcAmountPaisaForQty(Math.max(0, wac), Math.max(0, onHandQty));
       const stockState: 'out' | 'low' | 'in' =
         saleableQty <= 0 ? 'out' : saleableQty <= p.minStockLevel ? 'low' : 'in';
 
@@ -484,7 +485,7 @@ export async function getProductDetail(
   const saleableQty = bd ? bd.saleableQty : Math.max(0, onHandQty);
 
   const wac = Number(raw.weightedAverageCostPaisa ?? raw.purchasePricePaisa ?? 0);
-  const valuation = Number(BigInt(Math.max(0, onHandQty)) * BigInt(Math.max(0, wac)));
+  const valuation = calcAmountPaisaForQty(Math.max(0, wac), Math.max(0, onHandQty));
   const stockState: 'out' | 'low' | 'in' =
     saleableQty <= 0 ? 'out' : saleableQty <= raw.minStockLevel ? 'low' : 'in';
 
@@ -508,8 +509,9 @@ export async function getProductDetail(
     ...b,
     effectiveStatus: getEffectiveBatchStatus(b.status, b.remainingQuantity, b.expiryDate, todayYmd),
     daysUntilExpiry: b.expiryDate ? diffKarachiDays(todayYmd, b.expiryDate) : null,
-    remainingCostValuePaisa: Number(
-      BigInt(Math.max(0, b.remainingQuantity)) * BigInt(Math.max(0, b.unitCostSnapshotPaisa))
+    remainingCostValuePaisa: calcAmountPaisaForQty(
+      Math.max(0, b.unitCostSnapshotPaisa),
+      Math.max(0, b.remainingQuantity)
     ),
   }));
 
@@ -919,7 +921,7 @@ export async function createProduct(
           })
           .returning();
 
-        const totalCostPaisa = Number(BigInt(input.openingQty) * BigInt(input.purchasePricePkr));
+        const totalCostPaisa = calcAmountPaisaForQty(input.purchasePricePkr, input.openingQty);
         const [openingMovement] = await tx
           .insert(inventoryMovements)
           .values({
@@ -979,7 +981,7 @@ export async function createProduct(
         { field: 'name', label: 'Name', before: '—', after: created.name },
         { field: 'sku', label: 'SKU', before: '—', after: created.sku },
         { field: 'sellingPricePaisa', label: 'Selling Price', before: '—', after: formatPkrForDiff(created.sellingPricePaisa) },
-        { field: 'openingQty', label: 'Opening Stock', before: '0', after: `${input.openingQty} ${created.unit}` },
+        { field: 'openingQty', label: 'Opening Stock', before: '0', after: `${formatQty(input.openingQty)} ${created.unit}` },
       ];
       await triggerShopkeeperProductChangeNotificationSafe({
         shopId: targetShopId,
@@ -988,7 +990,7 @@ export async function createProduct(
         sku: created.sku,
         actorUserId: actor.id,
         eventKind: 'PRODUCT_CREATED',
-        summary: `New product added · Price: ${formatPkrForDiff(created.sellingPricePaisa)} · Opening Qty: ${input.openingQty} ${created.unit}`,
+        summary: `New product added · Price: ${formatPkrForDiff(created.sellingPricePaisa)} · Opening Qty: ${formatQty(input.openingQty)} ${created.unit}`,
         diffs: openingDiffs,
         occurredAt: new Date().toISOString(),
       });

@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useCallback } from 'react';
-import { useRouter } from 'next/navigation';
+import React from 'react';
+import { useShellNavigate } from '../AppShell.tsx';
 import { CustomersPage } from '@velacore/pages/CustomersPage.tsx';
 import { CustomerReportsPage } from '@velacore/pages/CustomerReportsPage.tsx';
 import { CustomerDetailPage } from '@velacore/pages/CustomerDetailPage.tsx';
@@ -33,13 +33,7 @@ import type { ReportCategoryId } from '@velacore/components/ReportFilterBar.tsx'
 import type { SettingsSectionId } from '@velacore/components/settings/types.ts';
 
 function useNav() {
-  const router = useRouter();
-  return useCallback(
-    (nextPath: string) => {
-      router.push(nextPath.startsWith('/') ? nextPath : `/${nextPath}`);
-    },
-    [router]
-  );
+  return useShellNavigate();
 }
 
 export function CustomersView() {

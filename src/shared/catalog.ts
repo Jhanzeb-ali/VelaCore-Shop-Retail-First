@@ -391,6 +391,167 @@ export function parsePkrToPaisaStrict(value: string | number): number {
   return paisa;
 }
 
+export const QTY_SCALE = 1000;
+export const MAX_DECIMAL_QTY = 1_000_000;
+
+export function toMilliQty(qty: number): number {
+  if (!Number.isFinite(qty)) return 0;
+  const milli = Math.round(qty * QTY_SCALE);
+  return milli === 0 ? 0 : milli;
+}
+
+export function fromMilliQty(milli: number): number {
+  if (!Number.isFinite(milli)) return 0;
+  const val = Math.round(milli) / QTY_SCALE;
+  return val === 0 ? 0 : val;
+}
+
+export function normalizeQty(qty: number): number {
+  return fromMilliQty(toMilliQty(qty));
+}
+
+export function addQty(a: number, b: number): number {
+  return fromMilliQty(toMilliQty(a) + toMilliQty(b));
+}
+
+export function subQty(a: number, b: number): number {
+  return fromMilliQty(toMilliQty(a) - toMilliQty(b));
+}
+
+export function compareQty(a: number, b: number): -1 | 0 | 1 {
+  const diff = toMilliQty(a) - toMilliQty(b);
+  if (diff < 0) return -1;
+  if (diff > 0) return 1;
+  return 0;
+}
+
+export function formatQty(
+  qty: number | null | undefined,
+  options?: { grouped?: boolean; decimalsWhenDecimal?: boolean }
+): string {
+  const milli = toMilliQty(Number(qty ?? 0));
+  const negative = milli < 0;
+  const absMilli = Math.abs(milli);
+  const whole = Math.floor(absMilli / QTY_SCALE);
+  const frac = absMilli % QTY_SCALE;
+  const wholeStr = options?.grouped ? whole.toLocaleString('en-PK') : String(whole);
+  const sign = negative && absMilli > 0 ? '-' : '';
+  if (frac === 0) {
+    return `${sign}${wholeStr}`;
+  }
+  const fracTrimmed = String(frac).padStart(3, '0').replace(/0+$/, '');
+  return `${sign}${wholeStr}.${fracTrimmed}`;
+}
+
+export function parseQuantityStrict(
+  value: string | number,
+  options?: {
+    allowZero?: boolean;
+    min?: number;
+    max?: number;
+    label?: string;
+  }
+): number {
+  const label = options?.label || 'Quantity';
+  const allowZero = options?.allowZero ?? false;
+  const min = options?.min ?? (allowZero ? 0 : 0.001);
+  const max = options?.max ?? MAX_DECIMAL_QTY;
+
+  if (typeof value === 'number' && !Number.isFinite(value)) {
+    throw new Error(`${label} must be a valid number`);
+  }
+  const raw = typeof value === 'number' ? String(value) : value.trim();
+  if (!raw) {
+    throw new Error(`${label} is required`);
+  }
+  if (raw.startsWith('-')) {
+    throw new Error(`${label} cannot be negative`);
+  }
+  const match = raw.match(/^(\d+)(?:\.(\d{1,3}))?$/);
+  if (!match) {
+    throw new Error(`${label} must be a valid number with up to 3 decimal places`);
+  }
+  const whole = Number(match[1]);
+  const frac = Number((match[2] || '').padEnd(3, '0'));
+  const milli = whole * QTY_SCALE + frac;
+  const qty = milli / QTY_SCALE;
+
+  if (!allowZero && milli <= 0) {
+    throw new Error(`${label} must be greater than zero`);
+  }
+  if (milli < toMilliQty(min)) {
+    throw new Error(`${label} must be at least ${formatQty(min)}`);
+  }
+  if (qty > max) {
+    throw new Error(`${label} cannot exceed ${max.toLocaleString('en-PK')}`);
+  }
+  return qty;
+}
+
+function divBigIntHalfAwayFromZero(numerator: bigint, denominator: bigint): number {
+  if (denominator === 0n) return 0;
+  const sign = (numerator < 0n) !== (denominator < 0n) ? -1n : 1n;
+  const absNum = numerator < 0n ? -numerator : numerator;
+  const absDen = denominator < 0n ? -denominator : denominator;
+  const quotient = absNum / absDen;
+  const remainder = absNum % absDen;
+  const rounded = remainder * 2n >= absDen ? quotient + 1n : quotient;
+  return Number(sign * rounded);
+}
+
+/**
+ * Exact paisa calculation for decimal quantities scaled by 1/1000 milli-units.
+ * Uses BigInt multiplication + half-away-from-zero rounding to prevent float drift.
+ */
+export function calcAmountPaisaForQty(unitPaisa: number, qty: number): number {
+  const unit = BigInt(Math.round(unitPaisa));
+  const milli = BigInt(toMilliQty(qty));
+  if (unit === 0n || milli === 0n) return 0;
+  return divBigIntHalfAwayFromZero(unit * milli, BigInt(QTY_SCALE));
+}
+
+/**
+ * Allocates a total paisa amount proportionally using exact milli-unit quantities
+ * (e.g. partial return of 1.25 meters out of 4.5 meters purchased).
+ */
+export function allocateProportionalPaisa(
+  totalPaisa: number,
+  partQty: number,
+  wholeQty: number
+): number {
+  const total = BigInt(Math.round(totalPaisa));
+  const partMilli = BigInt(toMilliQty(partQty));
+  const wholeMilli = BigInt(toMilliQty(wholeQty));
+  if (total === 0n || partMilli === 0n || wholeMilli <= 0n) return 0;
+  return divBigIntHalfAwayFromZero(total * partMilli, wholeMilli);
+}
+
+/**
+ * Exact Weighted Average Cost calculation in paisa/unit supporting decimal quantities.
+ */
+export function calcWeightedAverageCostPaisaDecimal(
+  existingQty: number,
+  existingWacPaisa: number,
+  receivedQty: number,
+  receivedTotalCostPaisa: number
+): number {
+  const safeExistingMilli = Math.max(0, toMilliQty(existingQty));
+  const safeReceivedMilli = Math.max(0, toMilliQty(receivedQty));
+  const totalMilli = safeExistingMilli + safeReceivedMilli;
+  if (totalMilli <= 0) {
+    return safeReceivedMilli > 0
+      ? divBigIntHalfAwayFromZero(
+          BigInt(Math.round(receivedTotalCostPaisa)) * BigInt(QTY_SCALE),
+          BigInt(safeReceivedMilli)
+        )
+      : Math.round(existingWacPaisa);
+  }
+  const numerator =
+    BigInt(Math.max(0, Math.round(existingWacPaisa))) * BigInt(safeExistingMilli) +
+    BigInt(Math.max(0, Math.round(receivedTotalCostPaisa))) * BigInt(QTY_SCALE);
+  return divBigIntHalfAwayFromZero(numerator, BigInt(totalMilli));
+}
+
 export function formatMovementTypeLabel(movementType: string): string {
   return MOVEMENT_TYPE_LABELS[movementType] || movementType.replace(/_/g, ' ');
 }

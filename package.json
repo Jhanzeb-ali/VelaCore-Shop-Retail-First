@@ -29,6 +29,8 @@
     "@libsql/client": "^0.18.0",
     "@node-rs/argon2": "^2.2.2",
     "@tailwindcss/postcss": "^4.3.5",
+    "@zxing/browser": "^0.2.1",
+    "@zxing/library": "^0.23.0",
     "dotenv": "^17.2.3",
     "drizzle-kit": "^0.31.11",
     "drizzle-orm": "^0.45.4",

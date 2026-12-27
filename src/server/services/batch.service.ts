@@ -29,6 +29,14 @@ import {
   triggerProductStockEvaluationsSafe,
 } from './notification-triggers.service.ts';
 import { assertShopActiveForWrite, ShopAccessError } from './shop-scope.service.ts';
+import {
+  addQty,
+  calcAmountPaisaForQty,
+  compareQty,
+  formatQty,
+  normalizeQty,
+  subQty,
+} from '../../shared/catalog.ts';
 
 type TxExecutor = RuntimeDb;
 
@@ -74,7 +82,7 @@ export async function ensureLegacyStockBatches(force = false): Promise<number> {
       SELECT p.id AS product_id,
              p.shop_id AS shop_id,
              p.sku,
-             CAST(COALESCE(ib.quantity_on_hand, p.current_qty) AS INTEGER) AS qty,
+             ROUND(COALESCE(ib.quantity_on_hand, p.current_qty), 3) AS qty,
              CAST(COALESCE(ib.weighted_average_cost_paisa, p.purchase_price_paisa) AS INTEGER) AS wac_paisa
       FROM products p
       LEFT JOIN inventory_balances ib ON ib.product_id = p.id
@@ -194,18 +202,18 @@ export async function getProductStockBreakdownMap(
     sql`
       SELECT
         b.product_id,
-        CAST(COALESCE(SUM(CASE
+        ROUND(COALESCE(SUM(CASE
           WHEN b.status = 'active' AND b.remaining_quantity > 0 AND (b.expiry_date IS NULL OR b.expiry_date >= ${todayYmd})
-          THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS saleable_qty,
-        CAST(COALESCE(SUM(CASE
+          THEN b.remaining_quantity ELSE 0 END), 0), 3) AS saleable_qty,
+        ROUND(COALESCE(SUM(CASE
           WHEN b.remaining_quantity > 0 AND ((b.status = 'expired') OR (b.status = 'active' AND b.expiry_date IS NOT NULL AND b.expiry_date < ${todayYmd}))
-          THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS expired_on_hand_qty,
-        CAST(COALESCE(SUM(CASE
+          THEN b.remaining_quantity ELSE 0 END), 0), 3) AS expired_on_hand_qty,
+        ROUND(COALESCE(SUM(CASE
           WHEN b.status = 'quarantined' AND b.remaining_quantity > 0
-          THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS quarantined_qty,
-        CAST(COALESCE(SUM(CASE
+          THEN b.remaining_quantity ELSE 0 END), 0), 3) AS quarantined_qty,
+        ROUND(COALESCE(SUM(CASE
           WHEN b.status IN ('active', 'quarantined', 'expired') AND b.remaining_quantity > 0
-          THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS total_on_hand_qty,
+          THEN b.remaining_quantity ELSE 0 END), 0), 3) AS total_on_hand_qty,
         CAST(COUNT(*) FILTER (
           WHERE b.status = 'active' AND b.remaining_quantity > 0 AND (b.expiry_date IS NULL OR b.expiry_date >= ${todayYmd})
         ) AS INTEGER) AS active_batch_count,
@@ -457,8 +465,9 @@ export async function listBatches(params: {
         todayYmd
       );
       const daysUntilExpiry = r.expiryDate ? diffKarachiDays(todayYmd, r.expiryDate) : null;
-      const remainingCostValuePaisa = Number(
-        BigInt(Math.max(0, r.remainingQuantity)) * BigInt(Math.max(0, r.unitCostSnapshotPaisa))
+      const remainingCostValuePaisa = calcAmountPaisaForQty(
+        Math.max(0, r.unitCostSnapshotPaisa),
+        Math.max(0, r.remainingQuantity)
       );
       const fullRow = {
         ...r,
@@ -574,8 +583,9 @@ export async function getBatchDetail(
   }
 
   const daysUntilExpiry = r.expiryDate ? diffKarachiDays(todayYmd, r.expiryDate) : null;
-  const remainingCostValuePaisa = Number(
-    BigInt(Math.max(0, r.remainingQuantity)) * BigInt(Math.max(0, r.unitCostSnapshotPaisa))
+  const remainingCostValuePaisa = calcAmountPaisaForQty(
+    Math.max(0, r.unitCostSnapshotPaisa),
+    Math.max(0, r.remainingQuantity)
   );
 
   const movements = await db
@@ -770,16 +780,18 @@ export async function allocateSaleBatchesFefoInTx(
   const saleableBatches: typeof lockedBatches = [];
 
   for (const b of lockedBatches) {
+    const rem = normalizeQty(b.remainingQuantity);
     if (b.status === 'quarantined') {
-      quarantinedQty += b.remainingQuantity;
+      quarantinedQty = addQty(quarantinedQty, rem);
     } else if (b.status === 'expired' || (b.status === 'active' && isBatchExpiredYmd(b.expiryDate, todayYmd))) {
-      expiredQty += b.remainingQuantity;
+      expiredQty = addQty(expiredQty, rem);
     } else if (b.status === 'active') {
-      saleableBatches.push(b);
+      saleableBatches.push({ ...b, remainingQuantity: rem });
     }
   }
 
-  const totalSaleable = saleableBatches.reduce((sum, b) => sum + b.remainingQuantity, 0);
+  const totalSaleable = saleableBatches.reduce((sum, b) => addQty(sum, b.remainingQuantity), 0);
+  const requestedQty = normalizeQty(params.quantity);
 
   if (params.preferredBatchId) {
     const target = lockedBatches.find((b) => b.id === params.preferredBatchId);
@@ -815,21 +827,22 @@ export async function allocateSaleBatchesFefoInTx(
         error: `Batch ${target.batchNumber} is not active for sale`,
       };
     }
-    if (target.remainingQuantity < params.quantity) {
+    const targetRemaining = normalizeQty(target.remainingQuantity);
+    if (compareQty(targetRemaining, requestedQty) < 0) {
       return {
         ok: false,
         status: 400,
         code: 'INSUFFICIENT_BATCH_STOCK',
-        error: `Selected batch ${target.batchNumber} only has ${target.remainingQuantity} units remaining for ${params.productName}`,
+        error: `Selected batch ${target.batchNumber} only has ${formatQty(targetRemaining)} units remaining for ${params.productName}`,
       };
     }
 
-    const nextRem = target.remainingQuantity - params.quantity;
+    const nextRem = subQty(targetRemaining, requestedQty);
     await tx
       .update(inventoryBatches)
       .set({
         remainingQuantity: nextRem,
-        status: nextRem === 0 ? 'depleted' : 'active',
+        status: compareQty(nextRem, 0) === 0 ? 'depleted' : 'active',
         updatedAt: new Date(),
       })
       .where(eq(inventoryBatches.id, target.id));
@@ -841,39 +854,39 @@ export async function allocateSaleBatchesFefoInTx(
           batchId: target.id,
           batchNumber: target.batchNumber,
           expiryDate: target.expiryDate,
-          quantityAllocated: params.quantity,
+          quantityAllocated: requestedQty,
           unitCostSnapshotPaisa: target.unitCostSnapshotPaisa,
         },
       ],
     };
   }
 
-  if (totalSaleable < params.quantity) {
+  if (compareQty(totalSaleable, requestedQty) < 0) {
     const blockedDetails: string[] = [];
-    if (expiredQty > 0) blockedDetails.push(`${expiredQty} expired`);
-    if (quarantinedQty > 0) blockedDetails.push(`${quarantinedQty} quarantined`);
+    if (expiredQty > 0) blockedDetails.push(`${formatQty(expiredQty)} expired`);
+    if (quarantinedQty > 0) blockedDetails.push(`${formatQty(quarantinedQty)} quarantined`);
     const extraMsg = blockedDetails.length > 0 ? ` (${blockedDetails.join(', ')} blocked)` : '';
     return {
       ok: false,
       status: 400,
       code: 'INSUFFICIENT_SALEABLE_STOCK',
-      error: `Insufficient saleable stock for ${params.productName}. Saleable: ${totalSaleable}${extraMsg}, Requested: ${params.quantity}`,
+      error: `Insufficient saleable stock for ${params.productName}. Saleable: ${formatQty(totalSaleable)}${extraMsg}, Requested: ${formatQty(requestedQty)}`,
     };
   }
 
-  let needed = params.quantity;
+  let needed = requestedQty;
   const allocations: BatchSaleAllocationResult[] = [];
   const now = new Date();
 
   for (const b of saleableBatches) {
-    if (needed <= 0) break;
-    const take = Math.min(needed, b.remainingQuantity);
-    const nextRem = b.remainingQuantity - take;
+    if (compareQty(needed, 0) <= 0) break;
+    const take = compareQty(needed, b.remainingQuantity) <= 0 ? needed : b.remainingQuantity;
+    const nextRem = subQty(b.remainingQuantity, take);
     await tx
       .update(inventoryBatches)
       .set({
         remainingQuantity: nextRem,
-        status: nextRem === 0 ? 'depleted' : 'active',
+        status: compareQty(nextRem, 0) === 0 ? 'depleted' : 'active',
         updatedAt: now,
       })
       .where(eq(inventoryBatches.id, b.id));
@@ -885,7 +898,7 @@ export async function allocateSaleBatchesFefoInTx(
       quantityAllocated: take,
       unitCostSnapshotPaisa: b.unitCostSnapshotPaisa,
     });
-    needed -= take;
+    needed = subQty(needed, take);
   }
 
   return { ok: true, allocations };
@@ -966,7 +979,7 @@ export async function quarantineBatch(
 
       await assertShopActiveForWrite(tx, recordShopId, actor);
 
-    const remainingQty = Number(raw.remainingQuantity);
+    const remainingQty = normalizeQty(Number(raw.remainingQuantity));
     if (remainingQty <= 0 || raw.status === 'depleted' || raw.status === 'written_off') {
       return {
         ok: false as const,
@@ -984,13 +997,13 @@ export async function quarantineBatch(
       };
     }
 
-    const qty = input.quantity ?? remainingQty;
-    if (qty > remainingQty) {
+    const qty = input.quantity !== undefined ? normalizeQty(input.quantity) : remainingQty;
+    if (compareQty(qty, remainingQty) > 0) {
       return {
         ok: false as const,
         status: 400,
         code: 'EXCEEDS_REMAINING_QTY',
-        error: `Cannot quarantine ${qty} units; only ${remainingQty} units remain in batch ${raw.batchNumber}`,
+        error: `Cannot quarantine ${formatQty(qty)} units; only ${formatQty(remainingQty)} units remain in batch ${raw.batchNumber}`,
       };
     }
 
@@ -1003,7 +1016,7 @@ export async function quarantineBatch(
     let quarantinedBatchId = Number(raw.id);
     let quarantinedBatchNumber = raw.batchNumber;
 
-    if (qty === remainingQty) {
+    if (compareQty(qty, remainingQty) === 0) {
       await tx
         .update(inventoryBatches)
         .set({
@@ -1026,7 +1039,7 @@ export async function quarantineBatch(
       await tx
         .update(inventoryBatches)
         .set({
-          remainingQuantity: remainingQty - qty,
+          remainingQuantity: subQty(remainingQty, qty),
           updatedAt: now,
         })
         .where(eq(inventoryBatches.id, Number(raw.id)));
@@ -1075,7 +1088,7 @@ export async function quarantineBatch(
         totalCostPaisa: 0,
         referenceType: 'batch_quarantine',
         referenceId: quarantinedBatchId,
-        reason: `${qty} unit(s) quarantined: ${input.reason.trim()}`,
+        reason: `${formatQty(qty)} unit(s) quarantined: ${input.reason.trim()}`,
         notes: input.notes?.trim() || null,
         idempotencyKey: input.idempotencyKey || null,
         userId: actor.id,
@@ -1224,14 +1237,14 @@ export async function releaseBatchFromQuarantine(
       };
     }
 
-    const remainingQty = Number(raw.remainingQuantity);
-    const qty = input.quantity ?? remainingQty;
-    if (qty > remainingQty) {
+    const remainingQty = normalizeQty(Number(raw.remainingQuantity));
+    const qty = input.quantity !== undefined ? normalizeQty(input.quantity) : remainingQty;
+    if (compareQty(qty, remainingQty) > 0) {
       return {
         ok: false as const,
         status: 400,
         code: 'EXCEEDS_REMAINING_QTY',
-        error: `Cannot release ${qty} units; only ${remainingQty} units are in quarantine`,
+        error: `Cannot release ${formatQty(qty)} units; only ${formatQty(remainingQty)} units are in quarantine`,
       };
     }
 
@@ -1244,7 +1257,7 @@ export async function releaseBatchFromQuarantine(
     let releasedBatchId = Number(raw.id);
     let releasedBatchNumber = raw.batchNumber;
 
-    if (qty === remainingQty) {
+    if (compareQty(qty, remainingQty) === 0) {
       await tx
         .update(inventoryBatches)
         .set({
@@ -1263,7 +1276,7 @@ export async function releaseBatchFromQuarantine(
 
       await tx
         .update(inventoryBatches)
-        .set({ remainingQuantity: remainingQty - qty, updatedAt: now })
+        .set({ remainingQuantity: subQty(remainingQty, qty), updatedAt: now })
         .where(eq(inventoryBatches.id, Number(raw.id)));
 
       const [released] = await tx
@@ -1307,7 +1320,7 @@ export async function releaseBatchFromQuarantine(
         totalCostPaisa: 0,
         referenceType: 'batch_release',
         referenceId: releasedBatchId,
-        reason: `${qty} unit(s) released from quarantine: ${input.reason.trim()}`,
+        reason: `${formatQty(qty)} unit(s) released from quarantine: ${input.reason.trim()}`,
         notes: input.notes?.trim() || null,
         idempotencyKey: input.idempotencyKey || null,
         userId: actor.id,
@@ -1471,7 +1484,7 @@ export async function writeOffBatch(
 
       await assertShopActiveForWrite(tx, recordShopId, actor);
 
-    const remainingQty = Number(raw.remainingQuantity);
+    const remainingQty = normalizeQty(Number(raw.remainingQuantity));
     if (raw.status === 'written_off' || raw.status === 'depleted' || remainingQty <= 0) {
       return {
         ok: false as const,
@@ -1481,13 +1494,13 @@ export async function writeOffBatch(
       };
     }
 
-    const qty = input.quantity ?? remainingQty;
-    if (qty > remainingQty) {
+    const qty = input.quantity !== undefined ? normalizeQty(input.quantity) : remainingQty;
+    if (compareQty(qty, remainingQty) > 0) {
       return {
         ok: false as const,
         status: 400,
         code: 'NEGATIVE_STOCK_NOT_ALLOWED',
-        error: `Cannot write off ${qty} units; batch ${raw.batchNumber} only has ${remainingQty} units remaining`,
+        error: `Cannot write off ${formatQty(qty)} units; batch ${raw.batchNumber} only has ${formatQty(remainingQty)} units remaining`,
       };
     }
 
@@ -1496,35 +1509,35 @@ export async function writeOffBatch(
       return { ok: false as const, status: 404, code: 'PRODUCT_NOT_FOUND', error: 'Product not found' };
     }
 
-    const previousQty = locked.balance.quantityOnHand;
-    const newQty = previousQty - qty;
-    if (newQty < 0) {
+    const previousQty = normalizeQty(locked.balance.quantityOnHand);
+    const newQty = subQty(previousQty, qty);
+    if (compareQty(newQty, 0) < 0) {
       return {
         ok: false as const,
         status: 400,
         code: 'NEGATIVE_STOCK_NOT_ALLOWED',
-        error: `Write-off rejected: balance cannot drop below zero (current: ${previousQty}, requested write-off: ${qty})`,
+        error: `Write-off rejected: balance cannot drop below zero (current: ${formatQty(previousQty)}, requested write-off: ${formatQty(qty)})`,
       };
     }
 
-    const nextBatchRemaining = remainingQty - qty;
+    const nextBatchRemaining = subQty(remainingQty, qty);
     const currentWac =
       locked.balance.weightedAverageCostPaisa > 0
         ? locked.balance.weightedAverageCostPaisa
         : Number(raw.unitCostSnapshotPaisa || locked.product.purchasePricePaisa);
-    const totalCostPaisa = Number(BigInt(qty) * BigInt(currentWac));
+    const totalCostPaisa = calcAmountPaisaForQty(Math.max(0, currentWac), qty);
     const now = new Date();
 
     await tx
       .update(inventoryBatches)
       .set({
         remainingQuantity: nextBatchRemaining,
-        writtenOffQty: Number(raw.writtenOffQty || 0) + qty,
+        writtenOffQty: addQty(Number(raw.writtenOffQty || 0), qty),
         writtenOffType: input.writeOffType,
         writtenOffReason: input.reason.trim(),
         writtenOffAt: now,
         writtenOffBy: actor.id,
-        status: nextBatchRemaining === 0 ? 'written_off' : raw.status,
+        status: compareQty(nextBatchRemaining, 0) === 0 ? 'written_off' : raw.status,
         updatedAt: now,
       })
       .where(eq(inventoryBatches.id, Number(raw.id)));
@@ -1698,22 +1711,22 @@ export async function getExpirySummaryAndList(params: {
     sql`
       SELECT
         CAST(COUNT(*) FILTER (WHERE b.remaining_quantity > 0 AND b.status != 'written_off' AND b.expiry_date IS NOT NULL AND b.expiry_date < ${todayYmd}) AS INTEGER) AS expired_batches,
-        CAST(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status != 'written_off' AND b.expiry_date IS NOT NULL AND b.expiry_date < ${todayYmd} THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS expired_units,
-        CAST(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status != 'written_off' AND b.expiry_date IS NOT NULL AND b.expiry_date < ${todayYmd} THEN CAST(b.remaining_quantity AS INTEGER) * CAST(b.unit_cost_snapshot_paisa AS INTEGER) ELSE 0 END), 0) AS INTEGER) AS expired_cost_paisa,
+        ROUND(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status != 'written_off' AND b.expiry_date IS NOT NULL AND b.expiry_date < ${todayYmd} THEN b.remaining_quantity ELSE 0 END), 0), 3) AS expired_units,
+        CAST(ROUND(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status != 'written_off' AND b.expiry_date IS NOT NULL AND b.expiry_date < ${todayYmd} THEN COALESCE(b.remaining_quantity, 0) * COALESCE(b.unit_cost_snapshot_paisa, 0) ELSE 0 END), 0)) AS INTEGER) AS expired_cost_paisa,
 
         CAST(COUNT(*) FILTER (WHERE b.remaining_quantity > 0 AND b.status IN ('active', 'quarantined') AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus7}) AS INTEGER) AS exp7_batches,
-        CAST(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status IN ('active', 'quarantined') AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus7} THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS exp7_units,
-        CAST(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status IN ('active', 'quarantined') AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus7} THEN CAST(b.remaining_quantity AS INTEGER) * CAST(b.unit_cost_snapshot_paisa AS INTEGER) ELSE 0 END), 0) AS INTEGER) AS exp7_cost_paisa,
+        ROUND(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status IN ('active', 'quarantined') AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus7} THEN b.remaining_quantity ELSE 0 END), 0), 3) AS exp7_units,
+        CAST(ROUND(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status IN ('active', 'quarantined') AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus7} THEN COALESCE(b.remaining_quantity, 0) * COALESCE(b.unit_cost_snapshot_paisa, 0) ELSE 0 END), 0)) AS INTEGER) AS exp7_cost_paisa,
 
         CAST(COUNT(*) FILTER (WHERE b.remaining_quantity > 0 AND b.status IN ('active', 'quarantined') AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus30}) AS INTEGER) AS exp30_batches,
-        CAST(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status IN ('active', 'quarantined') AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus30} THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS exp30_units,
-        CAST(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status IN ('active', 'quarantined') AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus30} THEN CAST(b.remaining_quantity AS INTEGER) * CAST(b.unit_cost_snapshot_paisa AS INTEGER) ELSE 0 END), 0) AS INTEGER) AS exp30_cost_paisa,
+        ROUND(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status IN ('active', 'quarantined') AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus30} THEN b.remaining_quantity ELSE 0 END), 0), 3) AS exp30_units,
+        CAST(ROUND(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status IN ('active', 'quarantined') AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus30} THEN COALESCE(b.remaining_quantity, 0) * COALESCE(b.unit_cost_snapshot_paisa, 0) ELSE 0 END), 0)) AS INTEGER) AS exp30_cost_paisa,
 
         CAST(COUNT(*) FILTER (WHERE b.remaining_quantity > 0 AND b.status IN ('active', 'quarantined') AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus60}) AS INTEGER) AS exp60_batches,
-        CAST(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status IN ('active', 'quarantined') AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus60} THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS exp60_units,
+        ROUND(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status IN ('active', 'quarantined') AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus60} THEN b.remaining_quantity ELSE 0 END), 0), 3) AS exp60_units,
 
         CAST(COUNT(*) FILTER (WHERE b.remaining_quantity > 0 AND b.status IN ('active', 'quarantined') AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus90}) AS INTEGER) AS exp90_batches,
-        CAST(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status IN ('active', 'quarantined') AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus90} THEN b.remaining_quantity ELSE 0 END), 0) AS INTEGER) AS exp90_units,
+        ROUND(COALESCE(SUM(CASE WHEN b.remaining_quantity > 0 AND b.status IN ('active', 'quarantined') AND b.expiry_date IS NOT NULL AND b.expiry_date >= ${todayYmd} AND b.expiry_date <= ${plus90} THEN b.remaining_quantity ELSE 0 END), 0), 3) AS exp90_units,
 
         CAST(COUNT(*) FILTER (WHERE b.remaining_quantity > 0 AND b.status != 'written_off' AND b.expiry_date IS NULL AND p.expiry_tracking_enabled = TRUE) AS INTEGER) AS missing_expiry_batches
       FROM inventory_batches b
@@ -1909,8 +1922,8 @@ export async function getReorderSuggestions(params: {
 
   for (const p of prodRows) {
     const bd = breakdownMap.get(p.id);
-    const onHandQty = p.balanceQty ?? p.currentQty;
-    const saleableQty = bd ? bd.saleableQty : Math.max(0, onHandQty);
+    const onHandQty = normalizeQty(p.balanceQty ?? p.currentQty);
+    const saleableQty = normalizeQty(bd ? bd.saleableQty : Math.max(0, onHandQty));
     const expiredOnHandQty = bd?.expiredOnHandQty || 0;
     const quarantinedQty = bd?.quarantinedQty || 0;
 
@@ -1931,20 +1944,22 @@ export async function getReorderSuggestions(params: {
 
     const effectiveTarget =
       p.targetStockLevel > 0 ? p.targetStockLevel : Math.max(p.minStockLevel * 2, 10);
-    const suggestedOrderQty = Math.max(1, effectiveTarget - saleableQty);
+    const gap = subQty(effectiveTarget, saleableQty);
+    const suggestedOrderQty = compareQty(gap, 0) > 0 ? gap : 1;
 
     const lastPur = lastByProduct.get(p.id);
     const referenceUnitCostPaisa =
       lastPur?.lastPurchasePricePaisa || Number(p.wacPaisa || p.purchasePricePaisa || 0);
-    const estimatedLineCostPaisa = Number(
-      BigInt(suggestedOrderQty) * BigInt(Math.max(0, referenceUnitCostPaisa))
+    const estimatedLineCostPaisa = calcAmountPaisaForQty(
+      Math.max(0, referenceUnitCostPaisa),
+      suggestedOrderQty
     );
 
     if (urgency === 'out_of_stock') outOfStockCount += 1;
     else if (urgency === 'low_stock') lowStockCount += 1;
     else belowTargetCount += 1;
 
-    totalSuggestedUnits += suggestedOrderQty;
+    totalSuggestedUnits = addQty(totalSuggestedUnits, suggestedOrderQty);
     estimatedOrderCostBigInt += BigInt(estimatedLineCostPaisa);
 
     suggestions.push({
@@ -2135,7 +2150,7 @@ export async function getBatchAndInventoryReports(params?: {
           completedAt: stockCounts.completedAt,
           startedByName: users.fullName,
           itemCount: sql<number>`(SELECT CAST(COUNT(*) AS INTEGER) FROM stock_count_items sci WHERE sci.stock_count_id = ${stockCounts.id})`,
-          varianceUnits: sql<number>`COALESCE((SELECT CAST(SUM(ABS(sci.difference_quantity)) AS INTEGER) FROM stock_count_items sci WHERE sci.stock_count_id = ${stockCounts.id}), 0)`,
+          varianceUnits: sql<number>`COALESCE((SELECT ROUND(SUM(ABS(sci.difference_quantity)), 3) FROM stock_count_items sci WHERE sci.stock_count_id = ${stockCounts.id}), 0)`,
         })
         .from(stockCounts)
         .leftJoin(shops, eq(stockCounts.shopId, shops.id))
@@ -2181,15 +2196,18 @@ export async function getBatchAndInventoryReports(params?: {
     stockByBatch: stockByBatch.batches,
     expirySummary: expiryReport.summary,
     expiryBatches: expiryReport.items,
-    nonSaleableBatches: nonSaleableBatches.map((b) => ({
-      ...b,
-      effectiveStatus: getEffectiveBatchStatus(b.status, b.remainingQuantity, b.expiryDate, todayYmd),
-      affectedUnits: b.status === 'written_off' ? b.writtenOffQty : b.remainingQuantity,
-      affectedCostPaisa: Number(
-        BigInt(b.status === 'written_off' ? b.writtenOffQty : b.remainingQuantity) *
-          BigInt(Math.max(0, b.unitCostSnapshotPaisa))
-      ),
-    })),
+    nonSaleableBatches: nonSaleableBatches.map((b) => {
+      const affectedUnits = b.status === 'written_off' ? b.writtenOffQty : b.remainingQuantity;
+      return {
+        ...b,
+        effectiveStatus: getEffectiveBatchStatus(b.status, b.remainingQuantity, b.expiryDate, todayYmd),
+        affectedUnits,
+        affectedCostPaisa: calcAmountPaisaForQty(
+          Math.max(0, b.unitCostSnapshotPaisa),
+          Math.max(0, affectedUnits)
+        ),
+      };
+    }),
     damagedExpiredReturns,
     recentStockCounts: recentCounts,
     batchWisePurchases: batchPurchases,

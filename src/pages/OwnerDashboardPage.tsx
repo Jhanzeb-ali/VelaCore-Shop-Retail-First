@@ -5,6 +5,7 @@ import {
   Bell,
   Boxes,
   CheckCircle2,
+  Loader2,
   Plus,
   RotateCcw,
   ShoppingCart,
@@ -13,6 +14,7 @@ import {
 import { apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import { useAuth } from '../context/AuthContext.tsx';
+import { isPathPending, useNavigationStatus } from '../context/NavigationContext.tsx';
 import { useShopScope } from '../context/ShopScopeContext.tsx';
 import { DashboardSkeleton } from '../components/Loaders.tsx';
 import {
@@ -242,6 +244,7 @@ export const OwnerDashboardPage: React.FC<{ onNavigate: (path: string) => void }
 }) => {
   const { settings, loading: authLoading } = useAuth();
   const { isAllShopsMode, selectedShop, setSelectedShopId, shops } = useShopScope();
+  const { isNavigating, pendingPath } = useNavigationStatus();
   const presetTouchedRef = useRef(false);
   const requestSeqRef = useRef(0);
   const [presetInitialized, setPresetInitialized] = useState<boolean>(() => !authLoading);
@@ -574,49 +577,77 @@ export const OwnerDashboardPage: React.FC<{ onNavigate: (path: string) => void }
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            disabled={isNavigating}
             onClick={() => onNavigate('/owner/inventory/expiry')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
           >
-            Expiry Monitor
+            {isPathPending('/owner/inventory/expiry', pendingPath, isNavigating) && (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-700" />
+            )}
+            {isPathPending('/owner/inventory/expiry', pendingPath, isNavigating) ? 'Opening...' : 'Expiry Monitor'}
           </button>
           <button
             type="button"
+            disabled={isNavigating}
             onClick={() => onNavigate('/owner/inventory/reorder')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
           >
-            Reorder
+            {isPathPending('/owner/inventory/reorder', pendingPath, isNavigating) && (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-700" />
+            )}
+            {isPathPending('/owner/inventory/reorder', pendingPath, isNavigating) ? 'Opening...' : 'Reorder'}
           </button>
           <button
             type="button"
+            disabled={isNavigating}
             onClick={() => onNavigate('/owner/products/new')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
           >
-            <Plus className="h-3.5 w-3.5" />
-            Add Product
+            {isPathPending('/owner/products/new', pendingPath, isNavigating) ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-700" />
+            ) : (
+              <Plus className="h-3.5 w-3.5" />
+            )}
+            {isPathPending('/owner/products/new', pendingPath, isNavigating) ? 'Opening...' : 'Add Product'}
           </button>
           <button
             type="button"
+            disabled={isNavigating}
             onClick={() => onNavigate('/owner/purchases')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
           >
-            <Boxes className="h-3.5 w-3.5" />
-            Record Purchase
+            {isPathPending('/owner/purchases', pendingPath, isNavigating) ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-700" />
+            ) : (
+              <Boxes className="h-3.5 w-3.5" />
+            )}
+            {isPathPending('/owner/purchases', pendingPath, isNavigating) ? 'Opening...' : 'Record Purchase'}
           </button>
           <button
             type="button"
+            disabled={isNavigating}
             onClick={() => onNavigate('/owner/returns')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
           >
-            <RotateCcw className="h-3.5 w-3.5" />
-            Process Return
+            {isPathPending('/owner/returns', pendingPath, isNavigating) ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-700" />
+            ) : (
+              <RotateCcw className="h-3.5 w-3.5" />
+            )}
+            {isPathPending('/owner/returns', pendingPath, isNavigating) ? 'Opening...' : 'Process Return'}
           </button>
           <button
             type="button"
+            disabled={isNavigating}
             onClick={() => onNavigate('/owner/pos')}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-75"
           >
-            <ShoppingCart className="h-3.5 w-3.5" />
-            Open POS
+            {isPathPending('/owner/pos', pendingPath, isNavigating) ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <ShoppingCart className="h-3.5 w-3.5" />
+            )}
+            {isPathPending('/owner/pos', pendingPath, isNavigating) ? 'Opening POS...' : 'Open POS'}
           </button>
         </div>
       </div>

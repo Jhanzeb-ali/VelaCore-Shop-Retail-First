@@ -1,11 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Download, Search, ShoppingBag } from 'lucide-react';
+import { Download, Loader2, Search, ShoppingBag } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatPKR } from '../lib/format.ts';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useShopScope } from '../context/ShopScopeContext.tsx';
 import { OwnerShopTabs, ShopBadge } from '../components/ShopBadge.tsx';
 import { TableRowsSkeleton } from '../components/Loaders.tsx';
+import {
+  calcAmountPaisaForQty,
+  compareQty,
+  formatQty,
+  parseQuantityStrict,
+} from '../shared/catalog.ts';
 
 interface ReorderSuggestion {
   productId: number;
@@ -79,8 +85,10 @@ export const ReorderSuggestionsPage: React.FC<{ onNavigate: (path: string) => vo
 
   const [selectedIds, setSelectedIds] = useState<Record<number, boolean>>({});
   const [qtyOverrides, setQtyOverrides] = useState<Record<number, number>>({});
+  const [qtyDrafts, setQtyDrafts] = useState<Record<number, string>>({});
 
   const [loading, setLoading] = useState(true);
+  const [exportingCsv, setExportingCsv] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -115,6 +123,15 @@ export const ReorderSuggestionsPage: React.FC<{ onNavigate: (path: string) => vo
         }
         return next;
       });
+      setQtyDrafts((prev) => {
+        const next = { ...prev };
+        for (const item of res.suggestions) {
+          if (next[item.productId] === undefined) {
+            next[item.productId] = formatQty(item.suggestedOrderQty);
+          }
+        }
+        return next;
+      });
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to load reorder suggestions');
     } finally {
@@ -136,9 +153,11 @@ export const ReorderSuggestionsPage: React.FC<{ onNavigate: (path: string) => vo
 
   const buildDraftPurchaseUrl = (items: ReorderSuggestion[]) => {
     if (items.length === 0) return;
-    const itemTokens = items.map(
-      (i) => `${i.productId}:${Math.max(1, qtyOverrides[i.productId] ?? i.suggestedOrderQty)}`
-    );
+    const itemTokens = items.map((i) => {
+      const rawQty = qtyOverrides[i.productId] ?? i.suggestedOrderQty;
+      const safeQty = compareQty(rawQty, 0) > 0 ? rawQty : 1;
+      return `${i.productId}:${formatQty(safeQty)}`;
+    });
     const supIds = Array.from(
       new Set(items.map((i) => i.preferredSupplierId).filter((v): v is number => v !== null))
     );
@@ -177,11 +196,23 @@ export const ReorderSuggestionsPage: React.FC<{ onNavigate: (path: string) => vo
           {isOwner && (
             <button
               type="button"
-              onClick={() => apiDownload('/api/exports/reorder_suggestions', 'velacore-reorder-suggestions.csv')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              disabled={exportingCsv}
+              onClick={async () => {
+                setExportingCsv(true);
+                try {
+                  await apiDownload('/api/exports/reorder_suggestions', 'velacore-reorder-suggestions.csv');
+                } finally {
+                  setExportingCsv(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
             >
-              <Download className="h-3.5 w-3.5" />
-              Export CSV
+              {exportingCsv ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              {exportingCsv ? 'Exporting...' : 'Export CSV'}
             </button>
           )}
         </div>
@@ -204,7 +235,7 @@ export const ReorderSuggestionsPage: React.FC<{ onNavigate: (path: string) => vo
           <div className="rounded-xl border border-slate-200 bg-white p-3.5">
             <div className="text-xs text-slate-500">Suggested Units</div>
             <div className="mt-1 font-mono text-lg font-semibold text-slate-900">
-              {s.totalSuggestedUnits.toLocaleString('en-PK')}
+              {formatQty(s.totalSuggestedUnits, { grouped: true })}
             </div>
           </div>
           {isOwner && s.estimatedOrderCostPaisa !== undefined && (
@@ -318,7 +349,7 @@ export const ReorderSuggestionsPage: React.FC<{ onNavigate: (path: string) => vo
               ) : (
                 data.suggestions.map((row) => {
                   const orderQty = qtyOverrides[row.productId] ?? row.suggestedOrderQty;
-                  const estCost = orderQty * (row.referenceUnitCostPaisa ?? 0);
+                  const estCost = calcAmountPaisaForQty(row.referenceUnitCostPaisa ?? 0, orderQty);
                   return (
                     <tr key={row.productId} className="hover:bg-slate-50">
                       <td className="px-4 py-3">
@@ -368,13 +399,13 @@ export const ReorderSuggestionsPage: React.FC<{ onNavigate: (path: string) => vo
                       </td>
                       <td className="px-4 py-3 text-right font-mono text-xs tabular-nums">
                         <div className="font-semibold text-slate-900">
-                          {row.saleableQty} / {row.minStockLevel} / {row.effectiveTarget} {row.unit}
+                          {formatQty(row.saleableQty)} / {formatQty(row.minStockLevel)} / {formatQty(row.effectiveTarget)} {row.unit}
                         </div>
                         {(row.expiredOnHandQty > 0 || row.quarantinedQty > 0) && (
                           <div className="text-[11px] text-rose-600">
-                            {row.expiredOnHandQty > 0 ? `${row.expiredOnHandQty} exp` : ''}
+                            {row.expiredOnHandQty > 0 ? `${formatQty(row.expiredOnHandQty)} exp` : ''}
                             {row.expiredOnHandQty > 0 && row.quarantinedQty > 0 ? ' · ' : ''}
-                            {row.quarantinedQty > 0 ? `${row.quarantinedQty} quar` : ''}
+                            {row.quarantinedQty > 0 ? `${formatQty(row.quarantinedQty)} quar` : ''}
                           </div>
                         )}
                       </td>
@@ -394,16 +425,33 @@ export const ReorderSuggestionsPage: React.FC<{ onNavigate: (path: string) => vo
                       <td className="px-4 py-3 text-center">
                         <input
                           type="number"
-                          min={1}
-                          step="1"
-                          value={orderQty}
-                          onChange={(e) =>
-                            setQtyOverrides((prev) => ({
-                              ...prev,
-                              [row.productId]: Math.max(1, parseInt(e.target.value || '1', 10) || 1),
-                            }))
-                          }
-                          className="w-20 rounded-lg border border-slate-300 px-2 py-1 text-center font-mono text-xs tabular-nums"
+                          min={0.001}
+                          max={1000000}
+                          step="any"
+                          value={qtyDrafts[row.productId] ?? formatQty(orderQty)}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            setQtyDrafts((prev) => ({ ...prev, [row.productId]: raw }));
+                            try {
+                              const parsed = parseQuantityStrict(raw, { allowZero: false });
+                              setQtyOverrides((prev) => ({ ...prev, [row.productId]: parsed }));
+                            } catch {
+                              // allow intermediate decimal input
+                            }
+                          }}
+                          onBlur={() => {
+                            const raw = (qtyDrafts[row.productId] ?? '').trim();
+                            try {
+                              const parsed = parseQuantityStrict(raw, { allowZero: false });
+                              setQtyOverrides((prev) => ({ ...prev, [row.productId]: parsed }));
+                              setQtyDrafts((prev) => ({ ...prev, [row.productId]: formatQty(parsed) }));
+                            } catch {
+                              const fallback = row.suggestedOrderQty > 0 ? row.suggestedOrderQty : 1;
+                              setQtyOverrides((prev) => ({ ...prev, [row.productId]: fallback }));
+                              setQtyDrafts((prev) => ({ ...prev, [row.productId]: formatQty(fallback) }));
+                            }
+                          }}
+                          className="w-24 rounded-lg border border-slate-300 px-2 py-1 text-center font-mono text-xs tabular-nums"
                         />
                       </td>
                       {isOwner && (

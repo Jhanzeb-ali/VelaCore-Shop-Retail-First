@@ -7,6 +7,7 @@ import { useAuth } from '../context/AuthContext.tsx';
 import { SalesInvoicePrint, type PrintableOrderItem } from '../components/PrintViews.tsx';
 import { DetailPageSkeleton } from '../components/Loaders.tsx';
 import { OwnerPasswordConfirmModal } from '../components/OwnerPasswordConfirmModal.tsx';
+import { formatQty, subQty } from '../shared/catalog.ts';
 
 interface OrderDetailResponse {
   order: {
@@ -480,7 +481,7 @@ export const OrderDetailPage: React.FC<{
             <tbody className="divide-y divide-slate-100">
               {items.map((item) => {
                 const remaining =
-                  item.remainingQty ?? Math.max(0, item.quantity - (item.returnedQty || 0));
+                  item.remainingQty ?? Math.max(0, subQty(item.quantity, item.returnedQty || 0));
                 return (
                   <tr key={item.id}>
                     <td className="px-5 py-3">
@@ -495,20 +496,20 @@ export const OrderDetailPage: React.FC<{
                               key={b.id}
                               className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-mono text-slate-600"
                             >
-                              Batch {b.batchNumberSnapshot}: {b.quantityAllocated} unit(s)
+                              Batch {b.batchNumberSnapshot}: {formatQty(b.quantityAllocated)} unit(s)
                               {b.expiryDateSnapshot ? ` · Exp ${b.expiryDateSnapshot}` : ''}
-                              {b.returnedQuantity > 0 ? ` (${b.returnedQuantity} ret)` : ''}
+                              {b.returnedQuantity > 0 ? ` (${formatQty(b.returnedQuantity)} ret)` : ''}
                             </span>
                           ))}
                         </div>
                       )}
                     </td>
-                    <td className="px-4 py-3 text-right font-mono tabular-nums">{item.quantity}</td>
+                    <td className="px-4 py-3 text-right font-mono tabular-nums">{formatQty(item.quantity)}</td>
                     <td className="px-4 py-3 text-right font-mono tabular-nums text-rose-700">
-                      {item.returnedQty || 0}
+                      {formatQty(item.returnedQty || 0)}
                     </td>
                     <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-700">
-                      {remaining}
+                      {formatQty(remaining)}
                     </td>
                     <td className="px-4 py-3 text-right font-mono tabular-nums">
                       {formatPKR(item.unitSellingPricePaisa)}

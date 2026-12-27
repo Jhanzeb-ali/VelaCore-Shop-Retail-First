@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Download,
   FileText,
+  Loader2,
   RotateCcw,
   Search,
 } from 'lucide-react';
@@ -21,6 +22,10 @@ import {
   RETURN_DISPOSITION_LABELS,
   RETURN_DISPOSITIONS,
   RETURN_REASONS,
+  allocateProportionalPaisa,
+  compareQty,
+  formatQty,
+  parseQuantityStrict,
   type RefundMethod,
   type ReturnDisposition,
 } from '../shared/catalog.ts';
@@ -180,6 +185,7 @@ export const ReturnsPage: React.FC<{
   const [selectedOrder, setSelectedOrder] = useState<LookupOrder | null>(null);
   const [searching, setSearching] = useState(false);
   const [returnQuantities, setReturnQuantities] = useState<Record<number, number>>({});
+  const [returnQtyInputs, setReturnQtyInputs] = useState<Record<number, string>>({});
   const [dispositions, setDispositions] = useState<Record<number, ReturnDisposition>>({});
   const [reason, setReason] = useState<string>(RETURN_REASONS[0]);
   const [reasonNote, setReasonNote] = useState('');
@@ -190,6 +196,7 @@ export const ReturnsPage: React.FC<{
   const [initialRefundRef, setInitialRefundRef] = useState('');
   const [idempotencyKey, setIdempotencyKey] = useState(() => makeIdempotencyKey('ret'));
   const [submitting, setSubmitting] = useState(false);
+  const [exportingCsv, setExportingCsv] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successReturn, setSuccessReturn] = useState<{
     id: number;
@@ -262,9 +269,11 @@ export const ReturnsPage: React.FC<{
   const selectOrder = (ord: LookupOrder) => {
     setSelectedOrder(ord);
     const qtyInit: Record<number, number> = {};
+    const qtyInputInit: Record<number, string> = {};
     const dispInit: Record<number, ReturnDisposition> = {};
     for (const item of ord.items) {
       qtyInit[item.id] = 0;
+      qtyInputInit[item.id] = '0';
       const allocs = item.batchAllocations || [];
       const remainingAllocs = allocs.filter((a) => a.remainingQty > 0);
       const allRemainingExpired =
@@ -272,6 +281,7 @@ export const ReturnsPage: React.FC<{
       dispInit[item.id] = allRemainingExpired ? 'expired' : 'restock';
     }
     setReturnQuantities(qtyInit);
+    setReturnQtyInputs(qtyInputInit);
     setDispositions(dispInit);
     setRefundMode('pending');
     setInitialRefundAmountPkr('');
@@ -320,13 +330,13 @@ export const ReturnsPage: React.FC<{
     if (!selectedOrder) return 0;
     return selectedOrder.items.reduce((sum, item) => {
       const q = returnQuantities[item.id] || 0;
-      if (q <= 0) return sum;
-      if (q === item.remainingQty) return sum + item.remainingRefundablePaisa;
+      if (compareQty(q, 0) <= 0) return sum;
+      if (compareQty(q, item.remainingQty) === 0) return sum + item.remainingRefundablePaisa;
       return (
         sum +
         Math.min(
           item.remainingRefundablePaisa,
-          Math.floor((item.netLineTotalPaisa * q) / item.quantity)
+          allocateProportionalPaisa(item.netLineTotalPaisa, q, item.quantity)
         )
       );
     }, 0);
@@ -337,13 +347,37 @@ export const ReturnsPage: React.FC<{
     if (!selectedOrder) return;
     setError(null);
 
-    const selectedItems = selectedOrder.items
-      .filter((i) => (returnQuantities[i.id] || 0) > 0)
-      .map((i) => ({
-        orderItemId: i.id,
-        quantity: returnQuantities[i.id],
-        disposition: dispositions[i.id] || 'restock',
-      }));
+    const selectedItems: Array<{
+      orderItemId: number;
+      quantity: number;
+      disposition: ReturnDisposition;
+    }> = [];
+
+    for (const item of selectedOrder.items) {
+      const rawDraft = (returnQtyInputs[item.id] ?? String(returnQuantities[item.id] || 0)).trim();
+      if (!rawDraft || rawDraft === '0' || rawDraft === '0.' || rawDraft === '0.0' || rawDraft === '0.00' || rawDraft === '0.000') {
+        continue;
+      }
+      try {
+        const parsedQty = parseQuantityStrict(rawDraft, {
+          allowZero: false,
+          max: item.remainingQty,
+          label: `Return quantity for "${item.productNameSnapshot}"`,
+        });
+        selectedItems.push({
+          orderItemId: item.id,
+          quantity: parsedQty,
+          disposition: dispositions[item.id] || 'restock',
+        });
+      } catch (err) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : `Invalid return quantity for "${item.productNameSnapshot}".`
+        );
+        return;
+      }
+    }
 
     if (selectedItems.length === 0) {
       setError('Enter a return quantity for at least one eligible product.');
@@ -659,7 +693,7 @@ export const ReturnsPage: React.FC<{
                                     : 'bg-slate-100 text-slate-700 border border-slate-200'
                                 }`}
                               >
-                                {b.batchNumberSnapshot} ({b.remainingQty}/{b.quantityAllocated} left)
+                                {b.batchNumberSnapshot} ({formatQty(b.remainingQty)}/{formatQty(b.quantityAllocated)} left)
                                 {b.expiryDateSnapshot ? ` · Exp ${b.expiryDateSnapshot}` : ''}
                                 {b.isExpired && b.remainingQty > 0 ? ' · EXPIRED' : ''}
                               </span>
@@ -668,13 +702,13 @@ export const ReturnsPage: React.FC<{
                         )}
                       </td>
                       <td className="px-4 py-3 text-right font-mono tabular-nums">
-                        {item.quantity}
+                        {formatQty(item.quantity)}
                       </td>
                       <td className="px-4 py-3 text-right font-mono tabular-nums text-rose-700">
-                        {item.returnedQty}
+                        {formatQty(item.returnedQty)}
                       </td>
                       <td className="px-4 py-3 text-right font-mono font-semibold tabular-nums">
-                        {item.remainingQty}
+                        {formatQty(item.remainingQty)}
                       </td>
                       <td className="px-4 py-3 text-right font-mono tabular-nums">
                         {formatPKR(item.unitSellingPricePaisa)}
@@ -692,16 +726,43 @@ export const ReturnsPage: React.FC<{
                           type="number"
                           min={0}
                           max={item.remainingQty}
+                          step="any"
                           disabled={exhausted}
-                          value={qty}
+                          value={returnQtyInputs[item.id] ?? String(qty)}
                           onChange={(e) => {
-                            const val = Math.max(
-                              0,
-                              Math.min(item.remainingQty, parseInt(e.target.value || '0', 10) || 0)
-                            );
-                            setReturnQuantities((prev) => ({ ...prev, [item.id]: val }));
+                            const raw = e.target.value;
+                            setReturnQtyInputs((prev) => ({ ...prev, [item.id]: raw }));
+                            if (!raw.trim()) {
+                              setReturnQuantities((prev) => ({ ...prev, [item.id]: 0 }));
+                              return;
+                            }
+                            try {
+                              const parsed = parseQuantityStrict(raw, {
+                                allowZero: true,
+                                max: item.remainingQty,
+                              });
+                              setReturnQuantities((prev) => ({ ...prev, [item.id]: parsed }));
+                            } catch {
+                              // allow intermediate decimal typing like "1." until blurred/submitted
+                            }
                           }}
-                          className="w-20 rounded-lg border border-slate-300 px-2 py-1.5 text-center font-mono text-sm tabular-nums"
+                          onBlur={() => {
+                            const raw = (returnQtyInputs[item.id] ?? '').trim();
+                            if (!raw) {
+                              setReturnQuantities((prev) => ({ ...prev, [item.id]: 0 }));
+                              setReturnQtyInputs((prev) => ({ ...prev, [item.id]: '0' }));
+                              return;
+                            }
+                            const num = Number(raw);
+                            if (Number.isFinite(num) && compareQty(num, item.remainingQty) > 0) {
+                              setReturnQuantities((prev) => ({ ...prev, [item.id]: item.remainingQty }));
+                              setReturnQtyInputs((prev) => ({
+                                ...prev,
+                                [item.id]: formatQty(item.remainingQty),
+                              }));
+                            }
+                          }}
+                          className="w-24 rounded-lg border border-slate-300 px-2 py-1.5 text-center font-mono text-sm tabular-nums"
                         />
                       </td>
                       <td className="px-5 py-3">
@@ -940,11 +1001,23 @@ export const ReturnsPage: React.FC<{
             {isOwner && (
               <button
                 type="button"
-                onClick={() => apiDownload('/api/exports/returns', 'velacore-returns.csv')}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                disabled={exportingCsv}
+                onClick={async () => {
+                  setExportingCsv(true);
+                  try {
+                    await apiDownload('/api/exports/returns', 'velacore-returns.csv');
+                  } finally {
+                    setExportingCsv(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
               >
-                <Download className="h-3.5 w-3.5" />
-                Export CSV
+                {exportingCsv ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )}
+                {exportingCsv ? 'Exporting...' : 'Export CSV'}
               </button>
             )}
           </div>

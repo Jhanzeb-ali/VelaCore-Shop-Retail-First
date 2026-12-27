@@ -14,7 +14,16 @@ import {
 } from '../../db/dialect.ts';
 import { writeAuditLog } from '../security.ts';
 import { diffKarachiDays, getKarachiDayBounds, shiftKarachiDays, todayKarachiYmd } from '../format.ts';
-import type { InventoryAdjustmentType } from '../../shared/catalog.ts';
+import {
+  addQty,
+  calcAmountPaisaForQty,
+  calcWeightedAverageCostPaisaDecimal,
+  compareQty,
+  formatQty,
+  normalizeQty,
+  subQty,
+  type InventoryAdjustmentType,
+} from '../../shared/catalog.ts';
 import {
   postInventoryAdjustmentJournalInTx,
   postOpeningStockJournalInTx,
@@ -34,7 +43,7 @@ import { assertShopActiveForWrite, ShopAccessError } from './shop-scope.service.
 type TxExecutor = RuntimeDb;
 
 /**
- * Decimal-safe Weighted Average Cost (WAC) calculation using BigInt integer paisa.
+ * Decimal-safe Weighted Average Cost (WAC) calculation using milli-unit BigInt math.
  * Formula: ((existingQty * existingWacPaisa) + receivedTotalCostPaisa) / (existingQty + receivedQty)
  */
 export function calculateWeightedAverageCostPaisa(
@@ -43,14 +52,12 @@ export function calculateWeightedAverageCostPaisa(
   receivedQty: number,
   receivedTotalCostPaisa: number
 ): number {
-  const totalQty = BigInt(existingQty) + BigInt(receivedQty);
-  if (totalQty <= 0n) return 0;
-
-  const existingValue =
-    existingQty > 0 && existingWacPaisa > 0 ? BigInt(existingQty) * BigInt(existingWacPaisa) : 0n;
-  const totalValue = existingValue + BigInt(receivedTotalCostPaisa);
-  // Half-up integer rounding in paisa
-  return Number((totalValue + totalQty / 2n) / totalQty);
+  return calcWeightedAverageCostPaisaDecimal(
+    existingQty,
+    existingWacPaisa,
+    receivedQty,
+    receivedTotalCostPaisa
+  );
 }
 
 /**
@@ -315,7 +322,7 @@ export async function listInventory(params: {
 
     const isOwner = params.role === 'owner';
     const wacPaisa = Number(r.weightedAverageCostPaisa ?? r.purchasePricePaisa ?? 0);
-    const inventoryValuePaisa = Number(BigInt(Math.max(0, quantityOnHand)) * BigInt(Math.max(0, wacPaisa)));
+    const inventoryValuePaisa = calcAmountPaisaForQty(Math.max(0, wacPaisa), Math.max(0, quantityOnHand));
 
     return {
       id: r.id,
@@ -524,15 +531,17 @@ export async function getInventorySummary(params?: {
   }> = [];
 
   for (const p of prodRows) {
-    const qty = p.balanceQty ?? p.currentQty;
+    const qty = normalizeQty(p.balanceQty ?? p.currentQty);
     const bd = breakdownMap.get(p.id);
-    const saleableQty = bd ? bd.saleableQty : Math.max(0, qty);
+    const saleableQty = normalizeQty(bd ? bd.saleableQty : Math.max(0, qty));
     const wac = Number(p.weightedAverageCostPaisa ?? p.purchasePricePaisa ?? 0);
-    totalUnits += qty;
-    saleableUnits += saleableQty;
-    expiredOnHandUnits += bd?.expiredOnHandQty || 0;
-    quarantinedUnits += bd?.quarantinedQty || 0;
-    totalInventoryCostValueBigInt += BigInt(Math.max(0, qty)) * BigInt(Math.max(0, wac));
+    totalUnits = addQty(totalUnits, qty);
+    saleableUnits = addQty(saleableUnits, saleableQty);
+    expiredOnHandUnits = addQty(expiredOnHandUnits, bd?.expiredOnHandQty || 0);
+    quarantinedUnits = addQty(quarantinedUnits, bd?.quarantinedQty || 0);
+    totalInventoryCostValueBigInt += BigInt(
+      calcAmountPaisaForQty(Math.max(0, wac), Math.max(0, qty))
+    );
 
     if (!p.openingStockInitialized) {
       pendingOpeningStockCount += 1;
@@ -681,7 +690,10 @@ export async function getProductInventoryDetail(
   const stockStatus = getStockState(saleableQty, r.minStockLevel);
 
   const wacPaisa = Number(r.weightedAverageCostPaisa ?? r.purchasePricePaisa ?? 0);
-  const inventoryValuePaisa = Number(BigInt(quantityOnHand) * BigInt(wacPaisa));
+  const inventoryValuePaisa = calcAmountPaisaForQty(
+    Math.max(0, wacPaisa),
+    Math.max(0, quantityOnHand)
+  );
   const todayYmd = todayKarachiYmd();
 
   const [movements, batchRows] = await Promise.all([
@@ -744,8 +756,9 @@ export async function getProductInventoryDetail(
     ...b,
     effectiveStatus: getEffectiveBatchStatus(b.status, b.remainingQuantity, b.expiryDate, todayYmd),
     daysUntilExpiry: b.expiryDate ? diffKarachiDays(todayYmd, b.expiryDate) : null,
-    remainingCostValuePaisa: Number(
-      BigInt(Math.max(0, b.remainingQuantity)) * BigInt(Math.max(0, b.unitCostSnapshotPaisa))
+    remainingCostValuePaisa: calcAmountPaisaForQty(
+      Math.max(0, b.unitCostSnapshotPaisa),
+      Math.max(0, b.remainingQuantity)
     ),
   }));
 
@@ -952,7 +965,7 @@ export async function recordOpeningStock(
   }
 
   const unitCostPaisa = input.unitCostPkr;
-  const totalCostPaisa = Number(BigInt(input.quantity) * BigInt(unitCostPaisa));
+  const totalCostPaisa = calcAmountPaisaForQty(unitCostPaisa, input.quantity);
 
   let txRes;
   try {
@@ -1336,7 +1349,7 @@ export async function recordInventoryAdjustment(
       };
     }
 
-    const previousQty = locked.balance.quantityOnHand;
+    const previousQty = normalizeQty(locked.balance.quantityOnHand);
     let delta = 0;
 
     if (input.adjustmentType === 'stock_correction') {
@@ -1348,13 +1361,13 @@ export async function recordInventoryAdjustment(
           error: 'Physical counted quantity is required for a stock count correction',
         };
       }
-      delta = input.countedQuantity - previousQty;
-      if (delta === 0) {
+      delta = subQty(input.countedQuantity, previousQty);
+      if (compareQty(delta, 0) === 0) {
         return {
           ok: false as const,
           status: 400,
           code: 'NO_VARIANCE',
-          error: `Physical count (${input.countedQuantity}) matches current system stock (${previousQty})`,
+          error: `Physical count (${formatQty(input.countedQuantity)}) matches current system stock (${formatQty(previousQty)})`,
         };
       }
     } else {
@@ -1366,16 +1379,19 @@ export async function recordInventoryAdjustment(
           error: 'Quantity must be greater than zero',
         };
       }
-      delta = input.adjustmentType === 'manual_increase' ? input.quantity : -input.quantity;
+      delta =
+        input.adjustmentType === 'manual_increase'
+          ? normalizeQty(input.quantity)
+          : normalizeQty(-input.quantity);
     }
 
-    const newQty = previousQty + delta;
-    if (newQty < 0) {
+    const newQty = addQty(previousQty, delta);
+    if (compareQty(newQty, 0) < 0) {
       return {
         ok: false as const,
         status: 400,
         code: 'NEGATIVE_STOCK_NOT_ALLOWED',
-        error: `Adjustment rejected: negative stock is not allowed (current: ${previousQty}, requested change: ${delta})`,
+        error: `Adjustment rejected: negative stock is not allowed (current: ${formatQty(previousQty)}, requested change: ${formatQty(delta)})`,
       };
     }
 
@@ -1390,7 +1406,7 @@ export async function recordInventoryAdjustment(
     // Anti-fraud: Shopkeepers can never override unitCostPkr or distort Weighted Average Cost.
     if (actor.role === 'owner' && delta > 0 && input.unitCostPkr !== undefined) {
       unitCostSnapshotPaisa = input.unitCostPkr;
-      const addedTotal = Number(BigInt(delta) * BigInt(unitCostSnapshotPaisa));
+      const addedTotal = calcAmountPaisaForQty(unitCostSnapshotPaisa, delta);
       nextWacPaisa = calculateWeightedAverageCostPaisa(
         previousQty,
         locked.balance.weightedAverageCostPaisa,
@@ -1399,7 +1415,7 @@ export async function recordInventoryAdjustment(
       );
     }
 
-    const totalCostPaisa = Number(BigInt(Math.abs(delta)) * BigInt(unitCostSnapshotPaisa));
+    const totalCostPaisa = calcAmountPaisaForQty(unitCostSnapshotPaisa, Math.abs(delta));
     const now = new Date();
     let affectedBatchId: number | null = null;
     let affectedBatchNumber: string | null = null;
@@ -1430,7 +1446,7 @@ export async function recordInventoryAdjustment(
         await tx
           .update(inventoryBatches)
           .set({
-            remainingQuantity: Number(br.remainingQuantity) + delta,
+            remainingQuantity: addQty(Number(br.remainingQuantity), delta),
             status: br.status === 'depleted' ? 'active' : br.status,
             updatedAt: now,
           })
@@ -1463,7 +1479,7 @@ export async function recordInventoryAdjustment(
         affectedBatchNumber = newBatch.batchNumber;
       }
     } else {
-      let toDeduct = Math.abs(delta);
+      let toDeduct = normalizeQty(Math.abs(delta));
       const isLossType = ['damaged', 'expired', 'lost'].includes(input.adjustmentType);
       if (input.batchId) {
         const bRows = await tx
@@ -1485,30 +1501,30 @@ export async function recordInventoryAdjustment(
         if (Number(br.productId) !== input.productId) {
           return { ok: false as const, status: 400, code: 'BATCH_MISMATCH', error: 'Batch does not belong to selected product' };
         }
-        const rem = Number(br.remainingQuantity);
-        if (rem < toDeduct) {
+        const rem = normalizeQty(Number(br.remainingQuantity));
+        if (compareQty(rem, toDeduct) < 0) {
           return {
             ok: false as const,
             status: 400,
             code: 'NEGATIVE_BATCH_STOCK_NOT_ALLOWED',
-            error: `Batch ${br.batchNumber} only has ${rem} units remaining; cannot deduct ${toDeduct}`,
+            error: `Batch ${br.batchNumber} only has ${formatQty(rem)} units remaining; cannot deduct ${formatQty(toDeduct)}`,
           };
         }
-        const nextRem = rem - toDeduct;
+        const nextRem = subQty(rem, toDeduct);
         await tx
           .update(inventoryBatches)
           .set({
             remainingQuantity: nextRem,
             ...(isLossType
               ? {
-                  writtenOffQty: Number(br.writtenOffQty || 0) + toDeduct,
+                  writtenOffQty: addQty(Number(br.writtenOffQty || 0), toDeduct),
                   writtenOffType: input.adjustmentType,
                   writtenOffReason: input.reason.trim(),
                   writtenOffAt: now,
                   writtenOffBy: actor.id,
                 }
               : {}),
-            status: nextRem === 0 ? (isLossType ? 'written_off' : 'depleted') : br.status,
+            status: compareQty(nextRem, 0) === 0 ? (isLossType ? 'written_off' : 'depleted') : br.status,
             updatedAt: now,
           })
           .where(eq(inventoryBatches.id, Number(br.id)));
@@ -1537,30 +1553,30 @@ export async function recordInventoryAdjustment(
           );
         const touchedNames: string[] = [];
         for (const r of batchesRows) {
-          if (toDeduct <= 0) break;
-          const rem = Number(r.remainingQuantity);
-          const take = Math.min(toDeduct, rem);
-          const nextRem = rem - take;
+          if (compareQty(toDeduct, 0) <= 0) break;
+          const rem = normalizeQty(Number(r.remainingQuantity));
+          const take = compareQty(toDeduct, rem) <= 0 ? toDeduct : rem;
+          const nextRem = subQty(rem, take);
           await tx
             .update(inventoryBatches)
             .set({
               remainingQuantity: nextRem,
               ...(isLossType
                 ? {
-                    writtenOffQty: Number(r.writtenOffQty || 0) + take,
+                    writtenOffQty: addQty(Number(r.writtenOffQty || 0), take),
                     writtenOffType: input.adjustmentType,
                     writtenOffReason: input.reason.trim(),
                     writtenOffAt: now,
                     writtenOffBy: actor.id,
                   }
                 : {}),
-              status: nextRem === 0 ? (isLossType ? 'written_off' : 'depleted') : r.status,
+              status: compareQty(nextRem, 0) === 0 ? (isLossType ? 'written_off' : 'depleted') : r.status,
               updatedAt: now,
             })
             .where(eq(inventoryBatches.id, Number(r.id)));
           if (affectedBatchId === null) affectedBatchId = Number(r.id);
           touchedNames.push(r.batchNumber);
-          toDeduct -= take;
+          toDeduct = subQty(toDeduct, take);
         }
         if (touchedNames.length > 0) {
           affectedBatchNumber = touchedNames.join(', ');

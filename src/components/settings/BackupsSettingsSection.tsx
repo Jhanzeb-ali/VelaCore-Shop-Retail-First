@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   DatabaseBackup,
   Download,
+  Loader2,
   Lock,
   RefreshCw,
   RotateCcw,
@@ -50,6 +51,9 @@ export const BackupsSettingsSection: React.FC<BackupsSettingsSectionProps> = ({
   const [creating, setCreating] = useState(false);
   const [cleaningUp, setCleaningUp] = useState(false);
   const [verifyingId, setVerifyingId] = useState<number | null>(null);
+  const [downloadingId, setDownloadingId] = useState<number | null>(null);
+  const [downloadingRaw, setDownloadingRaw] = useState(false);
+  const [exportingCsvType, setExportingCsvType] = useState<string | null>(null);
   const [deleteAuthTarget, setDeleteAuthTarget] = useState<BackupRecord | null>(null);
   const [restoreAuthOpen, setRestoreAuthOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -121,6 +125,7 @@ export const BackupsSettingsSection: React.FC<BackupsSettingsSectionProps> = ({
   };
 
   const handleDownloadBackup = async (bkp: BackupRecord) => {
+    setDownloadingId(bkp.id);
     setError(null);
     setStatusMsg(null);
     try {
@@ -133,6 +138,8 @@ export const BackupsSettingsSection: React.FC<BackupsSettingsSectionProps> = ({
       );
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Backup download failed');
+    } finally {
+      setDownloadingId(null);
     }
   };
 
@@ -359,11 +366,23 @@ export const BackupsSettingsSection: React.FC<BackupsSettingsSectionProps> = ({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => apiDownload('/api/backup/export', `velacore-backup-${new Date().toISOString().slice(0, 10)}.json`)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              disabled={downloadingRaw}
+              onClick={async () => {
+                setDownloadingRaw(true);
+                try {
+                  await apiDownload('/api/backup/export', `velacore-backup-${new Date().toISOString().slice(0, 10)}.json`);
+                } finally {
+                  setDownloadingRaw(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
             >
-              <Download className="h-3.5 w-3.5" />
-              Quick Raw JSON
+              {downloadingRaw ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              {downloadingRaw ? 'Downloading...' : 'Quick Raw JSON'}
             </button>
             <button
               type="button"
@@ -458,10 +477,12 @@ export const BackupsSettingsSection: React.FC<BackupsSettingsSectionProps> = ({
                           </button>
                           <button
                             type="button"
+                            disabled={downloadingId === b.id}
                             onClick={() => handleDownloadBackup(b)}
-                            className="rounded border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                            className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                           >
-                            Download
+                            {downloadingId === b.id && <Loader2 className="h-3 w-3 animate-spin" />}
+                            {downloadingId === b.id ? 'Downloading...' : 'Download'}
                           </button>
                           <button
                             type="button"
@@ -563,17 +584,32 @@ export const BackupsSettingsSection: React.FC<BackupsSettingsSectionProps> = ({
               { type: 'returns', label: 'Customer Returns CSV' },
               { type: 'customers', label: 'Customers Directory CSV' },
               { type: 'financial', label: 'Operating Expenses CSV' },
-            ].map((item) => (
-              <button
-                key={item.type}
-                type="button"
-                onClick={() => apiDownload(`/api/exports/${item.type}`, `velacore-${item.type}.csv`)}
-                className="w-full flex items-center justify-between rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-              >
-                <span>{item.label}</span>
-                <Download className="h-3.5 w-3.5 text-slate-400" />
-              </button>
-            ))}
+            ].map((item) => {
+              const isExporting = exportingCsvType === item.type;
+              return (
+                <button
+                  key={item.type}
+                  type="button"
+                  disabled={Boolean(exportingCsvType)}
+                  onClick={async () => {
+                    setExportingCsvType(item.type);
+                    try {
+                      await apiDownload(`/api/exports/${item.type}`, `velacore-${item.type}.csv`);
+                    } finally {
+                      setExportingCsvType(null);
+                    }
+                  }}
+                  className="w-full flex items-center justify-between rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                >
+                  <span>{isExporting ? `Exporting ${item.label}...` : item.label}</span>
+                  {isExporting ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-700" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5 text-slate-400" />
+                  )}
+                </button>
+              );
+            })}
           </div>
         </div>
       </div>

@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, CheckCircle2, Sparkles } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, Loader2, Sparkles } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import { useAuth } from '../context/AuthContext.tsx';
+import { isPathPending, useNavigationStatus } from '../context/NavigationContext.tsx';
 import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
 import {
   ProductImagePicker,
@@ -9,10 +10,14 @@ import {
 } from '../components/ProductImagePicker.tsx';
 import {
   PRODUCT_UNIT_GROUPS,
+  calcAmountPaisaForQty,
+  compareQty,
   formatProductUnitLabel,
   type ProductUnit,
   parsePkrToPaisaStrict,
+  parseQuantityStrict,
 } from '../shared/catalog.ts';
+import { formatPKR } from '../lib/format.ts';
 
 interface CategoryOption {
   id: number;
@@ -98,7 +103,11 @@ export const ProductFormPage: React.FC<{
   const [pendingImagePayload, setPendingImagePayload] = useState<SelectedImagePayload | null>(null);
 
   const [uploading, setUploading] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
+  const [loadingRefs, setLoadingRefs] = useState(false);
+  const [submittingMode, setSubmittingMode] = useState<'save' | 'another' | null>(null);
+  const [leavingPage, setLeavingPage] = useState(false);
+  const submitting = submittingMode !== null;
+  const { isNavigating, pendingPath } = useNavigationStatus();
   const [error, setError] = useState<string | null>(null);
   const [lastCreated, setLastCreated] = useState<{ id: number; name: string; sku: string } | null>(
     null
@@ -124,6 +133,7 @@ export const ProductFormPage: React.FC<{
     }
 
     let cancelled = false;
+    setLoadingRefs(true);
     Promise.all([
       apiFetch<{ categories: CategoryOption[] }>('/api/categories?status=active', {
         headers: shopHeaders,
@@ -142,6 +152,9 @@ export const ProductFormPage: React.FC<{
           setCategories([]);
           setSuppliers([]);
         }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingRefs(false);
       });
 
     return () => {
@@ -257,9 +270,18 @@ export const ProductFormPage: React.FC<{
       }
     }
 
-    const openingQtyNum = Number(openingQty === '' ? '0' : openingQty);
-    if (!Number.isInteger(openingQtyNum) || openingQtyNum < 0 || openingQtyNum > 1_000_000) {
-      errs.openingQty = 'Opening stock quantity must be a whole number between 0 and 1,000,000.';
+    let openingQtyNum = 0;
+    try {
+      openingQtyNum = parseQuantityStrict(openingQty === '' ? '0' : openingQty, {
+        allowZero: true,
+        max: 1_000_000,
+        label: 'Opening stock quantity',
+      });
+    } catch (err) {
+      errs.openingQty =
+        err instanceof Error
+          ? err.message
+          : 'Opening stock quantity must be between 0 and 1,000,000 (up to 3 decimals).';
     }
 
     if (openingQtyNum > 0 && expiryTrackingEnabled && !openingExpiryDate.trim()) {
@@ -274,14 +296,30 @@ export const ProductFormPage: React.FC<{
       errs.openingExpiryDate = 'Expiry date cannot be earlier than manufacturing date.';
     }
 
-    const minStockNum = Number(minStockLevel);
-    if (!Number.isInteger(minStockNum) || minStockNum < 0) {
-      errs.minStockLevel = 'Minimum stock threshold must be a whole number of 0 or greater.';
+    try {
+      parseQuantityStrict(minStockLevel === '' ? '0' : minStockLevel, {
+        allowZero: true,
+        max: 1_000_000,
+        label: 'Minimum stock threshold',
+      });
+    } catch (err) {
+      errs.minStockLevel =
+        err instanceof Error
+          ? err.message
+          : 'Minimum stock threshold must be 0 or greater (up to 3 decimals).';
     }
 
-    const targetStockNum = Number(targetStockLevel || '0');
-    if (!Number.isInteger(targetStockNum) || targetStockNum < 0) {
-      errs.targetStockLevel = 'Target stock level must be a whole number of 0 or greater.';
+    try {
+      parseQuantityStrict(targetStockLevel === '' ? '0' : targetStockLevel, {
+        allowZero: true,
+        max: 1_000_000,
+        label: 'Target stock level',
+      });
+    } catch (err) {
+      errs.targetStockLevel =
+        err instanceof Error
+          ? err.message
+          : 'Target stock level must be 0 or greater (up to 3 decimals).';
     }
 
     const alertDaysNum = Number(defaultExpiryAlertDays || '30');
@@ -328,10 +366,21 @@ export const ProductFormPage: React.FC<{
     setLastCreated(null);
     if (!validateForm()) return;
 
-    const openingQtyInt = parseInt(openingQty || '0', 10) || 0;
+    const openingQtyVal = parseQuantityStrict(openingQty === '' ? '0' : openingQty, {
+      allowZero: true,
+      max: 1_000_000,
+    });
+    const minStockVal = parseQuantityStrict(minStockLevel === '' ? '5' : minStockLevel, {
+      allowZero: true,
+      max: 1_000_000,
+    });
+    const targetStockVal = parseQuantityStrict(targetStockLevel === '' ? '0' : targetStockLevel, {
+      allowZero: true,
+      max: 1_000_000,
+    });
     const savedName = name.trim();
     const savedSku = sku.trim();
-    setSubmitting(true);
+    setSubmittingMode(addAnother ? 'another' : 'save');
     try {
       const res = await apiFetch<{ product: { id: number } }>('/api/products', {
         method: 'POST',
@@ -347,13 +396,13 @@ export const ProductFormPage: React.FC<{
           description: description.trim() || null,
           purchasePricePkr: purchasePricePkr.trim() || '0',
           sellingPricePkr: sellingPricePkr.trim() || '0',
-          openingQty: openingQtyInt,
-          openingBatchNumber: openingQtyInt > 0 ? openingBatchNumber.trim() || null : null,
+          openingQty: openingQtyVal,
+          openingBatchNumber: openingQtyVal > 0 ? openingBatchNumber.trim() || null : null,
           openingManufacturingDate:
-            openingQtyInt > 0 ? openingManufacturingDate.trim() || null : null,
-          openingExpiryDate: openingQtyInt > 0 ? openingExpiryDate.trim() || null : null,
-          minStockLevel: parseInt(minStockLevel || '5', 10),
-          targetStockLevel: parseInt(targetStockLevel || '0', 10),
+            openingQtyVal > 0 ? openingManufacturingDate.trim() || null : null,
+          openingExpiryDate: openingQtyVal > 0 ? openingExpiryDate.trim() || null : null,
+          minStockLevel: minStockVal,
+          targetStockLevel: targetStockVal,
           batchTrackingEnabled: Boolean(batchTrackingEnabled || expiryTrackingEnabled),
           expiryTrackingEnabled,
           defaultExpiryAlertDays: parseInt(defaultExpiryAlertDays || '30', 10),
@@ -371,7 +420,7 @@ export const ProductFormPage: React.FC<{
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to create product');
     } finally {
-      setSubmitting(false);
+      setSubmittingMode(null);
     }
   };
 
@@ -381,24 +430,51 @@ export const ProductFormPage: React.FC<{
   };
 
   const handleCancel = async () => {
+    if (leavingPage) return;
+    setLeavingPage(true);
     if (imageStorageKey) {
       await cleanupTempUpload(imageStorageKey);
     }
     onNavigate(`${base}/products`);
   };
 
-  const minStockInt = Number(minStockLevel) || 0;
-  const targetStockInt = Number(targetStockLevel) || 0;
+  const minStockNumVal = Number(minStockLevel) || 0;
+  const targetStockNumVal = Number(targetStockLevel) || 0;
+  const openingQtyValPreview = useMemo(() => {
+    try {
+      return openingQty.trim() === ''
+        ? 0
+        : parseQuantityStrict(openingQty, { allowZero: true, max: 1_000_000 });
+    } catch {
+      return Math.max(0, Number(openingQty) || 0);
+    }
+  }, [openingQty]);
+  const openingStockValuePaisa = useMemo(() => {
+    if (openingQtyValPreview <= 0 || !purchasePricePkr.trim()) return 0;
+    try {
+      const unitPaisa = parsePkrToPaisaStrict(purchasePricePkr);
+      return calcAmountPaisaForQty(unitPaisa, openingQtyValPreview);
+    } catch {
+      return 0;
+    }
+  }, [openingQtyValPreview, purchasePricePkr]);
 
   return (
     <div className="max-w-3xl space-y-5">
       <button
         type="button"
+        disabled={leavingPage || isPathPending(`${base}/products`, pendingPath, isNavigating)}
         onClick={handleCancel}
-        className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-slate-900"
+        className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-slate-900 disabled:opacity-60"
       >
-        <ArrowLeft className="h-4 w-4" />
-        Back to Products
+        {leavingPage || isPathPending(`${base}/products`, pendingPath, isNavigating) ? (
+          <Loader2 className="h-4 w-4 animate-spin text-blue-700" />
+        ) : (
+          <ArrowLeft className="h-4 w-4" />
+        )}
+        {leavingPage || isPathPending(`${base}/products`, pendingPath, isNavigating)
+          ? 'Returning to Products...'
+          : 'Back to Products'}
       </button>
 
       <TargetShopBanner
@@ -418,9 +494,13 @@ export const ProductFormPage: React.FC<{
           </div>
           <button
             type="button"
+            disabled={isNavigating}
             onClick={() => onNavigate(`${base}/products/${lastCreated.id}`)}
-            className="font-semibold text-emerald-800 underline hover:text-emerald-950"
+            className="inline-flex items-center gap-1 font-semibold text-emerald-800 underline hover:text-emerald-950 disabled:opacity-60"
           >
+            {isPathPending(`${base}/products/${lastCreated.id}`, pendingPath, isNavigating) && (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            )}
             View Product
           </button>
         </div>
@@ -532,13 +612,21 @@ export const ProductFormPage: React.FC<{
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Category</label>
+            <label className="flex items-center justify-between text-xs font-medium text-slate-700 mb-1">
+              <span>Category</span>
+              {loadingRefs && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-normal text-blue-700">
+                  <Loader2 className="h-3 w-3 animate-spin" /> Loading...
+                </span>
+              )}
+            </label>
             <select
               value={categoryId}
+              disabled={loadingRefs}
               onChange={(e) => setCategoryId(e.target.value)}
-              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm disabled:opacity-70"
             >
-              <option value="">Uncategorized</option>
+              <option value="">{loadingRefs ? 'Loading categories...' : 'Uncategorized'}</option>
               {categories.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name}
@@ -586,7 +674,7 @@ export const ProductFormPage: React.FC<{
             <input
               type="number"
               min={0}
-              step="1"
+              step="any"
               value={minStockLevel}
               onChange={(e) => {
                 setMinStockLevel(e.target.value);
@@ -672,7 +760,7 @@ export const ProductFormPage: React.FC<{
             <input
               type="number"
               min={0}
-              step="1"
+              step="any"
               value={targetStockLevel}
               onChange={(e) => {
                 setTargetStockLevel(e.target.value);
@@ -684,8 +772,8 @@ export const ProductFormPage: React.FC<{
               <p className="mt-1 text-xs text-rose-600">{fieldErrors.targetStockLevel}</p>
             )}
             {!fieldErrors.targetStockLevel &&
-              targetStockInt > 0 &&
-              targetStockInt < minStockInt && (
+              compareQty(targetStockNumVal, 0) > 0 &&
+              compareQty(targetStockNumVal, minStockNumVal) < 0 && (
                 <p className="mt-1 text-[11px] text-amber-700">
                   Tip: Target level is normally equal to or higher than minimum threshold.
                 </p>
@@ -745,18 +833,11 @@ export const ProductFormPage: React.FC<{
                   add stock later via Purchases or Inventory.
                 </p>
               </div>
-              {isOwner && Number(openingQty) > 0 && Number(purchasePricePkr) > 0 && (
+              {isOwner && openingQtyValPreview > 0 && openingStockValuePaisa > 0 && (
                 <div className="text-right">
                   <div className="text-[11px] text-slate-500">Opening Stock Value</div>
                   <div className="font-mono text-xs font-semibold text-blue-700">
-                    PKR{' '}
-                    {(
-                      Math.max(0, Math.floor(Number(openingQty) || 0)) *
-                      Math.max(0, Number(purchasePricePkr) || 0)
-                    ).toLocaleString('en-PK', {
-                      minimumFractionDigits: 2,
-                      maximumFractionDigits: 2,
-                    })}
+                    {formatPKR(openingStockValuePaisa)}
                   </div>
                 </div>
               )}
@@ -769,7 +850,7 @@ export const ProductFormPage: React.FC<{
                   type="number"
                   min={0}
                   max={1000000}
-                  step="1"
+                  step="any"
                   value={openingQty}
                   onChange={(e) => {
                     setOpeningQty(e.target.value);
@@ -885,25 +966,29 @@ export const ProductFormPage: React.FC<{
         <div className="flex flex-wrap justify-end gap-2.5 pt-3 border-t border-slate-100">
           <button
             type="button"
+            disabled={leavingPage || submitting}
             onClick={handleCancel}
-            className="rounded-lg border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
           >
-            Cancel
+            {leavingPage && <Loader2 className="h-4 w-4 animate-spin text-blue-700" />}
+            {leavingPage ? 'Cancelling...' : 'Cancel'}
           </button>
           <button
             type="button"
             onClick={() => void submitProduct(true)}
-            disabled={submitting || uploading || needsSelection}
-            className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-2 text-sm font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-60"
+            disabled={submitting || uploading || needsSelection || leavingPage}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-4 py-2 text-sm font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-60"
           >
-            {submitting ? 'Saving...' : 'Save & Add Another'}
+            {submittingMode === 'another' && <Loader2 className="h-4 w-4 animate-spin" />}
+            {submittingMode === 'another' ? 'Saving...' : 'Save & Add Another'}
           </button>
           <button
             type="submit"
-            disabled={submitting || uploading || needsSelection}
-            className="rounded-lg bg-blue-700 px-5 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-60"
+            disabled={submitting || uploading || needsSelection || leavingPage}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-5 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-60"
           >
-            {submitting ? 'Saving Product...' : 'Save Product'}
+            {submittingMode === 'save' && <Loader2 className="h-4 w-4 animate-spin" />}
+            {submittingMode === 'save' ? 'Saving Product...' : 'Save Product'}
           </button>
         </div>
       </form>

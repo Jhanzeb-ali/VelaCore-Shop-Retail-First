@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { ArrowLeft, Download, Search } from 'lucide-react';
+import { ArrowLeft, Download, Loader2, Search } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
-import { formatMovementTypeLabel } from '../shared/catalog.ts';
+import { formatMovementTypeLabel, formatQty } from '../shared/catalog.ts';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useShopScope } from '../context/ShopScopeContext.tsx';
 import { OwnerShopTabs, ShopBadge } from '../components/ShopBadge.tsx';
@@ -46,6 +46,7 @@ export const InventoryMovementsPage: React.FC<{ onNavigate: (path: string) => vo
   const [endDate, setEndDate] = useState('');
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
+  const [exportingCsv, setExportingCsv] = useState(false);
 
   const loadMovements = useCallback(async () => {
     setLoading(true);
@@ -95,11 +96,23 @@ export const InventoryMovementsPage: React.FC<{ onNavigate: (path: string) => vo
         {isOwner && (
           <button
             type="button"
-            onClick={() => apiDownload('/api/exports/inventory', 'velacore-inventory-movements.csv')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            disabled={exportingCsv}
+            onClick={async () => {
+              setExportingCsv(true);
+              try {
+                await apiDownload('/api/exports/inventory', 'velacore-inventory-movements.csv');
+              } finally {
+                setExportingCsv(false);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
           >
-            <Download className="h-3.5 w-3.5" />
-            Export CSV
+            {exportingCsv ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Download className="h-3.5 w-3.5" />
+            )}
+            {exportingCsv ? 'Exporting...' : 'Export CSV'}
           </button>
         )}
       </div>
@@ -224,11 +237,11 @@ export const InventoryMovementsPage: React.FC<{ onNavigate: (path: string) => vo
                             : 'text-slate-500'
                         }
                       >
-                        {m.quantityChange > 0 ? `+${m.quantityChange}` : m.quantityChange}
+                        {m.quantityChange > 0 ? `+${formatQty(m.quantityChange)}` : formatQty(m.quantityChange)}
                       </span>
                     </td>
                     <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-slate-600 whitespace-nowrap">
-                      {m.previousQty} → {m.newQty}
+                      {formatQty(m.previousQty)} → {formatQty(m.newQty)}
                     </td>
                     {isOwner && (
                       <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-slate-600 whitespace-nowrap">

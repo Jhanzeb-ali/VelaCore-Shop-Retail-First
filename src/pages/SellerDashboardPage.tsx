@@ -4,6 +4,7 @@ import {
   Boxes,
   CreditCard,
   Download,
+  Loader2,
   PackageSearch,
   PlusSquare,
   RotateCcw,
@@ -14,6 +15,7 @@ import {
 import { apiFetch, apiPostDownload } from '../lib/api.ts';
 import { formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import { useAuth } from '../context/AuthContext.tsx';
+import { isPathPending, useNavigationStatus } from '../context/NavigationContext.tsx';
 import {
   HorizontalMetricChart,
   OrderVolumeChart,
@@ -128,6 +130,7 @@ export const SellerDashboardPage: React.FC<{ onNavigate: (path: string) => void 
   onNavigate,
 }) => {
   const { user, settings } = useAuth();
+  const { isNavigating, pendingPath } = useNavigationStatus();
   const [preset, setPreset] = useState<AnalyticsPreset>('last30days');
   const [customStart, setCustomStart] = useState('');
   const [customEnd, setCustomEnd] = useState('');
@@ -272,35 +275,55 @@ export const SellerDashboardPage: React.FC<{ onNavigate: (path: string) => void 
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <button
             type="button"
+            disabled={isNavigating}
             onClick={() => onNavigate('/seller/inventory')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-100"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-60"
           >
-            <Boxes className="h-3.5 w-3.5 text-slate-500" />
-            Branch Stock
+            {isPathPending('/seller/inventory', pendingPath, isNavigating) ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-700" />
+            ) : (
+              <Boxes className="h-3.5 w-3.5 text-slate-500" />
+            )}
+            {isPathPending('/seller/inventory', pendingPath, isNavigating) ? 'Opening...' : 'Branch Stock'}
           </button>
           <button
             type="button"
+            disabled={isNavigating}
             onClick={() => onNavigate('/seller/purchases')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-100"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-60"
           >
-            <ShoppingBag className="h-3.5 w-3.5 text-slate-500" />
-            Purchases
+            {isPathPending('/seller/purchases', pendingPath, isNavigating) ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-700" />
+            ) : (
+              <ShoppingBag className="h-3.5 w-3.5 text-slate-500" />
+            )}
+            {isPathPending('/seller/purchases', pendingPath, isNavigating) ? 'Opening...' : 'Purchases'}
           </button>
           <button
             type="button"
+            disabled={isNavigating}
             onClick={() => onNavigate('/seller/expenses')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-100"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-60"
           >
-            <CreditCard className="h-3.5 w-3.5 text-slate-500" />
-            Expenses
+            {isPathPending('/seller/expenses', pendingPath, isNavigating) ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-700" />
+            ) : (
+              <CreditCard className="h-3.5 w-3.5 text-slate-500" />
+            )}
+            {isPathPending('/seller/expenses', pendingPath, isNavigating) ? 'Opening...' : 'Expenses'}
           </button>
           <button
             type="button"
+            disabled={isNavigating}
             onClick={() => onNavigate('/seller/reports')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-100"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-60"
           >
-            <BarChart3 className="h-3.5 w-3.5 text-slate-500" />
-            Branch Reports
+            {isPathPending('/seller/reports', pendingPath, isNavigating) ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-700" />
+            ) : (
+              <BarChart3 className="h-3.5 w-3.5 text-slate-500" />
+            )}
+            {isPathPending('/seller/reports', pendingPath, isNavigating) ? 'Opening...' : 'Branch Reports'}
           </button>
         </div>
       </div>
@@ -309,30 +332,44 @@ export const SellerDashboardPage: React.FC<{ onNavigate: (path: string) => void 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <button
           type="button"
+          disabled={isNavigating}
           onClick={() => onNavigate('/seller/pos')}
-          className="flex items-center justify-between rounded-xl border border-blue-200 bg-blue-700 p-5 text-left text-white hover:bg-blue-800 transition-colors"
+          className="flex items-center justify-between rounded-xl border border-blue-200 bg-blue-700 p-5 text-left text-white hover:bg-blue-800 transition-colors disabled:opacity-80"
         >
           <div>
-            <div className="font-display text-base font-semibold">Start New Sale</div>
+            <div className="font-display text-base font-semibold">
+              {isPathPending('/seller/pos', pendingPath, isNavigating) ? 'Opening POS...' : 'Start New Sale'}
+            </div>
             <div className="text-xs text-blue-100 mt-0.5">
               Scan barcode, bill customer, and print invoice
             </div>
           </div>
-          <PlusSquare className="h-6 w-6 shrink-0" />
+          {isPathPending('/seller/pos', pendingPath, isNavigating) ? (
+            <Loader2 className="h-6 w-6 animate-spin shrink-0" />
+          ) : (
+            <PlusSquare className="h-6 w-6 shrink-0" />
+          )}
         </button>
 
         <button
           type="button"
+          disabled={isNavigating}
           onClick={() => onNavigate('/seller/returns')}
-          className="flex items-center justify-between rounded-xl border border-slate-200 bg-white p-5 text-left text-slate-900 hover:bg-slate-50 transition-colors"
+          className="flex items-center justify-between rounded-xl border border-slate-200 bg-white p-5 text-left text-slate-900 hover:bg-slate-50 transition-colors disabled:opacity-70"
         >
           <div>
-            <div className="font-display text-base font-semibold">Process Customer Return</div>
+            <div className="font-display text-base font-semibold">
+              {isPathPending('/seller/returns', pendingPath, isNavigating) ? 'Opening Returns...' : 'Process Customer Return'}
+            </div>
             <div className="text-xs text-slate-500 mt-0.5">
               Look up invoice, inspect items, and issue return receipt
             </div>
           </div>
-          <RotateCcw className="h-6 w-6 text-blue-700 shrink-0" />
+          {isPathPending('/seller/returns', pendingPath, isNavigating) ? (
+            <Loader2 className="h-6 w-6 animate-spin text-blue-700 shrink-0" />
+          ) : (
+            <RotateCcw className="h-6 w-6 text-blue-700 shrink-0" />
+          )}
         </button>
       </div>
 

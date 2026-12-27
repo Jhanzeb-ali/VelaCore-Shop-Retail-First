@@ -13,6 +13,7 @@ import React, {
 import { usePathname, useRouter } from 'next/navigation';
 import { useAuth, type AuthUser } from '@velacore/context/AuthContext.tsx';
 import { AppLayout } from '@velacore/components/Layout.tsx';
+import { NavigationStatusProvider } from '@velacore/context/NavigationContext.tsx';
 
 function resolvePageTitleFromPath(path: string): string {
   const clean = path.split('?')[0];
@@ -117,9 +118,27 @@ function resolvePageTitleFromPath(path: string): string {
 
 interface PageShellContextValue {
   setPageTitle: (path: string, title: string) => void;
+  navigate: (nextPath: string) => void;
+  isNavigating: boolean;
+  pendingPath: string | null;
 }
 
 const PageShellContext = createContext<PageShellContextValue | null>(null);
+
+export function useShellNavigate(): (nextPath: string) => void {
+  const ctx = useContext(PageShellContext);
+  const router = useRouter();
+  return useCallback(
+    (nextPath: string) => {
+      if (ctx) {
+        ctx.navigate(nextPath);
+      } else {
+        router.push(nextPath.startsWith('/') ? nextPath : `/${nextPath}`);
+      }
+    },
+    [ctx, router]
+  );
+}
 
 export function PageTitleSync({ title }: { title: string }) {
   const ctx = useContext(PageShellContext);
@@ -154,8 +173,6 @@ export function AppShell({
   const setPageTitle = useCallback((path: string, title: string) => {
     setTitleOverride({ path, title });
   }, []);
-
-  const contextValue = useMemo(() => ({ setPageTitle }), [setPageTitle]);
 
   const handlePrefetch = useCallback(
     (nextPath: string) => {
@@ -205,6 +222,7 @@ export function AppShell({
     }
   }, [loading, user, pathname, router]);
 
+  const isNavigating = isPending || (pendingPath !== null && pendingPath !== pathname);
   const activePath = pendingPath ?? pathname;
   const resolvedPageTitle =
     pageTitle ??
@@ -214,20 +232,31 @@ export function AppShell({
       ? defaultPageTitle
       : resolvePageTitleFromPath(activePath));
 
-  const isNavigating = isPending || (pendingPath !== null && pendingPath !== pathname);
+  const contextValue = useMemo(
+    () => ({ setPageTitle, navigate: handleNavigate, isNavigating, pendingPath }),
+    [setPageTitle, handleNavigate, isNavigating, pendingPath]
+  );
+
+  const navStatusValue = useMemo(
+    () => ({ isNavigating, pendingPath, navigate: handleNavigate }),
+    [isNavigating, pendingPath, handleNavigate]
+  );
 
   return (
     <PageShellContext.Provider value={contextValue}>
-      <AppLayout
-        currentPath={activePath}
-        onNavigate={handleNavigate}
-        onPrefetch={handlePrefetch}
-        isNavigating={isNavigating}
-        pageTitle={resolvedPageTitle}
-        fallbackUser={serverUser}
-      >
-        {children}
-      </AppLayout>
+      <NavigationStatusProvider value={navStatusValue}>
+        <AppLayout
+          currentPath={activePath}
+          onNavigate={handleNavigate}
+          onPrefetch={handlePrefetch}
+          isNavigating={isNavigating}
+          pendingPath={pendingPath}
+          pageTitle={resolvedPageTitle}
+          fallbackUser={serverUser}
+        >
+          {children}
+        </AppLayout>
+      </NavigationStatusProvider>
     </PageShellContext.Provider>
   );
 }

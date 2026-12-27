@@ -6,6 +6,7 @@ import {
   Eye,
   FileText,
   FolderPlus,
+  Loader2,
   Paperclip,
   Plus,
   RotateCcw,
@@ -204,6 +205,7 @@ export const ExpensesPage: React.FC = () => {
 
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [downloadingType, setDownloadingType] = useState<'csv' | 'pdf' | 'attachment' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
 
@@ -585,23 +587,43 @@ export const ExpensesPage: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() =>
-                void apiDownload(`/api/accounting/export/expenses?${exportUrlQuery()}`, `velacore-expenses-${filterPreset}.csv`)
-              }
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              disabled={downloadingType !== null}
+              onClick={async () => {
+                setDownloadingType('csv');
+                try {
+                  await apiDownload(`/api/accounting/export/expenses?${exportUrlQuery()}`, `velacore-expenses-${filterPreset}.csv`);
+                } finally {
+                  setDownloadingType(null);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
             >
-              <Download className="h-3.5 w-3.5" />
-              Export CSV
+              {downloadingType === 'csv' ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              {downloadingType === 'csv' ? 'Exporting...' : 'Export CSV'}
             </button>
             <button
               type="button"
-              onClick={() =>
-                void apiDownload(`/api/accounting/reports/expenses/pdf?${exportUrlQuery()}`, `velacore-expenses-${filterPreset}.pdf`)
-              }
-              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
+              disabled={downloadingType !== null}
+              onClick={async () => {
+                setDownloadingType('pdf');
+                try {
+                  await apiDownload(`/api/accounting/reports/expenses/pdf?${exportUrlQuery()}`, `velacore-expenses-${filterPreset}.pdf`);
+                } finally {
+                  setDownloadingType(null);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-60"
             >
-              <FileText className="h-3.5 w-3.5" />
-              PDF Report
+              {downloadingType === 'pdf' ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <FileText className="h-3.5 w-3.5" />
+              )}
+              {downloadingType === 'pdf' ? 'Generating PDF...' : 'PDF Report'}
             </button>
           </div>
         )}
@@ -1263,16 +1285,26 @@ export const ExpensesPage: React.FC = () => {
                       </span>
                       <button
                         type="button"
-                        onClick={() =>
-                          void apiDownload(
-                            detail.expense.attachmentUrl!,
-                            detail.expense.attachmentName || `${detail.expense.expenseNumber}-receipt`
-                          )
-                        }
-                        className="inline-flex items-center gap-1 text-blue-700 hover:underline font-medium"
+                        disabled={downloadingType !== null}
+                        onClick={async () => {
+                          setDownloadingType('attachment');
+                          try {
+                            await apiDownload(
+                              detail.expense.attachmentUrl!,
+                              detail.expense.attachmentName || `${detail.expense.expenseNumber}-receipt`
+                            );
+                          } finally {
+                            setDownloadingType(null);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 text-blue-700 hover:underline font-medium disabled:opacity-60"
                       >
-                        <Download className="h-3.5 w-3.5" />
-                        Download File
+                        {downloadingType === 'attachment' ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Download className="h-3.5 w-3.5" />
+                        )}
+                        {downloadingType === 'attachment' ? 'Downloading...' : 'Download File'}
                       </button>
                     </div>
                     {!detail.expense.attachmentUrl.toLowerCase().endsWith('.pdf') && (

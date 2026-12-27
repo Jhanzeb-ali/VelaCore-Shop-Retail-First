@@ -6,6 +6,7 @@ import {
   parsePkrToPaisaStrict,
 } from '../../../shared/catalog.ts';
 import { isValidYmd } from '../../format.ts';
+import { nonNegativeQuantitySchema, positiveQuantitySchema } from './quantity.ts';
 import { isValidCustomerPhone } from './sales.ts';
 
 export function normalizeSupplierName(name: string): string {
@@ -59,10 +60,7 @@ export const optionalYmdDateSchema = z
 
 export const openingStockSchema = z.object({
   productId: z.number().int().positive('Valid product ID is required'),
-  quantity: z
-    .number()
-    .int('Opening quantity must be a whole number')
-    .positive('Opening stock quantity must be greater than zero'),
+  quantity: positiveQuantitySchema('Opening quantity'),
   unitCostPkr: priceInputSchema,
   openingDate: z.string().trim().max(40).optional().nullable(),
   batchNumber: z.string().trim().max(80).optional().nullable(),
@@ -76,12 +74,8 @@ export const stockAdjustmentSchema = z.object({
   productId: z.number().int().positive('Valid product ID is required'),
   batchId: z.number().int().positive().optional().nullable(),
   adjustmentType: z.enum(INVENTORY_ADJUSTMENT_TYPES),
-  quantity: z.number().int('Quantity must be a whole number').positive().optional(),
-  countedQuantity: z
-    .number()
-    .int('Counted quantity must be a whole number')
-    .min(0, 'Counted quantity cannot be negative')
-    .optional(),
+  quantity: positiveQuantitySchema('Quantity').optional(),
+  countedQuantity: nonNegativeQuantitySchema('Counted quantity').optional(),
   unitCostPkr: priceInputSchema.optional(),
   batchNumber: z.string().trim().max(80).optional().nullable(),
   manufacturingDate: optionalYmdDateSchema,
@@ -94,7 +88,7 @@ export const stockAdjustmentSchema = z.object({
 export const damagedExpiredSchema = z.object({
   productId: z.number().int().positive('Valid product ID is required'),
   batchId: z.number().int().positive().optional().nullable(),
-  quantity: z.number().int('Quantity must be a whole number').positive('Quantity must be greater than zero'),
+  quantity: positiveQuantitySchema('Quantity'),
   reason: z.string().trim().min(2, 'Reason is required').max(250),
   notes: z.string().trim().max(500).optional().nullable(),
   idempotencyKey: z.string().trim().min(6).max(120).optional(),
@@ -194,13 +188,13 @@ export const purchaseBatchAllocationInputSchema = z.object({
   batchNumber: z.string().trim().min(1, 'Batch number is required').max(80),
   manufacturingDate: optionalYmdDateSchema,
   expiryDate: optionalYmdDateSchema,
-  quantity: z.number().int('Batch quantity must be a whole number').positive('Batch quantity must be at least 1'),
+  quantity: positiveQuantitySchema('Batch quantity'),
   notes: z.string().trim().max(300).optional().nullable(),
 });
 
 export const purchaseItemInputSchema = z.object({
   productId: z.number().int().positive('Valid product ID is required'),
-  quantity: z.number().int('Quantity must be a whole number').positive('Quantity must be at least 1'),
+  quantity: positiveQuantitySchema('Quantity'),
   purchasePricePkr: priceInputSchema,
   discountAmountPkr: priceInputSchema.default(0),
   batches: z.array(purchaseBatchAllocationInputSchema).optional(),
@@ -288,14 +282,14 @@ export const listBatchesQuerySchema = z.object({
 });
 
 export const quarantineBatchSchema = z.object({
-  quantity: z.number().int().positive('Quarantine quantity must be at least 1').optional(),
+  quantity: positiveQuantitySchema('Quarantine quantity').optional(),
   reason: z.string().trim().min(2, 'Quarantine reason is required').max(250),
   notes: z.string().trim().max(500).optional().nullable(),
   idempotencyKey: z.string().trim().min(6).max(120).optional(),
 });
 
 export const releaseBatchSchema = z.object({
-  quantity: z.number().int().positive('Release quantity must be at least 1').optional(),
+  quantity: positiveQuantitySchema('Release quantity').optional(),
   reason: z.string().trim().min(2, 'Release reason is required').max(250),
   notes: z.string().trim().max(500).optional().nullable(),
   idempotencyKey: z.string().trim().min(6).max(120).optional(),
@@ -303,7 +297,7 @@ export const releaseBatchSchema = z.object({
 
 export const writeOffBatchSchema = z.object({
   writeOffType: z.enum(['expired', 'damaged', 'lost']),
-  quantity: z.number().int().positive('Write-off quantity must be at least 1').optional(),
+  quantity: positiveQuantitySchema('Write-off quantity').optional(),
   reason: z.string().trim().min(2, 'Write-off reason is required').max(250),
   notes: z.string().trim().max(500).optional().nullable(),
   idempotencyKey: z.string().trim().min(6).max(120).optional(),
@@ -340,11 +334,7 @@ export const updateStockCountItemsSchema = z.object({
     .array(
       z.object({
         itemId: z.number().int().positive('Valid stock count item ID is required'),
-        countedQuantity: z
-          .number()
-          .int('Counted quantity must be a whole number')
-          .min(0, 'Counted quantity cannot be negative')
-          .nullable(),
+        countedQuantity: nonNegativeQuantitySchema('Counted quantity').nullable(),
         adjustmentReason: z.string().trim().max(250).optional().nullable(),
         notes: z.string().trim().max(400).optional().nullable(),
       })

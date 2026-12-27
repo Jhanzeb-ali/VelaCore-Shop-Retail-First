@@ -14,9 +14,11 @@ import {
   Store,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
+import { isPathPending, useNavigationStatus } from '../context/NavigationContext.tsx';
 import { useShopScope } from '../context/ShopScopeContext.tsx';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatPKR } from '../lib/format.ts';
+import { compareQty, formatQty } from '../shared/catalog.ts';
 import { MobileCardsSkeleton, TableRowsSkeleton } from '../components/Loaders.tsx';
 import { OwnerShopTabs, ShopBadge, groupRowsByShop } from '../components/ShopBadge.tsx';
 import { AddStockModal, type AddStockTarget } from '../components/AddStockModal.tsx';
@@ -85,18 +87,43 @@ export const ProductsPage: React.FC<{
   const [addStockTarget, setAddStockTarget] = useState<AddStockTarget | null>(null);
   const [actionBusyId, setActionBusyId] = useState<number | null>(null);
   const [openingEditId, setOpeningEditId] = useState<number | null>(null);
+  const [openingAddProduct, setOpeningAddProduct] = useState(false);
+  const [exportingCsv, setExportingCsv] = useState(false);
+  const { isNavigating, pendingPath } = useNavigationStatus();
 
   const detailBase = isOwner ? '/owner/products' : '/seller/products';
+  const addProductPath = `${detailBase}/new`;
+  const isAddingProductLoading =
+    openingAddProduct || isPathPending(addProductPath, pendingPath, isNavigating);
   const showShopGrouping = isOwner && isAllShopsMode;
 
   const openProductEdit = useCallback(
     (productId: number) => {
-      if (openingEditId !== null) return;
+      if (openingEditId !== null || openingAddProduct) return;
       setOpeningEditId(productId);
       onNavigate(`${detailBase}/${productId}`);
     },
-    [detailBase, onNavigate, openingEditId]
+    [detailBase, onNavigate, openingAddProduct, openingEditId]
   );
+
+  const openAddProduct = useCallback(() => {
+    if (openingAddProduct || openingEditId !== null) return;
+    setOpeningAddProduct(true);
+    onNavigate(addProductPath);
+  }, [addProductPath, onNavigate, openingAddProduct, openingEditId]);
+
+  const handleExportCsv = async () => {
+    if (exportingCsv) return;
+    setExportingCsv(true);
+    setError(null);
+    try {
+      await apiDownload('/api/exports/products', 'velacore-products.csv');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to export products CSV');
+    } finally {
+      setExportingCsv(false);
+    }
+  };
   const shopGroups = useMemo(() => groupRowsByShop(products), [products]);
 
   const loadProducts = useCallback(async () => {
@@ -197,20 +224,40 @@ export const ProductsPage: React.FC<{
           {isOwner && (
             <button
               type="button"
-              onClick={() => apiDownload('/api/exports/products', 'velacore-products.csv')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              disabled={exportingCsv || isAddingProductLoading}
+              onClick={() => void handleExportCsv()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
             >
-              <Download className="h-3.5 w-3.5" />
-              Export CSV
+              {exportingCsv ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-700" />
+                  Exporting...
+                </>
+              ) : (
+                <>
+                  <Download className="h-3.5 w-3.5" />
+                  Export CSV
+                </>
+              )}
             </button>
           )}
           <button
             type="button"
-            onClick={() => onNavigate(`${detailBase}/new`)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800"
+            disabled={isAddingProductLoading || openingEditId !== null}
+            onClick={openAddProduct}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-75"
           >
-            <Plus className="h-3.5 w-3.5" />
-            Add Product
+            {isAddingProductLoading ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                Opening...
+              </>
+            ) : (
+              <>
+                <Plus className="h-3.5 w-3.5" />
+                Add Product
+              </>
+            )}
           </button>
         </div>
       </div>
@@ -380,8 +427,10 @@ export const ProductsPage: React.FC<{
                         </tr>
                       )}
                       {grp.items.map((p) => {
-                        const isOut = p.currentQty <= 0;
-                        const isLow = p.currentQty > 0 && p.currentQty <= p.minStockLevel;
+                        const isOut = compareQty(p.currentQty, 0) <= 0;
+                        const isLow =
+                          compareQty(p.currentQty, 0) > 0 &&
+                          compareQty(p.currentQty, p.minStockLevel) <= 0;
                         return (
                           <tr
                             key={p.id}
@@ -442,14 +491,14 @@ export const ProductsPage: React.FC<{
                                   <span className="rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-rose-700">
                                     SOLD OUT
                                   </span>
-                                  <span className="text-slate-400">/ min {p.minStockLevel}</span>
+                                  <span className="text-slate-400">/ min {formatQty(p.minStockLevel)}</span>
                                 </span>
                               ) : (
                                 <>
                                   <span className={isLow ? 'text-amber-700 font-semibold' : 'text-slate-900'}>
-                                    {p.currentQty}
+                                    {formatQty(p.currentQty)}
                                   </span>
-                                  <span className="text-slate-400"> / min {p.minStockLevel}</span>
+                                  <span className="text-slate-400"> / min {formatQty(p.minStockLevel)}</span>
                                 </>
                               )}
                             </td>
@@ -641,12 +690,12 @@ export const ProductsPage: React.FC<{
                         )}
                       </div>
                       <div className="flex items-center gap-2 flex-wrap" onClick={(e) => e.stopPropagation()}>
-                        {p.currentQty <= 0 ? (
+                        {compareQty(p.currentQty, 0) <= 0 ? (
                           <span className="rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-rose-700">
                             SOLD OUT
                           </span>
                         ) : (
-                          <span className="font-mono text-slate-600">Qty: {p.currentQty}</span>
+                          <span className="font-mono text-slate-600">Qty: {formatQty(p.currentQty)}</span>
                         )}
                         {p.status === 'active' && (
                           <button
@@ -748,7 +797,9 @@ export const ProductsPage: React.FC<{
         onClose={() => setAddStockTarget(null)}
         onAdded={async ({ addedQty, newQty, productName }) => {
           setAddStockTarget(null);
-          setNotice(`Added +${addedQty} stock to "${productName}" (new total: ${newQty}).`);
+          setNotice(
+            `Added +${formatQty(addedQty)} stock to "${productName}" (new total: ${formatQty(newQty)}).`
+          );
           await loadProducts();
         }}
       />

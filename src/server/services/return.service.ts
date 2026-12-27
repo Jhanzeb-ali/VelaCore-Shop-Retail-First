@@ -22,11 +22,19 @@ import { normalizeCustomerPhone } from '../lib/validations/sales.ts';
 import { postRefundJournalInTx, postReturnJournalInTx } from './accounting.service.ts';
 import { triggerReturnCreatedNotificationSafe } from './notification-triggers.service.ts';
 import { assertShopActiveForWrite, ShopAccessError } from './shop-scope.service.ts';
-import type {
-  RefundMethod,
-  RefundStatus,
-  ReturnDisposition,
-  ReturnReason,
+import {
+  addQty,
+  allocateProportionalPaisa,
+  calcAmountPaisaForQty,
+  compareQty,
+  formatQty,
+  normalizeQty,
+  subQty,
+  toMilliQty,
+  type RefundMethod,
+  type RefundStatus,
+  type ReturnDisposition,
+  type ReturnReason,
 } from '../../shared/catalog.ts';
 
 class ReturnAbortError extends Error {
@@ -970,11 +978,12 @@ export async function createReturn(
   >();
   for (const item of input.items) {
     const prev = consolidatedMap.get(item.orderItemId);
+    const qty = normalizeQty(item.quantity);
     if (prev) {
-      prev.quantity += item.quantity;
+      prev.quantity = addQty(prev.quantity, qty);
       prev.disposition = item.disposition;
     } else {
-      consolidatedMap.set(item.orderItemId, { ...item });
+      consolidatedMap.set(item.orderItemId, { ...item, quantity: qty });
     }
   }
   const requestedItems = Array.from(consolidatedMap.values());
@@ -1142,8 +1151,9 @@ export async function createReturn(
         };
       }
 
-      const remainingQty = oi.quantity - oi.returnedQty;
-      if (remainingQty <= 0) {
+      const remainingQty = subQty(oi.quantity, oi.returnedQty);
+      const reqQty = normalizeQty(reqItem.quantity);
+      if (compareQty(remainingQty, 0) <= 0) {
         return {
           ok: false as const,
           status: 400,
@@ -1151,12 +1161,12 @@ export async function createReturn(
           error: `"${oi.productNameSnapshot}" has already been fully returned`,
         };
       }
-      if (reqItem.quantity > remainingQty) {
+      if (compareQty(reqQty, remainingQty) > 0) {
         return {
           ok: false as const,
           status: 400,
           code: 'EXCEEDS_RETURNABLE_QTY',
-          error: `Cannot return ${reqItem.quantity} units of "${oi.productNameSnapshot}"; only ${remainingQty} remaining returnable`,
+          error: `Cannot return ${formatQty(reqQty)} units of "${oi.productNameSnapshot}"; only ${formatQty(remainingQty)} remaining returnable`,
         };
       }
 
@@ -1168,26 +1178,27 @@ export async function createReturn(
 
       let lineRefundPaisa = 0;
       let lineAllocatedDiscountPaisa = 0;
-      if (reqItem.quantity === remainingQty) {
+      if (compareQty(reqQty, remainingQty) === 0) {
         lineRefundPaisa = remainingLineValue;
         lineAllocatedDiscountPaisa = remainingLineDiscount;
       } else {
         lineRefundPaisa = Math.min(
           remainingLineValue,
-          Math.floor((oi.netLineTotalPaisa * reqItem.quantity) / oi.quantity)
+          allocateProportionalPaisa(oi.netLineTotalPaisa, reqQty, oi.quantity)
         );
         lineAllocatedDiscountPaisa = Math.min(
           remainingLineDiscount,
-          Math.floor((oi.allocatedDiscountPaisa * reqItem.quantity) / oi.quantity)
+          allocateProportionalPaisa(oi.allocatedDiscountPaisa, reqQty, oi.quantity)
         );
       }
 
-      const netReturnUnitAmountPaisa = Math.round(lineRefundPaisa / reqItem.quantity);
+      const reqMilli = Math.max(1, toMilliQty(reqQty));
+      const netReturnUnitAmountPaisa = Math.round((lineRefundPaisa * 1000) / reqMilli);
 
       totalReturnValuePaisa += lineRefundPaisa;
       preparedLines.push({
         orderItem: oi,
-        returnQty: reqItem.quantity,
+        returnQty: reqQty,
         disposition: reqItem.disposition,
         lineRefundPaisa,
         lineAllocatedDiscountPaisa,
@@ -1323,9 +1334,9 @@ export async function createReturn(
       let needed = line.returnQty;
       const lineSlices: BatchReturnSlice[] = [];
       for (const alloc of allocs) {
-        if (needed <= 0) break;
-        const availableToReturn = Math.max(0, alloc.quantityAllocated - alloc.returnedQuantity);
-        if (availableToReturn <= 0) continue;
+        if (compareQty(needed, 0) <= 0) break;
+        const availableToReturn = Math.max(0, subQty(alloc.quantityAllocated, alloc.returnedQuantity));
+        if (compareQty(availableToReturn, 0) <= 0) continue;
 
         let batchRow = lockedBatchesById.get(alloc.batchId);
         if (!batchRow) {
@@ -1366,7 +1377,7 @@ export async function createReturn(
           });
         }
 
-        const take = Math.min(needed, availableToReturn);
+        const take = compareQty(needed, availableToReturn) <= 0 ? needed : availableToReturn;
         lineSlices.push({
           saleBatchAllocationId: alloc.id,
           batchId: alloc.batchId,
@@ -1376,7 +1387,7 @@ export async function createReturn(
           unitCostSnapshotPaisa: alloc.unitCostSnapshotPaisa,
           batchStatusBefore: batchRow?.status || 'active',
         });
-        needed -= take;
+        needed = subQty(needed, take);
       }
 
       slicesByOrderItem.set(line.orderItem.id, lineSlices);
@@ -1480,18 +1491,18 @@ export async function createReturn(
       // Update returnedQty on order item without altering original quantity or price snapshots
       await tx
         .update(orderItems)
-        .set({ returnedQty: line.orderItem.returnedQty + line.returnQty })
+        .set({ returnedQty: addQty(line.orderItem.returnedQty || 0, line.returnQty) })
         .where(eq(orderItems.id, line.orderItem.id));
 
       // Handle inventory disposition cleanly via locked balance & traced batches
       const locked = await lockProductAndBalance(tx, line.orderItem.productId);
-      const currentQty = locked ? locked.balance.quantityOnHand : 0;
+      const currentQty = locked ? normalizeQty(locked.balance.quantityOnHand) : 0;
       const unitCostSnapshot = line.orderItem.unitPurchaseCostPaisa;
-      const totalCostSnapshot = Number(BigInt(line.returnQty) * BigInt(unitCostSnapshot));
+      const totalCostSnapshot = calcAmountPaisaForQty(unitCostSnapshot, line.returnQty);
       const slices = slicesByOrderItem.get(line.orderItem.id) || [];
 
       if (line.disposition === 'restock') {
-        const newQty = currentQty + line.returnQty;
+        const newQty = addQty(currentQty, line.returnQty);
         await tx
           .update(products)
           .set({ currentQty: newQty, updatedAt: now })
@@ -1508,7 +1519,7 @@ export async function createReturn(
             await tx
               .update(saleBatchAllocations)
               .set({
-                returnedQuantity: sql`${saleBatchAllocations.returnedQuantity} + ${slice.quantity}`,
+                returnedQuantity: sql`ROUND(${saleBatchAllocations.returnedQuantity} + ${slice.quantity}, 3)`,
               })
               .where(eq(saleBatchAllocations.id, slice.saleBatchAllocationId));
 
@@ -1517,7 +1528,7 @@ export async function createReturn(
 
             const batchRow = lockedBatchesById.get(slice.batchId);
             if (batchRow) {
-              const nextBatchRem = batchRow.remainingQuantity + slice.quantity;
+              const nextBatchRem = addQty(batchRow.remainingQuantity, slice.quantity);
               batchRow.remainingQuantity = nextBatchRem;
               const nextBatchStatus =
                 batchRow.status === 'quarantined' ? 'quarantined' : 'active';
@@ -1547,7 +1558,7 @@ export async function createReturn(
               createdAt: now,
             });
 
-            const nextRunningQty = runningQty + slice.quantity;
+            const nextRunningQty = addQty(runningQty, slice.quantity);
             await tx.insert(inventoryMovements).values({
               shopId: orderShopId,
               productId: line.orderItem.productId,
@@ -1558,11 +1569,11 @@ export async function createReturn(
               previousQty: runningQty,
               newQty: nextRunningQty,
               unitCostSnapshotPaisa: unitCostSnapshot,
-              totalCostPaisa: Number(BigInt(slice.quantity) * BigInt(unitCostSnapshot)),
+              totalCostPaisa: calcAmountPaisaForQty(unitCostSnapshot, slice.quantity),
               referenceType: 'return',
               referenceId: returnRecord.id,
               reason: `Restocked from return ${returnNumber} (${ord.invoiceNumber})`,
-              notes: `Batch ${slice.batchNumber} restocked (+${slice.quantity} ${line.orderItem.unitSnapshot})`,
+              notes: `Batch ${slice.batchNumber} restocked (+${formatQty(slice.quantity)} ${line.orderItem.unitSnapshot})`,
               userId: actor.id,
               createdAt: now,
             });
@@ -1603,7 +1614,7 @@ export async function createReturn(
             await tx
               .update(inventoryBatches)
               .set({
-                remainingQuantity: Number(fb.remainingQuantity) + line.returnQty,
+                remainingQuantity: addQty(Number(fb.remainingQuantity), line.returnQty),
                 status: fb.status === 'quarantined' ? 'quarantined' : 'active',
                 updatedAt: now,
               })
@@ -1646,7 +1657,7 @@ export async function createReturn(
             referenceType: 'return',
             referenceId: returnRecord.id,
             reason: `Restocked from return ${returnNumber} (${ord.invoiceNumber})`,
-            notes: `Saleable return restocked (+${line.returnQty} ${line.orderItem.unitSnapshot})`,
+            notes: `Saleable return restocked (+${formatQty(line.returnQty)} ${line.orderItem.unitSnapshot})`,
             userId: actor.id,
             createdAt: now,
           });
@@ -1669,7 +1680,7 @@ export async function createReturn(
             await tx
               .update(saleBatchAllocations)
               .set({
-                returnedQuantity: sql`${saleBatchAllocations.returnedQuantity} + ${slice.quantity}`,
+                returnedQuantity: sql`ROUND(${saleBatchAllocations.returnedQuantity} + ${slice.quantity}, 3)`,
               })
               .where(eq(saleBatchAllocations.id, slice.saleBatchAllocationId));
 
@@ -1697,11 +1708,11 @@ export async function createReturn(
               previousQty: currentQty,
               newQty: currentQty,
               unitCostSnapshotPaisa: unitCostSnapshot,
-              totalCostPaisa: Number(BigInt(slice.quantity) * BigInt(unitCostSnapshot)),
+              totalCostPaisa: calcAmountPaisaForQty(unitCostSnapshot, slice.quantity),
               referenceType: 'return',
               referenceId: returnRecord.id,
               reason: `${dispLabel} customer return ${returnNumber} (${ord.invoiceNumber})`,
-              notes: `Not restocked (${dispLabel}, batch ${slice.batchNumber}): ${slice.quantity} ${line.orderItem.unitSnapshot}`,
+              notes: `Not restocked (${dispLabel}, batch ${slice.batchNumber}): ${formatQty(slice.quantity)} ${line.orderItem.unitSnapshot}`,
               userId: actor.id,
               createdAt: now,
             });
@@ -1719,7 +1730,7 @@ export async function createReturn(
             referenceType: 'return',
             referenceId: returnRecord.id,
             reason: `${dispLabel} customer return ${returnNumber} (${ord.invoiceNumber})`,
-            notes: `Not restocked (${dispLabel}): ${line.returnQty} ${line.orderItem.unitSnapshot}`,
+            notes: `Not restocked (${dispLabel}): ${formatQty(line.returnQty)} ${line.orderItem.unitSnapshot}`,
             userId: actor.id,
             createdAt: now,
           });
@@ -1762,7 +1773,7 @@ export async function createReturn(
     const restockedCostPaisa = sortedLines.reduce(
       (s, l) =>
         l.disposition === 'restock'
-          ? s + Number(BigInt(l.returnQty) * BigInt(l.orderItem.unitPurchaseCostPaisa))
+          ? s + calcAmountPaisaForQty(l.orderItem.unitPurchaseCostPaisa, l.returnQty)
           : s,
       0
     );
@@ -1879,7 +1890,7 @@ export async function createReturn(
       .select({ quantity: orderItems.quantity, returnedQty: orderItems.returnedQty })
       .from(orderItems)
       .where(eq(orderItems.orderId, input.orderId));
-    const allReturned = updatedOrderItems.every((i) => i.returnedQty >= i.quantity);
+    const allReturned = updatedOrderItems.every((i) => compareQty(i.returnedQty, i.quantity) >= 0);
 
     const priorRefundPayments = await tx
       .select({ amountPaisa: payments.amountPaisa })

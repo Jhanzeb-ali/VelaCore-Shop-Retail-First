@@ -4,6 +4,7 @@ import {
   BarChart3,
   Download,
   GitMerge,
+  Loader2,
   Pencil,
   Plus,
   Power,
@@ -13,6 +14,7 @@ import {
 } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { useAuth } from '../context/AuthContext.tsx';
+import { isPathPending, useNavigationStatus } from '../context/NavigationContext.tsx';
 import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
 import { formatDateKarachi, formatPKR } from '../lib/format.ts';
 import { formatCustomerCnic, normalizeCustomerCnic } from '../shared/udhar.ts';
@@ -73,6 +75,8 @@ export const CustomersPage: React.FC<{ onNavigate: (path: string) => void }> = (
   const isOwner = user?.role === 'owner';
   const base = isOwner ? '/owner' : '/seller';
   const { overrideShopId, setOverrideShopId, shopHeaders, needsSelection } = useTargetWriteShop();
+  const { isNavigating, pendingPath } = useNavigationStatus();
+  const [exportingCsv, setExportingCsv] = useState(false);
 
   const [customers, setCustomers] = useState<CustomerRow[]>([]);
   const [allMergeCandidates, setAllMergeCandidates] = useState<CustomerRow[]>([]);
@@ -345,11 +349,18 @@ export const CustomersPage: React.FC<{ onNavigate: (path: string) => void }> = (
           {isOwner && (
             <button
               type="button"
+              disabled={isNavigating}
               onClick={() => onNavigate('/owner/customers/reports')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
             >
-              <BarChart3 className="h-3.5 w-3.5 text-blue-700" />
-              Customer Insights &amp; Reports
+              {isPathPending('/owner/customers/reports', pendingPath, isNavigating) ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-700" />
+              ) : (
+                <BarChart3 className="h-3.5 w-3.5 text-blue-700" />
+              )}
+              {isPathPending('/owner/customers/reports', pendingPath, isNavigating)
+                ? 'Opening...'
+                : 'Customer Insights & Reports'}
             </button>
           )}
         </div>
@@ -359,11 +370,31 @@ export const CustomersPage: React.FC<{ onNavigate: (path: string) => void }> = (
             <>
               <button
                 type="button"
-                onClick={() => apiDownload(exportUrl('customers'), 'velacore-customers.csv')}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                disabled={exportingCsv}
+                onClick={async () => {
+                  setExportingCsv(true);
+                  setError(null);
+                  try {
+                    await apiDownload(exportUrl('customers'), 'velacore-customers.csv');
+                  } catch (err: unknown) {
+                    setError(err instanceof Error ? err.message : 'Failed to export customers CSV');
+                  } finally {
+                    setExportingCsv(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
               >
-                <Download className="h-3.5 w-3.5" />
-                Export CSV
+                {exportingCsv ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-700" />
+                    Exporting...
+                  </>
+                ) : (
+                  <>
+                    <Download className="h-3.5 w-3.5" />
+                    Export CSV
+                  </>
+                )}
               </button>
               <button
                 type="button"

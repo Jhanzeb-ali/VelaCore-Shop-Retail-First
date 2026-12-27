@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Download,
   Info,
+  Loader2,
   Plus,
   RefreshCw,
   Search,
@@ -298,6 +299,7 @@ export const JournalEntriesPage: React.FC = () => {
   const [customEnd, setCustomEnd] = useState('');
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
+  const [exportingCsv, setExportingCsv] = useState(false);
 
   useEffect(() => {
     apiFetch<{ accounts: ChartAccountRow[] }>('/api/accounting/accounts')
@@ -351,16 +353,26 @@ export const JournalEntriesPage: React.FC = () => {
           />
           <button
             type="button"
-            onClick={() =>
-              void apiDownload(
-                `/api/accounting/export/journal_entries?preset=${preset}&sourceType=${sourceType}`,
-                `velacore-journal-entries-${preset}.csv`
-              )
-            }
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            disabled={exportingCsv}
+            onClick={async () => {
+              setExportingCsv(true);
+              try {
+                await apiDownload(
+                  `/api/accounting/export/journal_entries?preset=${preset}&sourceType=${sourceType}`,
+                  `velacore-journal-entries-${preset}.csv`
+                );
+              } finally {
+                setExportingCsv(false);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
           >
-            <Download className="h-3.5 w-3.5" />
-            Export CSV
+            {exportingCsv ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Download className="h-3.5 w-3.5" />
+            )}
+            {exportingCsv ? 'Exporting...' : 'Export CSV'}
           </button>
         </div>
 

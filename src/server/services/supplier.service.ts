@@ -14,6 +14,7 @@ import { writeAuditLog } from '../security.ts';
 import { normalizeSupplierName } from '../lib/validations/inventory.ts';
 import { normalizeCustomerPhone } from '../lib/validations/sales.ts';
 import { assertShopActiveForWrite, ShopAccessError } from './shop-scope.service.ts';
+import { addQty } from '../../shared/catalog.ts';
 
 export async function listSuppliers(params: {
   q?: string;
@@ -340,7 +341,7 @@ export async function getSupplierById(
     const arr = itemsByPurchase.get(item.purchaseId) || [];
     arr.push(item);
     itemsByPurchase.set(item.purchaseId, arr);
-    unitsByPurchase.set(item.purchaseId, (unitsByPurchase.get(item.purchaseId) || 0) + item.quantity);
+    unitsByPurchase.set(item.purchaseId, addQty(unitsByPurchase.get(item.purchaseId) || 0, item.quantity));
   }
 
   let totalPurchaseOrders = 0;
@@ -365,7 +366,7 @@ export async function getSupplierById(
         draftOrders += 1;
       } else if (p.purchaseStatus === 'received') {
         totalReceivedOrders += 1;
-        totalUnitsPurchased += unitsByPurchase.get(p.id) || 0;
+        totalUnitsPurchased = addQty(totalUnitsPurchased, unitsByPurchase.get(p.id) || 0);
         totalPurchasedPaisa += p.totalAmountPaisa;
         totalPaidPaisa += p.paidAmountPaisa;
         outstandingPayablePaisa += remainingBalancePaisa;
@@ -1137,7 +1138,7 @@ export async function getSupplierReports(params: {
   const unitsByPurchase = new Map<number, number>();
   const itemsByPurchase = new Map<number, typeof allPurchaseItems>();
   for (const pi of allPurchaseItems) {
-    unitsByPurchase.set(pi.purchaseId, (unitsByPurchase.get(pi.purchaseId) || 0) + pi.quantity);
+    unitsByPurchase.set(pi.purchaseId, addQty(unitsByPurchase.get(pi.purchaseId) || 0, pi.quantity));
     const arr = itemsByPurchase.get(pi.purchaseId) || [];
     arr.push(pi);
     itemsByPurchase.set(pi.purchaseId, arr);
@@ -1190,7 +1191,7 @@ export async function getSupplierReports(params: {
       cur.purchaseCount += 1;
       if (p.purchaseStatus === 'received') {
         cur.receivedCount += 1;
-        cur.unitsPurchased += unitsByPurchase.get(p.id) || 0;
+        cur.unitsPurchased = addQty(cur.unitsPurchased, unitsByPurchase.get(p.id) || 0);
         cur.totalPurchasedPaisa += p.totalAmountPaisa;
         cur.totalPaidOnOrdersPaisa += p.paidAmountPaisa;
       }

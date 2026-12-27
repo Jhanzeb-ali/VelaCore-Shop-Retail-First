@@ -15,6 +15,7 @@ import {
   REFUND_METHODS,
   REFUND_STATUS_LABELS,
   RETURN_DISPOSITION_LABELS,
+  formatQty,
   type RefundMethod,
 } from '../shared/catalog.ts';
 import {
@@ -342,7 +343,7 @@ export const ReturnReceiptPage: React.FC<{
                             key={b.id}
                             className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-mono text-slate-600"
                           >
-                            Batch {b.batchNumberSnapshot}: {b.quantityReturned} unit(s) (
+                            Batch {b.batchNumberSnapshot}: {formatQty(b.quantityReturned)} unit(s) (
                             {b.restockStatus.replace(/_/g, ' ')})
                             {b.expiryDateSnapshot ? ` · Exp ${b.expiryDateSnapshot}` : ''}
                           </span>
@@ -350,7 +351,7 @@ export const ReturnReceiptPage: React.FC<{
                       </div>
                     )}
                   </td>
-                  <td className="px-4 py-3 text-right font-mono tabular-nums">{item.quantity}</td>
+                  <td className="px-4 py-3 text-right font-mono tabular-nums">{formatQty(item.quantity)}</td>
                   <td className="px-4 py-3 text-right font-mono tabular-nums">
                     {formatPKR(item.unitSellingPricePaisa)}
                   </td>

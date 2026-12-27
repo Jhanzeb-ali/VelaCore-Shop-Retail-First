@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useCallback } from 'react';
-import { useRouter } from 'next/navigation';
+import React from 'react';
+import { useShellNavigate } from '../AppShell.tsx';
 import { ProductFormPage } from '@velacore/pages/ProductFormPage.tsx';
 import { CategoriesPage } from '@velacore/pages/CategoriesPage.tsx';
 import { InventoryPage } from '@velacore/pages/InventoryPage.tsx';
@@ -20,13 +20,7 @@ import { PurchaseFormPage } from '@velacore/pages/PurchaseFormPage.tsx';
 import { PurchaseDetailPage } from '@velacore/pages/PurchaseDetailPage.tsx';
 
 function useNav() {
-  const router = useRouter();
-  return useCallback(
-    (nextPath: string) => {
-      router.push(nextPath.startsWith('/') ? nextPath : `/${nextPath}`);
-    },
-    [router]
-  );
+  return useShellNavigate();
 }
 
 export function ProductFormView() {

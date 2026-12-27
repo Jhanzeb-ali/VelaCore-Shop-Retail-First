@@ -12,6 +12,14 @@ import { formatDateKarachi, formatDateTimeKarachi, formatPKR, makeIdempotencyKey
 import { useAuth } from '../context/AuthContext.tsx';
 import { useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
 import { DetailPageSkeleton } from '../components/Loaders.tsx';
+import {
+  addQty,
+  calcAmountPaisaForQty,
+  compareQty,
+  formatQty,
+  parseQuantityStrict,
+  subQty,
+} from '../shared/catalog.ts';
 
 interface StockCountItemRow {
   id: number;
@@ -129,15 +137,30 @@ export const StockCountDetailPage: React.FC<{
     for (const item of data.items) {
       const ed = edits[item.id];
       if (!ed) continue;
-      const countedVal = ed.counted.trim() === '' ? null : Number(ed.counted.trim());
-      if (countedVal !== null && (!Number.isInteger(countedVal) || countedVal < 0)) {
-        throw new Error(`Invalid counted quantity for ${item.productName}. Must be a whole number >= 0.`);
+      let countedVal: number | null = null;
+      if (ed.counted.trim() !== '') {
+        try {
+          countedVal = parseQuantityStrict(ed.counted.trim(), {
+            allowZero: true,
+            max: 1_000_000,
+            label: `Counted quantity for ${item.productName}`,
+          });
+        } catch (err: unknown) {
+          throw new Error(
+            err instanceof Error
+              ? err.message
+              : `Invalid counted quantity for ${item.productName}. Must be >= 0 (up to 3 decimals).`
+          );
+        }
       }
       const prevCounted = item.countedQuantity;
       const prevReason = item.adjustmentReason || '';
       const prevNotes = item.notes || '';
+      const qtyChanged =
+        (countedVal === null) !== (prevCounted === null) ||
+        (countedVal !== null && prevCounted !== null && compareQty(countedVal, prevCounted) !== 0);
       if (
-        countedVal !== prevCounted ||
+        qtyChanged ||
         ed.reason.trim() !== prevReason ||
         ed.notes.trim() !== prevNotes
       ) {
@@ -215,12 +238,22 @@ export const StockCountDetailPage: React.FC<{
         setError(`Enter a physical counted quantity for "${item.productName}" before completing.`);
         return;
       }
-      const countedVal = Number(ed.counted.trim());
-      if (!Number.isInteger(countedVal) || countedVal < 0) {
-        setError(`Invalid counted quantity for "${item.productName}".`);
+      let countedVal: number;
+      try {
+        countedVal = parseQuantityStrict(ed.counted.trim(), {
+          allowZero: true,
+          max: 1_000_000,
+          label: `Counted quantity for "${item.productName}"`,
+        });
+      } catch (err: unknown) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : `Invalid counted quantity for "${item.productName}".`
+        );
         return;
       }
-      if (countedVal !== item.expectedQuantity && !ed.reason.trim()) {
+      if (compareQty(countedVal, item.expectedQuantity) !== 0 && !ed.reason.trim()) {
         setError(`Please enter an adjustment reason for variance on "${item.productName}".`);
         return;
       }
@@ -308,19 +341,17 @@ export const StockCountDetailPage: React.FC<{
       if (raw !== '') {
         counted += 1;
         const val = Number(raw);
-        const baseline =
-          data.stockCount.status === 'completed'
-            ? item.expectedQuantity + item.differenceQuantity - val === 0
-              ? item.expectedQuantity
-              : item.expectedQuantity
-            : item.expectedQuantity;
         const diff =
-          data.stockCount.status === 'completed' ? item.differenceQuantity : val - baseline;
-        if (diff !== 0) {
+          data.stockCount.status === 'completed'
+            ? item.differenceQuantity
+            : Number.isFinite(val)
+              ? subQty(val, item.expectedQuantity)
+              : 0;
+        if (compareQty(diff, 0) !== 0) {
           variances += 1;
-          netUnits += diff;
+          netUnits = addQty(netUnits, diff);
           if (isOwner) {
-            costImpactPaisa += diff * Number(item.wacPaisa ?? 0);
+            costImpactPaisa += calcAmountPaisaForQty(Number(item.wacPaisa ?? 0), diff);
           }
         }
       }
@@ -450,7 +481,9 @@ export const StockCountDetailPage: React.FC<{
                 : 'text-slate-900'
             }`}
           >
-            {summaryStats.netUnits > 0 ? `+${summaryStats.netUnits}` : summaryStats.netUnits}
+            {summaryStats.netUnits > 0
+              ? `+${formatQty(summaryStats.netUnits)}`
+              : formatQty(summaryStats.netUnits)}
           </div>
         </div>
         {isOwner && (
@@ -509,13 +542,13 @@ export const StockCountDetailPage: React.FC<{
                 const variance =
                   sc.status === 'completed'
                     ? item.differenceQuantity
-                    : countedNum === null
+                    : countedNum === null || !Number.isFinite(countedNum)
                     ? 0
-                    : countedNum - item.expectedQuantity;
+                    : subQty(countedNum, item.expectedQuantity);
                 const costImpact =
                   sc.status === 'completed'
                     ? Number(item.varianceCostImpactPaisa ?? 0)
-                    : variance * Number(item.wacPaisa ?? 0);
+                    : calcAmountPaisaForQty(Number(item.wacPaisa ?? 0), variance);
                 return (
                   <tr key={item.id} className="hover:bg-slate-50">
                     <td className="px-4 py-3">
@@ -533,11 +566,11 @@ export const StockCountDetailPage: React.FC<{
                       )}
                     </td>
                     <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-700">
-                      {item.expectedQuantity} {item.unit}
+                      {formatQty(item.expectedQuantity)} {item.unit}
                     </td>
                     <td className="px-4 py-3 text-right font-mono text-xs tabular-nums">
                       <span className={item.hasLiveDrift ? 'font-semibold text-amber-700' : 'text-slate-600'}>
-                        {item.liveSystemQty}
+                        {formatQty(item.liveSystemQty)}
                       </span>
                       {item.hasLiveDrift && isEditable && (
                         <div className="text-[10px] text-amber-700 font-sans">Moved since start</div>
@@ -548,7 +581,8 @@ export const StockCountDetailPage: React.FC<{
                         <input
                           type="number"
                           min={0}
-                          step="1"
+                          max={1000000}
+                          step="any"
                           value={ed.counted}
                           onChange={(e) =>
                             setEdits((prev) => ({
@@ -561,7 +595,7 @@ export const StockCountDetailPage: React.FC<{
                         />
                       ) : (
                         <span className="font-mono font-semibold text-slate-900">
-                          {item.countedQuantity ?? '—'}
+                          {item.countedQuantity === null ? '—' : formatQty(item.countedQuantity)}
                         </span>
                       )}
                     </td>
@@ -577,8 +611,8 @@ export const StockCountDetailPage: React.FC<{
                       {countedNum === null && isEditable
                         ? '—'
                         : variance > 0
-                        ? `+${variance}`
-                        : variance}
+                        ? `+${formatQty(variance)}`
+                        : formatQty(variance)}
                     </td>
                     {isOwner && (
                       <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-slate-700">
@@ -639,9 +673,10 @@ export const StockCountDetailPage: React.FC<{
                   </div>
                   <div className="text-right font-mono tabular-nums">
                     <div>
-                      Frozen: {sItem.frozenExpectedQty} → Live: <strong>{sItem.currentSystemQty}</strong>
+                      Frozen: {formatQty(sItem.frozenExpectedQty)} → Live:{' '}
+                      <strong>{formatQty(sItem.currentSystemQty)}</strong>
                     </div>
-                    <div className="text-blue-700">Counted: {sItem.countedQuantity}</div>
+                    <div className="text-blue-700">Counted: {formatQty(sItem.countedQuantity)}</div>
                   </div>
                 </div>
               ))}

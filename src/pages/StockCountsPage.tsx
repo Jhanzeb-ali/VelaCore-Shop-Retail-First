@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   ClipboardCheck,
   Download,
+  Loader2,
   Plus,
   Search,
   X,
@@ -9,6 +10,7 @@ import {
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi, makeIdempotencyKey } from '../lib/format.ts';
 import { useAuth } from '../context/AuthContext.tsx';
+import { isPathPending, useNavigationStatus } from '../context/NavigationContext.tsx';
 import { useShopScope } from '../context/ShopScopeContext.tsx';
 import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
 import { OwnerShopTabs, ShopBadge } from '../components/ShopBadge.tsx';
@@ -71,6 +73,9 @@ export const StockCountsPage: React.FC<{ onNavigate: (path: string) => void }> =
   const [selectedProductIds, setSelectedProductIds] = useState<Record<number, boolean>>({});
   const [notes, setNotes] = useState('');
   const [creating, setCreating] = useState(false);
+  const [openingModalRefs, setOpeningModalRefs] = useState(false);
+  const [exportingCsv, setExportingCsv] = useState(false);
+  const { isNavigating, pendingPath } = useNavigationStatus();
 
   const loadCounts = useCallback(async () => {
     setLoading(true);
@@ -93,6 +98,7 @@ export const StockCountsPage: React.FC<{ onNavigate: (path: string) => void }> =
 
   const openCreateModal = async () => {
     setCreateOpen(true);
+    setOpeningModalRefs(true);
     setError(null);
     try {
       const [cats, prods] = await Promise.all([
@@ -107,6 +113,21 @@ export const StockCountsPage: React.FC<{ onNavigate: (path: string) => void }> =
       setProducts(prods.products);
     } catch {
       // non-blocking
+    } finally {
+      setOpeningModalRefs(false);
+    }
+  };
+
+  const handleExportCsv = async () => {
+    if (exportingCsv) return;
+    setExportingCsv(true);
+    setError(null);
+    try {
+      await apiDownload('/api/exports/stock_counts', 'velacore-stock-counts.csv');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to export stock counts CSV');
+    } finally {
+      setExportingCsv(false);
     }
   };
 
@@ -196,20 +217,34 @@ export const StockCountsPage: React.FC<{ onNavigate: (path: string) => void }> =
           {isOwner && (
             <button
               type="button"
-              onClick={() => apiDownload('/api/exports/stock_counts', 'velacore-stock-counts.csv')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              disabled={exportingCsv}
+              onClick={() => void handleExportCsv()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
             >
-              <Download className="h-3.5 w-3.5" />
-              Export CSV
+              {exportingCsv ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-700" />
+                  Exporting...
+                </>
+              ) : (
+                <>
+                  <Download className="h-3.5 w-3.5" />
+                  Export CSV
+                </>
+              )}
             </button>
           )}
           <button
             type="button"
-            disabled={needsSelection}
+            disabled={needsSelection || openingModalRefs}
             onClick={openCreateModal}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
           >
-            <Plus className="h-3.5 w-3.5" />
+            {openingModalRefs ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Plus className="h-3.5 w-3.5" />
+            )}
             Start Physical Stock Count
           </button>
         </div>
@@ -304,8 +339,17 @@ export const StockCountsPage: React.FC<{ onNavigate: (path: string) => void }> =
                     </td>
                     <td className="px-5 py-3 text-right">
                       <span className="inline-flex items-center gap-1 text-xs font-medium text-blue-700">
-                        <ClipboardCheck className="h-3.5 w-3.5" />
-                        {sc.status === 'in_progress' ? 'Continue Count' : 'View Audit'}
+                        {isPathPending(`${base}/inventory/stock-counts/${sc.id}`, pendingPath, isNavigating) ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            Opening...
+                          </>
+                        ) : (
+                          <>
+                            <ClipboardCheck className="h-3.5 w-3.5" />
+                            {sc.status === 'in_progress' ? 'Continue Count' : 'View Audit'}
+                          </>
+                        )}
                       </span>
                     </td>
                   </tr>

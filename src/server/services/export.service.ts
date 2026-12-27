@@ -31,12 +31,14 @@ import {
   getSupplierReportData,
 } from './report.service.ts';
 
+import { formatQty, normalizeQty } from '../../shared/catalog.ts';
+
 export interface ExportColumn<T = Record<string, unknown>> {
   header: string;
   key: keyof T | string;
   align?: 'left' | 'right';
   width?: number;
-  type?: 'text' | 'currency_paisa' | 'integer' | 'percent' | 'datetime' | 'date';
+  type?: 'text' | 'currency_paisa' | 'integer' | 'quantity' | 'percent' | 'datetime' | 'date';
 }
 
 export interface ExportSheetSpec {
@@ -156,6 +158,9 @@ function formatCellForCsvOrPdf(val: unknown, col: ExportColumn): string {
   if (col.type === 'integer') {
     return String(Math.round(Number(val)));
   }
+  if (col.type === 'quantity') {
+    return formatQty(Number(val));
+  }
   if (col.type === 'percent') {
     return `${Number(val).toFixed(1)}%`;
   }
@@ -174,6 +179,10 @@ function formatCellForExcel(val: unknown, col: ExportColumn): { value: string | 
   if (col.type === 'integer') {
     const num = Math.round(Number(val));
     return { value: Number.isFinite(num) ? num : 0, numFmt: '#,##0' };
+  }
+  if (col.type === 'quantity') {
+    const num = normalizeQty(Number(val));
+    return { value: Number.isFinite(num) ? num : 0, numFmt: '#,##0.###' };
   }
   if (col.type === 'percent') {
     const num = Number(val);
@@ -217,7 +226,7 @@ async function buildSingleSheetSpec(
       { label: 'Gross Sales', value: formatPkrAscii(data.summary.grossSalesPaisa) },
       { label: 'Returns', value: formatPkrAscii(data.summary.returnsPaisa) },
       { label: 'Net Sales', value: formatPkrAscii(data.summary.netSalesPaisa) },
-      { label: 'Orders / Units', value: `${data.summary.orderCount} / ${data.summary.unitsSold}` },
+      { label: 'Orders / Units', value: `${data.summary.orderCount} / ${formatQty(data.summary.unitsSold)}` },
     ];
     return {
       title: sellerScopeId ? 'My Counter Sales Report' : 'Sales Report',
@@ -269,7 +278,7 @@ async function buildSingleSheetSpec(
     const data = await getReturnsReportData(filters, reportScope);
     const summaryCards = [
       { label: 'Returns Count', value: String(data.summary.returnCount) },
-      { label: 'Units Returned', value: String(data.summary.totalUnitsReturned) },
+      { label: 'Units Returned', value: formatQty(data.summary.totalUnitsReturned) },
       { label: 'Return Value', value: formatPkrAscii(data.summary.totalReturnValuePaisa) },
       { label: 'Pending Liability', value: formatPkrAscii(data.summary.pendingLiabilityPaisa) },
     ];
@@ -283,10 +292,10 @@ async function buildSingleSheetSpec(
       { header: 'Processed By', key: 'processedByName', width: 18 },
       { header: 'Reason', key: 'reason', width: 18 },
       { header: 'Refund Status', key: 'refundStatus', width: 14 },
-      { header: 'Units', key: 'totalUnitsReturned', width: 10, align: 'right', type: 'integer' },
-      { header: 'Restock', key: 'restockQty', width: 10, align: 'right', type: 'integer' },
-      { header: 'Damaged', key: 'damagedQty', width: 10, align: 'right', type: 'integer' },
-      { header: 'Expired', key: 'expiredQty', width: 10, align: 'right', type: 'integer' },
+      { header: 'Units', key: 'totalUnitsReturned', width: 10, align: 'right', type: 'quantity' },
+      { header: 'Restock', key: 'restockQty', width: 10, align: 'right', type: 'quantity' },
+      { header: 'Damaged', key: 'damagedQty', width: 10, align: 'right', type: 'quantity' },
+      { header: 'Expired', key: 'expiredQty', width: 10, align: 'right', type: 'quantity' },
       { header: 'Return Total (PKR)', key: 'totalRefundPaisa', width: 18, align: 'right', type: 'currency_paisa' },
       { header: 'Refunded (PKR)', key: 'refundedAmountPaisa', width: 16, align: 'right', type: 'currency_paisa' },
       { header: 'Pending (PKR)', key: 'remainingLiabilityPaisa', width: 16, align: 'right', type: 'currency_paisa' },
@@ -416,7 +425,7 @@ async function buildSingleSheetSpec(
     const data = await getInventoryStockReportData(filters, ownerReportScope);
     const summaryCards = [
       { label: 'Active Products', value: String(data.summary.activeProducts) },
-      { label: 'Total / Saleable Units', value: `${data.summary.totalUnits} / ${data.summary.saleableUnits}` },
+      { label: 'Total / Saleable Units', value: `${formatQty(data.summary.totalUnits)} / ${formatQty(data.summary.saleableUnits)}` },
       { label: 'WAC Cost Valuation', value: formatPkrAscii(data.summary.totalCostValuePaisa) },
       { label: 'Retail Valuation', value: formatPkrAscii(data.summary.totalRetailValuePaisa) },
     ];
@@ -437,10 +446,10 @@ async function buildSingleSheetSpec(
             { header: 'Product Name', key: 'name', width: 28 },
             { header: 'Category', key: 'categoryName', width: 18 },
             { header: 'Unit', key: 'unit', width: 10 },
-            { header: 'Total Qty', key: 'currentQty', width: 11, align: 'right', type: 'integer' },
-            { header: 'Saleable', key: 'saleableQty', width: 11, align: 'right', type: 'integer' },
-            { header: 'Expired', key: 'expiredQty', width: 10, align: 'right', type: 'integer' },
-            { header: 'Quarantined', key: 'quarantinedQty', width: 12, align: 'right', type: 'integer' },
+            { header: 'Total Qty', key: 'currentQty', width: 11, align: 'right', type: 'quantity' },
+            { header: 'Saleable', key: 'saleableQty', width: 11, align: 'right', type: 'quantity' },
+            { header: 'Expired', key: 'expiredQty', width: 10, align: 'right', type: 'quantity' },
+            { header: 'Quarantined', key: 'quarantinedQty', width: 12, align: 'right', type: 'quantity' },
             { header: 'Nearest Expiry', key: 'nearestExpiryDate', width: 14 },
             { header: 'WAC Cost (PKR)', key: 'purchasePricePaisa', width: 16, align: 'right', type: 'currency_paisa' },
             { header: 'Selling Price (PKR)', key: 'sellingPricePaisa', width: 17, align: 'right', type: 'currency_paisa' },
@@ -456,7 +465,7 @@ async function buildSingleSheetSpec(
           columns: [
             { header: 'Category', key: 'categoryName', width: 24 },
             { header: 'Products', key: 'productCount', width: 12, align: 'right', type: 'integer' },
-            { header: 'Total Units', key: 'totalUnits', width: 14, align: 'right', type: 'integer' },
+            { header: 'Total Units', key: 'totalUnits', width: 14, align: 'right', type: 'quantity' },
             { header: 'WAC Cost Value (PKR)', key: 'costValuePaisa', width: 20, align: 'right', type: 'currency_paisa' },
             { header: 'Retail Value (PKR)', key: 'retailValuePaisa', width: 20, align: 'right', type: 'currency_paisa' },
           ],
@@ -470,9 +479,9 @@ async function buildSingleSheetSpec(
     const data = await getInventoryMovementsReportData(filters, ownerReportScope);
     const summaryCards = [
       { label: 'Movements', value: String(data.summary.movementCount) },
-      { label: 'Units In', value: `+${data.summary.unitsIn}` },
-      { label: 'Units Out', value: `-${data.summary.unitsOut}` },
-      { label: 'Net Units', value: String(data.summary.netUnits) },
+      { label: 'Units In', value: `+${formatQty(data.summary.unitsIn)}` },
+      { label: 'Units Out', value: `-${formatQty(data.summary.unitsOut)}` },
+      { label: 'Net Units', value: formatQty(data.summary.netUnits) },
     ];
     return {
       title: 'Inventory Stock Movements Ledger',
@@ -492,9 +501,9 @@ async function buildSingleSheetSpec(
             { header: 'Product', key: 'productName', width: 26 },
             { header: 'Batch #', key: 'batchNumber', width: 18 },
             { header: 'Movement Type', key: 'movementType', width: 18 },
-            { header: 'Qty Change', key: 'quantityChange', width: 12, align: 'right', type: 'integer' },
-            { header: 'Prev Qty', key: 'previousQty', width: 10, align: 'right', type: 'integer' },
-            { header: 'New Qty', key: 'newQty', width: 10, align: 'right', type: 'integer' },
+            { header: 'Qty Change', key: 'quantityChange', width: 12, align: 'right', type: 'quantity' },
+            { header: 'Prev Qty', key: 'previousQty', width: 10, align: 'right', type: 'quantity' },
+            { header: 'New Qty', key: 'newQty', width: 10, align: 'right', type: 'quantity' },
             { header: 'Unit Cost (PKR)', key: 'unitCostSnapshotPaisa', width: 16, align: 'right', type: 'currency_paisa' },
             { header: 'Total Cost (PKR)', key: 'totalCostPaisa', width: 16, align: 'right', type: 'currency_paisa' },
             { header: 'Staff', key: 'userName', width: 18 },
@@ -513,9 +522,9 @@ async function buildSingleSheetSpec(
     const within30DaysCostPaisa =
       'within30DaysCostPaisa' in data.summary ? data.summary.within30DaysCostPaisa : 0;
     const summaryCards = [
-      { label: 'Expired Batches / Units', value: `${data.summary.expiredBatches} / ${data.summary.expiredUnits}` },
+      { label: 'Expired Batches / Units', value: `${data.summary.expiredBatches} / ${formatQty(data.summary.expiredUnits)}` },
       { label: 'Expired Cost', value: formatPkrAscii(expiredCostPaisa) },
-      { label: 'Expiring <= 30d Units', value: String(data.summary.within30DaysUnits) },
+      { label: 'Expiring <= 30d Units', value: formatQty(data.summary.within30DaysUnits) },
       { label: 'Expiring <= 30d Cost', value: formatPkrAscii(within30DaysCostPaisa) },
     ];
     return {
@@ -539,7 +548,7 @@ async function buildSingleSheetSpec(
             { header: 'Expiry Date', key: 'expiryDate', width: 14 },
             { header: 'Days Left', key: 'daysUntilExpiry', width: 11, align: 'right', type: 'integer' },
             { header: 'Status', key: 'effectiveStatus', width: 13 },
-            { header: 'Remaining Qty', key: 'remainingQuantity', width: 13, align: 'right', type: 'integer' },
+            { header: 'Remaining Qty', key: 'remainingQuantity', width: 13, align: 'right', type: 'quantity' },
             { header: 'Unit Cost (PKR)', key: 'unitCostSnapshotPaisa', width: 15, align: 'right', type: 'currency_paisa' },
             { header: 'Cost at Risk (PKR)', key: 'remainingCostValuePaisa', width: 17, align: 'right', type: 'currency_paisa' },
           ],
@@ -558,7 +567,7 @@ async function buildSingleSheetSpec(
       {
         label: sellerScopeId ? 'Total Units Sold' : 'Total Gross Profit',
         value: sellerScopeId
-          ? String(data.summary.totalUnitsSold)
+          ? formatQty(data.summary.totalUnitsSold)
           : formatPkrAscii(data.summary.totalGrossProfitPaisa || 0),
       },
     ];
@@ -568,10 +577,10 @@ async function buildSingleSheetSpec(
       { header: 'Product Name', key: 'name', width: 28 },
       { header: 'Category', key: 'categoryName', width: 18 },
       { header: 'Brand', key: 'brand', width: 16 },
-      { header: 'Stock Qty', key: 'currentQty', width: 11, align: 'right', type: 'integer' },
-      { header: 'Units Sold', key: 'unitsSold', width: 11, align: 'right', type: 'integer' },
-      { header: 'Returned', key: 'unitsReturned', width: 10, align: 'right', type: 'integer' },
-      { header: 'Net Units', key: 'netUnitsSold', width: 11, align: 'right', type: 'integer' },
+      { header: 'Stock Qty', key: 'currentQty', width: 11, align: 'right', type: 'quantity' },
+      { header: 'Units Sold', key: 'unitsSold', width: 11, align: 'right', type: 'quantity' },
+      { header: 'Returned', key: 'unitsReturned', width: 10, align: 'right', type: 'quantity' },
+      { header: 'Net Units', key: 'netUnitsSold', width: 11, align: 'right', type: 'quantity' },
       { header: 'Gross Sales (PKR)', key: 'grossRevenuePaisa', width: 17, align: 'right', type: 'currency_paisa' },
       { header: 'Returns (PKR)', key: 'returnsPaisa', width: 15, align: 'right', type: 'currency_paisa' },
       { header: 'Net Sales (PKR)', key: 'netRevenuePaisa', width: 17, align: 'right', type: 'currency_paisa' },
@@ -627,9 +636,9 @@ async function buildSingleSheetSpec(
           columns: [
             { header: 'Category', key: 'categoryName', width: 24 },
             { header: 'Products', key: 'productCount', width: 10, align: 'right', type: 'integer' },
-            { header: 'Stock Units', key: 'currentStockUnits', width: 12, align: 'right', type: 'integer' },
-            { header: 'Units Sold', key: 'unitsSold', width: 11, align: 'right', type: 'integer' },
-            { header: 'Returned', key: 'unitsReturned', width: 10, align: 'right', type: 'integer' },
+            { header: 'Stock Units', key: 'currentStockUnits', width: 12, align: 'right', type: 'quantity' },
+            { header: 'Units Sold', key: 'unitsSold', width: 11, align: 'right', type: 'quantity' },
+            { header: 'Returned', key: 'unitsReturned', width: 10, align: 'right', type: 'quantity' },
             { header: 'Gross Sales (PKR)', key: 'grossRevenuePaisa', width: 17, align: 'right', type: 'currency_paisa' },
             { header: 'Returns (PKR)', key: 'returnsPaisa', width: 15, align: 'right', type: 'currency_paisa' },
             { header: 'Net Sales (PKR)', key: 'netRevenuePaisa', width: 17, align: 'right', type: 'currency_paisa' },
@@ -756,7 +765,7 @@ async function buildSingleSheetSpec(
             { header: 'City', key: 'city', width: 14 },
             { header: 'Status', key: 'status', width: 10 },
             { header: 'Period Bills', key: 'periodReceivedCount', width: 12, align: 'right', type: 'integer' },
-            { header: 'Units Bought', key: 'periodUnitsPurchased', width: 13, align: 'right', type: 'integer' },
+            { header: 'Units Bought', key: 'periodUnitsPurchased', width: 13, align: 'right', type: 'quantity' },
             { header: 'Period Purchased (PKR)', key: 'periodPurchasedPaisa', width: 20, align: 'right', type: 'currency_paisa' },
             { header: 'Period Paid (PKR)', key: 'periodCashPaidPaisa', width: 18, align: 'right', type: 'currency_paisa' },
             { header: 'Outstanding Payable (PKR)', key: 'outstandingPayablePaisa', width: 21, align: 'right', type: 'currency_paisa' },
@@ -771,7 +780,7 @@ async function buildSingleSheetSpec(
     const data = await getPurchaseReportData(filters, ownerReportScope);
     const summaryCards = [
       { label: 'Purchase Orders', value: String(data.summary.purchaseCount) },
-      { label: 'Units Received', value: String(data.summary.totalUnitsReceived) },
+      { label: 'Units Received', value: formatQty(data.summary.totalUnitsReceived) },
       { label: 'Received Total', value: formatPkrAscii(data.summary.receivedTotalPaisa) },
       { label: 'Payable Balance', value: formatPkrAscii(data.summary.totalPayablePaisa) },
     ];
@@ -794,7 +803,7 @@ async function buildSingleSheetSpec(
             { header: 'Date (PKT)', key: 'purchaseDate', width: 22, type: 'datetime' },
             { header: 'Status', key: 'purchaseStatus', width: 12 },
             { header: 'Pay Status', key: 'paymentStatus', width: 12 },
-            { header: 'Units', key: 'totalUnits', width: 10, align: 'right', type: 'integer' },
+            { header: 'Units', key: 'totalUnits', width: 10, align: 'right', type: 'quantity' },
             { header: 'Total (PKR)', key: 'totalAmountPaisa', width: 17, align: 'right', type: 'currency_paisa' },
             { header: 'Paid (PKR)', key: 'paidAmountPaisa', width: 16, align: 'right', type: 'currency_paisa' },
             { header: 'Due (PKR)', key: 'balanceDuePaisa', width: 16, align: 'right', type: 'currency_paisa' },

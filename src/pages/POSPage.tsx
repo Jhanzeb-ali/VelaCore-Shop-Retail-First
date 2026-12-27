@@ -5,6 +5,7 @@ import {
   Minus,
   Package,
   Plus,
+  ScanBarcode,
   Search,
   ShoppingCart,
   Trash2,
@@ -12,7 +13,17 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
+import { findProductByScannedCode, normalizeScannedCode } from '../lib/barcode.ts';
 import { formatDateKarachi, formatPKR, makeIdempotencyKey } from '../lib/format.ts';
+import {
+  addQty,
+  calcAmountPaisaForQty,
+  compareQty,
+  formatQty,
+  normalizeQty,
+  parseQuantityStrict,
+  subQty,
+} from '../shared/catalog.ts';
 import { formatCustomerCnic, normalizeCustomerCnic } from '../shared/udhar.ts';
 import { useAuth } from '../context/AuthContext.tsx';
 import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
@@ -21,6 +32,7 @@ import {
   type PrintableOrder,
   type PrintableOrderItem,
 } from '../components/PrintViews.tsx';
+import { BarcodeScannerModal, type ScanOutcome } from '../components/BarcodeScannerModal.tsx';
 
 interface PosProduct {
   id: number;
@@ -122,6 +134,7 @@ export const POSPage: React.FC<{
   const [selectedCustomerId, setSelectedCustomerId] = useState<number | ''>('');
   const [customerSearch, setCustomerSearch] = useState('');
   const [cart, setCart] = useState<CartLine[]>([]);
+  const [qtyDrafts, setQtyDrafts] = useState<Record<number, string>>({});
   const [productBatchesById, setProductBatchesById] = useState<Record<number, PosBatchOption[]>>({});
 
   const [discountPkr, setDiscountPkr] = useState<string>('0');
@@ -136,6 +149,7 @@ export const POSPage: React.FC<{
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [showReviewModal, setShowReviewModal] = useState(false);
+  const [showScanner, setShowScanner] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [idempotencyKey, setIdempotencyKey] = useState<string>(() => makeIdempotencyKey('pos'));
 
@@ -168,6 +182,10 @@ export const POSPage: React.FC<{
   } | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const cartRef = useRef<CartLine[]>(cart);
+  const productsRef = useRef<PosProduct[]>(products);
+  cartRef.current = cart;
+  productsRef.current = products;
 
   const loadData = async () => {
     setLoading(true);
@@ -203,6 +221,7 @@ export const POSPage: React.FC<{
 
   useEffect(() => {
     setCart([]);
+    setQtyDrafts({});
     setProductBatchesById({});
     void loadData();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -270,18 +289,21 @@ export const POSPage: React.FC<{
     }
   }, [settings]);
 
-  // Fast keyboard shortcut '/' to focus search input
+  // Fast keyboard shortcuts: '/' focuses search, 'F2' opens camera barcode scanner
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (e.key === '/' && tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
         e.preventDefault();
         searchInputRef.current?.focus();
+      } else if (e.key === 'F2' && !showReviewModal && !showNewCustomer && !completedSale) {
+        e.preventDefault();
+        setShowScanner((prev) => !prev);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [showReviewModal, showNewCustomer, completedSale]);
 
   const filteredProducts = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -323,7 +345,7 @@ export const POSPage: React.FC<{
 
   const addToCart = (product: PosProduct) => {
     setError(null);
-    if (product.availableQty <= 0) {
+    if (compareQty(product.availableQty, 0) <= 0) {
       setError(`"${product.name}" is Sold Out in this branch.`);
       return;
     }
@@ -334,21 +356,30 @@ export const POSPage: React.FC<{
       const idx = prev.findIndex((c) => c.product.id === product.id);
       if (idx >= 0) {
         const existing = prev[idx];
-        if (existing.quantity + 1 > product.availableQty) {
+        const remaining = subQty(product.availableQty, existing.quantity);
+        if (compareQty(remaining, 0) <= 0) {
           setError(
-            `Only ${product.availableQty} ${product.unit}(s) of "${product.name}" available in stock.`
+            `Only ${formatQty(product.availableQty)} ${product.unit}(s) of "${product.name}" available in stock.`
           );
           return prev;
         }
+        const stepAdd = compareQty(remaining, 1) >= 0 ? 1 : remaining;
+        const nextQty = addQty(existing.quantity, stepAdd);
         const next = [...prev];
-        next[idx] = { ...existing, quantity: existing.quantity + 1 };
+        next[idx] = { ...existing, quantity: nextQty };
+        setQtyDrafts((d) => {
+          const copy = { ...d };
+          delete copy[product.id];
+          return copy;
+        });
         return next;
       }
+      const initialQty = compareQty(product.availableQty, 1) >= 0 ? 1 : normalizeQty(product.availableQty);
       return [
         ...prev,
         {
           product,
-          quantity: 1,
+          quantity: initialQty,
           lineDiscountPkr: '0',
           overrideSellingPricePkr: '',
           selectedBatchId: null,
@@ -360,10 +391,7 @@ export const POSPage: React.FC<{
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter' && search.trim()) {
       e.preventDefault();
-      const q = search.trim().toLowerCase();
-      const exact = products.find(
-        (p) => p.sku.toLowerCase() === q || (p.barcode && p.barcode.toLowerCase() === q)
-      );
+      const exact = findProductByScannedCode(products, search);
       if (exact) {
         addToCart(exact);
         setSearch('');
@@ -374,24 +402,185 @@ export const POSPage: React.FC<{
     }
   };
 
-  const updateCartQty = (productId: number, nextQty: number) => {
+  const handleScanCode = async (rawCode: string): Promise<ScanOutcome> => {
+    const code = normalizeScannedCode(rawCode);
+    if (!code) {
+      return {
+        status: 'error',
+        code: rawCode,
+        detail: 'Empty barcode detected. Please try again.',
+      };
+    }
+
+    if (needsSelection) {
+      return {
+        status: 'error',
+        code,
+        detail: 'Select an active shop branch above before scanning items.',
+      };
+    }
+
+    let matched = findProductByScannedCode(productsRef.current, code);
+
+    // Fallback to live server lookup (covers newly created products or catalogs > 300 items)
+    if (!matched) {
+      try {
+        const res = await apiFetch<{ products: PosProduct[] }>(
+          `/api/pos/products?q=${encodeURIComponent(code)}`,
+          shopHeaders ? { headers: shopHeaders } : undefined
+        );
+        const serverMatches = res.products || [];
+        matched = findProductByScannedCode(serverMatches, code);
+        if (matched) {
+          const found = matched;
+          setProducts((prev) => (prev.some((p) => p.id === found.id) ? prev : [found, ...prev]));
+        }
+      } catch (err: unknown) {
+        return {
+          status: 'error',
+          code,
+          detail: err instanceof Error ? err.message : 'Unable to reach product catalog.',
+        };
+      }
+    }
+
+    if (!matched) {
+      return {
+        status: 'not_found',
+        code,
+        detail: 'No active product in this branch matches that barcode or SKU.',
+      };
+    }
+
+    if (compareQty(matched.availableQty, 0) <= 0) {
+      setError(`"${matched.name}" is Sold Out in this branch.`);
+      return {
+        status: 'out_of_stock',
+        code,
+        productName: matched.name,
+        detail: `Sold out (${matched.sku}) in this branch.`,
+      };
+    }
+
+    const existingLine = cartRef.current.find((c) => c.product.id === matched!.id);
+    if (existingLine) {
+      const remaining = subQty(matched.availableQty, existingLine.quantity);
+      if (compareQty(remaining, 0) <= 0) {
+        const msg = `Max stock (${formatQty(matched.availableQty)} ${matched.unit}) already in cart.`;
+        setError(`Only ${formatQty(matched.availableQty)} ${matched.unit}(s) of "${matched.name}" available in stock.`);
+        return {
+          status: 'out_of_stock',
+          code,
+          productName: matched.name,
+          detail: msg,
+        };
+      }
+      const stepAdd = compareQty(remaining, 1) >= 0 ? 1 : remaining;
+      const nextQty = addQty(existingLine.quantity, stepAdd);
+      addToCart(matched);
+      return {
+        status: 'added',
+        code,
+        productName: matched.name,
+        detail: `Updated in cart · Qty: ${formatQty(nextQty)} ${matched.unit}`,
+        priceLabel: formatPKR(matched.sellingPricePaisa),
+      };
+    }
+
+    const initialQty =
+      compareQty(matched.availableQty, 1) >= 0 ? 1 : normalizeQty(matched.availableQty);
+    addToCart(matched);
+    return {
+      status: 'added',
+      code,
+      productName: matched.name,
+      detail: `Added to cart · Qty: ${formatQty(initialQty)} ${matched.unit}`,
+      priceLabel: formatPKR(matched.sellingPricePaisa),
+    };
+  };
+
+  const updateCartQty = (productId: number, nextQty: number, clearDraft = true) => {
     setError(null);
-    if (nextQty <= 0) {
+    if (compareQty(nextQty, 0) <= 0) {
       setCart((prev) => prev.filter((c) => c.product.id !== productId));
+      setQtyDrafts((prev) => {
+        const next = { ...prev };
+        delete next[productId];
+        return next;
+      });
       return;
     }
     setCart((prev) =>
       prev.map((c) => {
         if (c.product.id !== productId) return c;
-        if (nextQty > c.product.availableQty) {
+        if (compareQty(nextQty, c.product.availableQty) > 0) {
           setError(
-            `Maximum available stock for "${c.product.name}" is ${c.product.availableQty} ${c.product.unit}.`
+            `Maximum available stock for "${c.product.name}" is ${formatQty(c.product.availableQty)} ${c.product.unit}.`
           );
-          return { ...c, quantity: c.product.availableQty };
+          const clamped = normalizeQty(c.product.availableQty);
+          setQtyDrafts((d) => ({ ...d, [productId]: formatQty(clamped) }));
+          return { ...c, quantity: clamped };
         }
-        return { ...c, quantity: nextQty };
+        if (clearDraft) {
+          setQtyDrafts((d) => {
+            const copy = { ...d };
+            delete copy[productId];
+            return copy;
+          });
+        }
+        return { ...c, quantity: normalizeQty(nextQty) };
       })
     );
+  };
+
+  const handleCartQtyDraftChange = (line: CartLine, raw: string) => {
+    setQtyDrafts((prev) => ({ ...prev, [line.product.id]: raw }));
+    setError(null);
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.endsWith('.')) return;
+    try {
+      const parsed = parseQuantityStrict(trimmed, {
+        allowZero: false,
+        min: 0.001,
+        max: 1_000_000,
+      });
+      updateCartQty(line.product.id, parsed, false);
+    } catch {
+      // Allow typing in progress; validated on blur or checkout
+    }
+  };
+
+  const handleCartQtyBlur = (line: CartLine) => {
+    const raw = qtyDrafts[line.product.id];
+    if (raw === undefined) return;
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      setQtyDrafts((prev) => {
+        const next = { ...prev };
+        delete next[line.product.id];
+        return next;
+      });
+      return;
+    }
+    try {
+      const parsed = parseQuantityStrict(trimmed, {
+        allowZero: false,
+        min: 0.001,
+        max: 1_000_000,
+      });
+      updateCartQty(line.product.id, parsed, true);
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : `Enter a valid quantity (up to 3 decimal places) for "${line.product.name}".`
+      );
+      setQtyDrafts((prev) => {
+        const next = { ...prev };
+        delete next[line.product.id];
+        return next;
+      });
+    }
   };
 
   const updateCartLineField = (
@@ -418,7 +607,7 @@ export const POSPage: React.FC<{
   };
 
   const subtotalPaisa = useMemo(
-    () => cart.reduce((s, c) => s + getEffectiveUnitPricePaisa(c) * c.quantity, 0),
+    () => cart.reduce((s, c) => s + calcAmountPaisaForQty(getEffectiveUnitPricePaisa(c), c.quantity), 0),
     [cart, canOverridePrice]
   );
 
@@ -446,6 +635,7 @@ export const POSPage: React.FC<{
 
   const clearCart = () => {
     setCart([]);
+    setQtyDrafts({});
     setDiscountPkr('0');
     setDiscountReason('');
     setExtraChargesPkr('0');
@@ -545,7 +735,25 @@ export const POSPage: React.FC<{
       return;
     }
     for (const line of cart) {
-      const lineSub = getEffectiveUnitPricePaisa(line) * line.quantity;
+      const draft = qtyDrafts[line.product.id];
+      if (draft !== undefined) {
+        try {
+          parseQuantityStrict(draft, {
+            allowZero: false,
+            min: 0.001,
+            max: 1_000_000,
+            label: `Quantity for "${line.product.name}"`,
+          });
+        } catch (err: unknown) {
+          setError(
+            err instanceof Error
+              ? err.message
+              : `Enter a valid quantity (up to 3 decimal places) for "${line.product.name}".`
+          );
+          return;
+        }
+      }
+      const lineSub = calcAmountPaisaForQty(getEffectiveUnitPricePaisa(line), line.quantity);
       const lineDisc = getLineDiscountPaisa(line);
       if (lineDisc > lineSub) {
         setError(`Line discount for "${line.product.name}" cannot exceed its line subtotal.`);
@@ -633,7 +841,7 @@ export const POSPage: React.FC<{
               }),
           items: cart.map((c) => ({
             productId: c.product.id,
-            quantity: c.quantity,
+            quantity: normalizeQty(c.quantity),
             lineDiscountPkr: getLineDiscountPaisa(c) / 100,
             ...(canOverridePrice &&
             c.overrideSellingPricePkr.trim() !== '' &&
@@ -745,18 +953,33 @@ export const POSPage: React.FC<{
                   </button>
                 )}
               </div>
-              <select
-                value={categoryFilter}
-                onChange={(e) => setCategoryFilter(e.target.value)}
-                className="rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-700 focus:border-blue-600 focus:outline-none"
-              >
-                <option value="all">All Categories</option>
-                {categories.map((c) => (
-                  <option key={c.id} value={String(c.id)}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={needsSelection}
+                  onClick={() => {
+                    setError(null);
+                    setShowScanner(true);
+                  }}
+                  title="Scan barcode with camera (F2)"
+                  className="inline-flex items-center justify-center gap-2 rounded-lg bg-blue-700 px-3.5 py-2.5 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <ScanBarcode className="h-4 w-4 shrink-0" />
+                  <span>Scan</span>
+                </button>
+                <select
+                  value={categoryFilter}
+                  onChange={(e) => setCategoryFilter(e.target.value)}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-700 focus:border-blue-600 focus:outline-none min-w-0 max-w-[180px]"
+                >
+                  <option value="all">All Categories</option>
+                  {categories.map((c) => (
+                    <option key={c.id} value={String(c.id)}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
@@ -852,12 +1075,12 @@ export const POSPage: React.FC<{
                         >
                           {outOfStock
                             ? 'SOLD OUT'
-                            : `${p.availableQty} ${p.unit}${inCartLine ? ` (${inCartLine.quantity} in cart)` : ''}`}
+                            : `${formatQty(p.availableQty)} ${p.unit}${inCartLine ? ` (${formatQty(inCartLine.quantity)} in cart)` : ''}`}
                         </span>
                       </div>
                       {((p.expiredQty || 0) > 0 || (p.quarantinedQty || 0) > 0) && (
                         <div className="text-[10px] font-mono text-rose-700">
-                          Blocked: {p.expiredQty || 0} exp · {p.quarantinedQty || 0} quar
+                          Blocked: {formatQty(p.expiredQty || 0)} exp · {formatQty(p.quarantinedQty || 0)} quar
                         </div>
                       )}
                     </div>
@@ -879,7 +1102,7 @@ export const POSPage: React.FC<{
             </div>
             <div className="flex items-center gap-3">
               <span className="text-xs font-mono text-slate-500 tabular-nums">
-                {cart.reduce((s, c) => s + c.quantity, 0)} item(s)
+                {formatQty(cart.reduce((s, c) => addQty(s, c.quantity), 0))} unit(s)
               </span>
               {cart.length > 0 && (
                 <button
@@ -1001,9 +1224,10 @@ export const POSPage: React.FC<{
             ) : (
               cart.map((line) => {
                 const effUnitPrice = getEffectiveUnitPricePaisa(line);
-                const lineSub = effUnitPrice * line.quantity;
+                const lineSub = calcAmountPaisaForQty(effUnitPrice, line.quantity);
                 const lineDisc = getLineDiscountPaisa(line);
                 const lineNet = Math.max(0, lineSub - lineDisc);
+                const qtyValue = qtyDrafts[line.product.id] ?? formatQty(line.quantity);
                 return (
                   <div key={line.product.id} className="py-2.5 space-y-2">
                     <div className="flex items-center justify-between gap-2">
@@ -1012,7 +1236,7 @@ export const POSPage: React.FC<{
                           {line.product.name}
                         </div>
                         <div className="text-xs font-mono text-slate-500 tabular-nums">
-                          {formatPKR(effUnitPrice)} × {line.quantity}
+                          {formatPKR(effUnitPrice)} × {formatQty(line.quantity)} {line.product.unit}
                           {lineDisc > 0 && (
                             <span className="text-rose-700"> (-{formatPKR(lineDisc)})</span>
                           )}
@@ -1022,7 +1246,12 @@ export const POSPage: React.FC<{
                       <div className="flex items-center gap-1 shrink-0">
                         <button
                           type="button"
-                          onClick={() => updateCartQty(line.product.id, line.quantity - 1)}
+                          onClick={() =>
+                            updateCartQty(
+                              line.product.id,
+                              compareQty(line.quantity, 1) > 0 ? subQty(line.quantity, 1) : 0
+                            )
+                          }
                           className="h-8 w-8 rounded-lg border border-slate-200 flex items-center justify-center hover:bg-slate-100"
                           aria-label="Decrease quantity"
                         >
@@ -1030,20 +1259,31 @@ export const POSPage: React.FC<{
                         </button>
                         <input
                           type="number"
-                          min={1}
+                          min={0.001}
                           max={line.product.availableQty}
-                          value={line.quantity}
-                          onChange={(e) =>
-                            updateCartQty(
-                              line.product.id,
-                              Math.max(1, Number(e.target.value) || 1)
-                            )
-                          }
-                          className="w-12 h-8 text-center font-mono text-sm border border-slate-200 rounded-lg tabular-nums"
+                          step="any"
+                          value={qtyValue}
+                          onChange={(e) => handleCartQtyDraftChange(line, e.target.value)}
+                          onBlur={() => handleCartQtyBlur(line)}
+                          className="w-16 h-8 text-center font-mono text-sm border border-slate-200 rounded-lg tabular-nums px-1"
                         />
                         <button
                           type="button"
-                          onClick={() => updateCartQty(line.product.id, line.quantity + 1)}
+                          onClick={() => {
+                            if (compareQty(line.quantity, line.product.availableQty) >= 0) {
+                              setError(
+                                `Maximum available stock for "${line.product.name}" is ${formatQty(line.product.availableQty)} ${line.product.unit}.`
+                              );
+                              return;
+                            }
+                            const next = addQty(line.quantity, 1);
+                            updateCartQty(
+                              line.product.id,
+                              compareQty(next, line.product.availableQty) > 0
+                                ? line.product.availableQty
+                                : next
+                            );
+                          }}
                           className="h-8 w-8 rounded-lg border border-slate-200 flex items-center justify-center hover:bg-slate-100"
                           aria-label="Increase quantity"
                         >
@@ -1132,7 +1372,7 @@ export const POSPage: React.FC<{
                           <option value="">Auto FEFO (Earliest Expiry First)</option>
                           {(productBatchesById[line.product.id] || []).map((b) => (
                             <option key={b.id} value={b.id}>
-                              {b.batchNumber} · Qty: {b.remainingQuantity}
+                              {b.batchNumber} · Qty: {formatQty(b.remainingQuantity)}
                               {b.expiryDate ? ` · Exp: ${formatDateKarachi(b.expiryDate)}` : ''}
                             </option>
                           ))}
@@ -1444,7 +1684,7 @@ export const POSPage: React.FC<{
               <div className="flex justify-between">
                 <span className="text-slate-500">Cart Items</span>
                 <span className="font-mono tabular-nums">
-                  {cart.length} line(s) · {cart.reduce((s, c) => s + c.quantity, 0)} unit(s)
+                  {cart.length} line(s) · {formatQty(cart.reduce((s, c) => addQty(s, c.quantity), 0))} unit(s)
                 </span>
               </div>
               <div className="flex justify-between">
@@ -1764,6 +2004,15 @@ export const POSPage: React.FC<{
           </div>
         </div>
       )}
+      <BarcodeScannerModal
+        open={showScanner}
+        onClose={() => setShowScanner(false)}
+        onScanCode={handleScanCode}
+        onSearchFallback={(code) => {
+          setSearch(code);
+          window.setTimeout(() => searchInputRef.current?.focus(), 40);
+        }}
+      />
     </div>
   );
 };

@@ -24,6 +24,15 @@ import {
 } from './accounting.service.ts';
 import { triggerProductStockEvaluationsSafe } from './notification-triggers.service.ts';
 import { assertShopActiveForWrite, ShopAccessError } from './shop-scope.service.ts';
+import {
+  addQty,
+  allocateProportionalPaisa,
+  calcAmountPaisaForQty,
+  compareQty,
+  formatQty,
+  normalizeQty,
+  toMilliQty,
+} from '../../shared/catalog.ts';
 
 type TxExecutor = RuntimeDb;
 
@@ -113,7 +122,8 @@ async function preparePurchaseItems(
       };
     }
 
-    const grossLine = BigInt(item.quantity) * BigInt(item.purchasePricePkr);
+    const itemQty = normalizeQty(item.quantity);
+    const grossLine = BigInt(calcAmountPaisaForQty(item.purchasePricePkr, itemQty));
     const itemDiscount = BigInt(item.discountAmountPkr || 0);
     if (itemDiscount > grossLine) {
       return {
@@ -149,21 +159,22 @@ async function preparePurchaseItems(
             error: `Expiry date cannot be earlier than manufacturing date for batch ${bNum} of "${p.name}"`,
           };
         }
-        batchSum += b.quantity;
+        const bQty = normalizeQty(b.quantity);
+        batchSum = addQty(batchSum, bQty);
         cleanBatches.push({
           batchNumber: bNum,
           manufacturingDate: mfg,
           expiryDate: exp,
-          quantity: b.quantity,
+          quantity: bQty,
           notes: b.notes?.trim() || null,
         });
       }
-      if (batchSum !== item.quantity) {
+      if (compareQty(batchSum, itemQty) !== 0) {
         return {
           ok: false as const,
           status: 400,
           code: 'BATCH_QUANTITY_MISMATCH',
-          error: `Batch split quantities (${batchSum}) must equal line quantity (${item.quantity}) for "${p.name}"`,
+          error: `Batch split quantities (${formatQty(batchSum)}) must equal line quantity (${formatQty(itemQty)}) for "${p.name}"`,
         };
       }
     }
@@ -173,7 +184,7 @@ async function preparePurchaseItems(
       productNameSnapshot: p.name,
       skuSnapshot: p.sku,
       unitSnapshot: p.unit,
-      quantity: item.quantity,
+      quantity: itemQty,
       purchasePricePaisa: item.purchasePricePkr,
       discountAmountPaisa: Number(itemDiscount),
       lineTotalPaisa: Number(lineTotal),
@@ -383,14 +394,14 @@ async function applyReceivePurchaseInTx(params: {
             error: `Expiry date cannot be earlier than manufacturing date for batch ${b.batchNumber}`,
           };
         }
-        sumQty += b.quantity;
+        sumQty = addQty(sumQty, b.quantity);
       }
-      if (sumQty !== targetItem.quantity) {
+      if (compareQty(sumQty, targetItem.quantity) !== 0) {
         return {
           ok: false as const,
           status: 400,
           code: 'BATCH_QUANTITY_MISMATCH',
-          error: `Batch quantities (${sumQty}) must equal purchased quantity (${targetItem.quantity}) for "${targetItem.productNameSnapshot || 'item'}"`,
+          error: `Batch quantities (${formatQty(sumQty)}) must equal purchased quantity (${formatQty(targetItem.quantity)}) for "${targetItem.productNameSnapshot || 'item'}"`,
         };
       }
     }
@@ -456,13 +467,13 @@ async function applyReceivePurchaseInTx(params: {
       }
     }
     if (allocs.length > 0) {
-      const allocSum = allocs.reduce((s, a) => s + a.quantity, 0);
-      if (allocSum !== item.quantity) {
+      const allocSum = allocs.reduce((s, a) => addQty(s, a.quantity), 0);
+      if (compareQty(allocSum, item.quantity) !== 0) {
         return {
           ok: false as const,
           status: 400,
           code: 'BATCH_QUANTITY_MISMATCH',
-          error: `Batch allocation sum (${allocSum}) does not match item quantity (${item.quantity}) for "${prodLabel}"`,
+          error: `Batch allocation sum (${formatQty(allocSum)}) does not match item quantity (${formatQty(item.quantity)}) for "${prodLabel}"`,
         };
       }
       if (meta?.expiryTrackingEnabled) {
@@ -503,14 +514,15 @@ async function applyReceivePurchaseInTx(params: {
 
   for (const item of lineItems) {
     const state = lockedMap.get(item.productId)!;
-    const previousQty = state.balance.quantityOnHand;
+    const previousQty = normalizeQty(state.balance.quantityOnHand);
     const existingWac = state.balance.weightedAverageCostPaisa;
-    const newQty = previousQty + item.quantity;
+    const newQty = addQty(previousQty, item.quantity);
 
     // Effective cost of received batch = lineTotalPaisa (which is quantity * unitCost - itemDiscount)
     const receivedBatchCostPaisa = item.lineTotalPaisa;
+    const itemMilli = BigInt(Math.max(1, toMilliQty(item.quantity)));
     const effectiveUnitCostPaisa = Number(
-      (BigInt(receivedBatchCostPaisa) + BigInt(item.quantity) / 2n) / BigInt(item.quantity)
+      (BigInt(receivedBatchCostPaisa) * 1000n + itemMilli / 2n) / itemMilli
     );
 
     const newWacPaisa = calculateWeightedAverageCostPaisa(
@@ -596,10 +608,10 @@ async function applyReceivePurchaseInTx(params: {
       const sliceCostPaisa =
         idx === itemAllocs.length - 1
           ? receivedBatchCostPaisa - allocatedCostSum
-          : Number((BigInt(receivedBatchCostPaisa) * BigInt(alloc.quantity)) / BigInt(item.quantity));
+          : allocateProportionalPaisa(receivedBatchCostPaisa, alloc.quantity, item.quantity);
       allocatedCostSum += sliceCostPaisa;
 
-      const sliceNextQty = runningQty + alloc.quantity;
+      const sliceNextQty = addQty(runningQty, alloc.quantity);
       await tx.insert(inventoryMovements).values({
         shopId: recordShopId,
         productId: item.productId,

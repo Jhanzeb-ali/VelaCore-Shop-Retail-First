@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { PackagePlus, ShieldCheck, X } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import { makeIdempotencyKey } from '../lib/format.ts';
+import { addQty, formatQty, parseQuantityStrict } from '../shared/catalog.ts';
 import { useAuth } from '../context/AuthContext.tsx';
 import { ShopBadge } from './ShopBadge.tsx';
 
@@ -35,16 +36,40 @@ export const AddStockModal: React.FC<{
 
   if (!target) return null;
 
-  const parsedQty = parseInt(quantity || '0', 10) || 0;
-  const projectedQty = target.currentQty + Math.max(0, parsedQty);
+  let parsedQty = 0;
+  try {
+    if (quantity.trim() !== '') {
+      parsedQty = parseQuantityStrict(quantity, {
+        allowZero: false,
+        min: 0.001,
+        max: 1_000_000,
+        label: 'Quantity to add',
+      });
+    }
+  } catch {
+    parsedQty = 0;
+  }
+  const projectedQty = addQty(target.currentQty, Math.max(0, parsedQty));
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
     setError(null);
 
-    if (!Number.isInteger(parsedQty) || parsedQty <= 0) {
-      setError('Please enter a valid whole quantity greater than 0.');
+    let validatedQty: number;
+    try {
+      validatedQty = parseQuantityStrict(quantity, {
+        allowZero: false,
+        min: 0.001,
+        max: 1_000_000,
+        label: 'Quantity to add',
+      });
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Please enter a valid quantity greater than 0 (up to 3 decimal places).'
+      );
       return;
     }
     if (!reason.trim()) {
@@ -57,7 +82,7 @@ export const AddStockModal: React.FC<{
       const payload: Record<string, unknown> = {
         productId: target.id,
         adjustmentType: 'manual_increase',
-        quantity: parsedQty,
+        quantity: validatedQty,
         reason: reason.trim(),
         notes: notes.trim() || null,
         idempotencyKey: makeIdempotencyKey(`addstock_${target.id}`),
@@ -79,8 +104,8 @@ export const AddStockModal: React.FC<{
       });
 
       onAdded({
-        newQty: res.newQty ?? projectedQty,
-        addedQty: parsedQty,
+        newQty: res.newQty ?? addQty(target.currentQty, validatedQty),
+        addedQty: validatedQty,
         productName: target.name,
       });
       setQuantity('1');
@@ -148,13 +173,13 @@ export const AddStockModal: React.FC<{
             <div>
               <div className="text-slate-500">Current Stock</div>
               <div className="font-mono text-base font-semibold text-slate-900">
-                {target.currentQty} {target.unit}
+                {formatQty(target.currentQty)} {target.unit}
               </div>
             </div>
             <div>
               <div className="text-slate-500">After Adding</div>
               <div className="font-mono text-base font-semibold text-emerald-700">
-                {projectedQty} {target.unit}
+                {formatQty(projectedQty)} {target.unit}
               </div>
             </div>
           </div>
@@ -165,8 +190,9 @@ export const AddStockModal: React.FC<{
             </label>
             <input
               type="number"
-              min={1}
-              step={1}
+              min={0.001}
+              max={1000000}
+              step="any"
               required
               autoFocus
               value={quantity}

@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { Download } from 'lucide-react';
+import { Download, Loader2 } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import { TableSectionSkeleton } from '../components/Loaders.tsx';
+import { formatQty } from '../shared/catalog.ts';
 
 const DATE_PRESETS = [
   { id: 'today', label: 'Today' },
@@ -59,6 +60,7 @@ export const SalesReportPage: React.FC<{ onNavigate: (path: string) => void }> =
   const [viewMode, setViewMode] = useState<'transaction_date' | 'original_order'>('transaction_date');
   const [data, setData] = useState<SalesReportResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [exportingCsv, setExportingCsv] = useState(false);
 
   useEffect(() => {
     if (preset === 'custom' && (!customStart || !customEnd)) return;
@@ -115,11 +117,23 @@ export const SalesReportPage: React.FC<{ onNavigate: (path: string) => void }> =
             </div>
             <button
               type="button"
-              onClick={() => apiDownload('/api/exports/orders', 'velacore-sales-report.csv')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              disabled={exportingCsv}
+              onClick={async () => {
+                setExportingCsv(true);
+                try {
+                  await apiDownload('/api/exports/orders', 'velacore-sales-report.csv');
+                } finally {
+                  setExportingCsv(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
             >
-              <Download className="h-3.5 w-3.5" />
-              CSV
+              {exportingCsv ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              {exportingCsv ? 'Exporting...' : 'CSV'}
             </button>
           </div>
         </div>
@@ -156,7 +170,7 @@ export const SalesReportPage: React.FC<{ onNavigate: (path: string) => void }> =
                 {formatPKR(data.summary.grossSalesPaisa)}
               </div>
               <div className="text-xs text-slate-400 mt-0.5">
-                {data.summary.orderCount} orders · {data.summary.unitsSold} units
+                {data.summary.orderCount} orders · {formatQty(data.summary.unitsSold, { grouped: true })} units
               </div>
             </div>
             <div className="rounded-xl border border-slate-200 bg-white p-4">
@@ -343,6 +357,7 @@ export const InventoryReportPage: React.FC = () => {
       potentialMarginPaisa: number;
     }>;
   } | null>(null);
+  const [exportingCsv, setExportingCsv] = useState(false);
 
   useEffect(() => {
     apiFetch<typeof data>('/api/reports/inventory').then(setData);
@@ -357,11 +372,23 @@ export const InventoryReportPage: React.FC = () => {
       <div className="flex justify-end">
         <button
           type="button"
-          onClick={() => apiDownload('/api/exports/products', 'velacore-inventory-valuation.csv')}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          disabled={exportingCsv}
+          onClick={async () => {
+            setExportingCsv(true);
+            try {
+              await apiDownload('/api/exports/products', 'velacore-inventory-valuation.csv');
+            } finally {
+              setExportingCsv(false);
+            }
+          }}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
         >
-          <Download className="h-3.5 w-3.5" />
-          Export Valuation CSV
+          {exportingCsv ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <Download className="h-3.5 w-3.5" />
+          )}
+          {exportingCsv ? 'Exporting...' : 'Export Valuation CSV'}
         </button>
       </div>
 
@@ -372,7 +399,7 @@ export const InventoryReportPage: React.FC = () => {
             {formatPKR(data.summary.totalCostValuePaisa)}
           </div>
           <div className="text-xs text-slate-400 mt-0.5">
-            {data.summary.totalUnits} total units
+            {formatQty(data.summary.totalUnits, { grouped: true })} total units
           </div>
         </div>
         <div className="rounded-xl border border-slate-200 bg-white p-4">
@@ -418,7 +445,7 @@ export const InventoryReportPage: React.FC = () => {
                     </div>
                   </td>
                   <td className="px-4 py-3 text-right font-mono tabular-nums">
-                    {item.currentQty} {item.unit}
+                    {formatQty(item.currentQty)} {item.unit}
                   </td>
                   <td className="px-4 py-3 text-right font-mono tabular-nums">
                     {formatPKR(item.purchasePricePaisa)}
@@ -464,6 +491,7 @@ export const ProfitLossReportPage: React.FC = () => {
     };
     expenseBreakdown: Array<{ category: string; amountPaisa: number }>;
   } | null>(null);
+  const [exportingCsv, setExportingCsv] = useState(false);
 
   useEffect(() => {
     if (preset === 'custom' && (!customStart || !customEnd)) return;
@@ -495,11 +523,23 @@ export const ProfitLossReportPage: React.FC = () => {
 
         <button
           type="button"
-          onClick={() => apiDownload('/api/exports/financial', 'velacore-expenses.csv')}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          disabled={exportingCsv}
+          onClick={async () => {
+            setExportingCsv(true);
+            try {
+              await apiDownload('/api/exports/financial', 'velacore-expenses.csv');
+            } finally {
+              setExportingCsv(false);
+            }
+          }}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
         >
-          <Download className="h-3.5 w-3.5" />
-          Export Expenses CSV
+          {exportingCsv ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <Download className="h-3.5 w-3.5" />
+          )}
+          {exportingCsv ? 'Exporting...' : 'Export Expenses CSV'}
         </button>
 
         {preset === 'custom' && (

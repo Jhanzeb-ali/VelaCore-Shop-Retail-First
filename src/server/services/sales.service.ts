@@ -40,6 +40,14 @@ import {
 } from './batch.service.ts';
 import { triggerProductStockEvaluationsSafe } from './notification-triggers.service.ts';
 import { assertShopActiveForWrite, ShopAccessError } from './shop-scope.service.ts';
+import {
+  addQty,
+  calcAmountPaisaForQty,
+  compareQty,
+  formatQty,
+  normalizeQty,
+  subQty,
+} from '../../shared/catalog.ts';
 
 async function loadUdharPolicy(
   executor: Pick<ReturnType<typeof getRuntimeDb>, 'select' | 'insert' | 'update'>
@@ -889,8 +897,9 @@ export async function processCheckout(
         });
       }
 
-      const available = locked.balance.quantityOnHand;
-      if (available <= 0) {
+      const available = normalizeQty(locked.balance.quantityOnHand);
+      const requestedQty = normalizeQty(item.quantity);
+      if (compareQty(available, 0) <= 0) {
         throw new CheckoutAbortError({
           ok: false,
           status: 400,
@@ -898,19 +907,19 @@ export async function processCheckout(
           error: `"${prod.name}" is Sold Out (0 available)`,
         });
       }
-      if (available < item.quantity) {
+      if (compareQty(available, requestedQty) < 0) {
         throw new CheckoutAbortError({
           ok: false,
           status: 400,
           code: 'INSUFFICIENT_STOCK',
-          error: `Insufficient stock for "${prod.name}": available ${available}, requested ${item.quantity}`,
+          error: `Insufficient stock for "${prod.name}": available ${formatQty(available)}, requested ${formatQty(requestedQty)}`,
         });
       }
 
       const batchAllocRes = await allocateSaleBatchesFefoInTx(tx, {
         productId: prod.id,
         productName: prod.name,
-        quantity: item.quantity,
+        quantity: requestedQty,
         preferredBatchId: item.batchId ?? null,
         allowManualOverride: actor.role === 'owner',
         todayYmd,
@@ -961,7 +970,7 @@ export async function processCheckout(
           ? locked.balance.weightedAverageCostPaisa
           : prod.purchasePricePaisa;
 
-      const lineSubtotalBigInt = BigInt(unitSell) * BigInt(item.quantity);
+      const lineSubtotalBigInt = BigInt(calcAmountPaisaForQty(unitSell, requestedQty));
       const lineDiscountBigInt = BigInt(item.lineDiscountPaisa);
 
       if (lineDiscountBigInt > lineSubtotalBigInt) {
@@ -974,7 +983,7 @@ export async function processCheckout(
       }
 
       const netAfterLineBigInt = lineSubtotalBigInt - lineDiscountBigInt;
-      const totalCostSnapshotBigInt = BigInt(item.quantity) * BigInt(unitCost);
+      const totalCostSnapshotBigInt = BigInt(calcAmountPaisaForQty(unitCost, requestedQty));
 
       rawSubtotalBigInt += lineSubtotalBigInt;
       totalLineDiscountBigInt += lineDiscountBigInt;
@@ -985,7 +994,7 @@ export async function processCheckout(
         sku: prod.sku,
         unit: prod.unit,
         categoryId: prod.categoryId ?? null,
-        quantity: item.quantity,
+        quantity: requestedQty,
         previousQty: available,
         unitSellingPricePaisa: unitSell,
         unitPurchaseCostPaisa: unitCost,
@@ -1212,7 +1221,7 @@ export async function processCheckout(
 
       insertedItems.push(oi);
 
-      const newQty = line.previousQty - line.quantity;
+      const newQty = subQty(line.previousQty, line.quantity);
 
       await tx
         .update(products)
@@ -1239,9 +1248,10 @@ export async function processCheckout(
           createdAt: now,
         });
 
-        const nextRunningQty = runningPrevQty - alloc.quantityAllocated;
-        const allocCostTotal = Number(
-          BigInt(alloc.quantityAllocated) * BigInt(line.unitPurchaseCostPaisa)
+        const nextRunningQty = subQty(runningPrevQty, alloc.quantityAllocated);
+        const allocCostTotal = calcAmountPaisaForQty(
+          line.unitPurchaseCostPaisa,
+          alloc.quantityAllocated
         );
         await tx.insert(inventoryMovements).values({
           shopId: targetShopId,
@@ -1257,7 +1267,7 @@ export async function processCheckout(
           referenceType: 'order',
           referenceId: order.id,
           reason: `Sale ${orderNumber} (${invoiceNumber})`,
-          notes: `Batch ${alloc.batchNumber} (${alloc.quantityAllocated} units)`,
+          notes: `Batch ${alloc.batchNumber} (${formatQty(alloc.quantityAllocated)} units)`,
           userId: actor.id,
           createdAt: now,
         });
@@ -1905,7 +1915,9 @@ export async function getOrderDetail(
   const safeItems = sanitizeOrderItemsForRole(items, actor.role).map((item) => ({
     ...item,
     remainingQty:
-      order.orderStatus === 'cancelled' ? 0 : Math.max(0, item.quantity - (item.returnedQty || 0)),
+      order.orderStatus === 'cancelled'
+        ? 0
+        : Math.max(0, subQty(item.quantity, item.returnedQty || 0)),
     batchAllocations: allocsByOrderItem.get(item.id) || [],
   }));
   const netAmountPaisa =
@@ -1933,7 +1945,10 @@ export async function getOrderDetail(
     | undefined;
   if (actor.role === 'owner') {
     const totalCostPaisa = items.reduce(
-      (s, i) => s + (i.totalCostSnapshotPaisa || i.quantity * i.unitPurchaseCostPaisa),
+      (s, i) =>
+        s +
+        (i.totalCostSnapshotPaisa ||
+          calcAmountPaisaForQty(i.unitPurchaseCostPaisa, i.quantity)),
       0
     );
     ownerCostSummary = {
@@ -2533,8 +2548,8 @@ export async function cancelOrder(
       const lockedProd = await lockProductAndBalance(tx, item.productId);
       if (!lockedProd) continue;
 
-      const prevQty = lockedProd.balance.quantityOnHand;
-      const newQty = prevQty + item.quantity;
+      const prevQty = normalizeQty(lockedProd.balance.quantityOnHand);
+      const newQty = addQty(prevQty, item.quantity);
 
       await tx
         .update(products)
@@ -2562,7 +2577,7 @@ export async function cancelOrder(
             .limit(1);
           if (lockedBatchRows.length > 0) {
             const b = lockedBatchRows[0];
-            const nextRem = Number(b.remainingQuantity) + alloc.quantityAllocated;
+            const nextRem = addQty(Number(b.remainingQuantity), alloc.quantityAllocated);
             const nextStatus =
               b.status === 'quarantined'
                 ? 'quarantined'
@@ -2580,7 +2595,7 @@ export async function cancelOrder(
               .where(eq(inventoryBatches.id, b.id));
           }
 
-          const nextRunningQty = runningPrevQty + alloc.quantityAllocated;
+          const nextRunningQty = addQty(runningPrevQty, alloc.quantityAllocated);
           await tx.insert(inventoryMovements).values({
             shopId: orderShopId,
             productId: item.productId,
@@ -2591,13 +2606,14 @@ export async function cancelOrder(
             previousQty: runningPrevQty,
             newQty: nextRunningQty,
             unitCostSnapshotPaisa: item.unitPurchaseCostPaisa,
-            totalCostPaisa: Number(
-              BigInt(alloc.quantityAllocated) * BigInt(item.unitPurchaseCostPaisa)
+            totalCostPaisa: calcAmountPaisaForQty(
+              item.unitPurchaseCostPaisa,
+              alloc.quantityAllocated
             ),
             referenceType: 'order',
             referenceId: orderId,
             reason: `Order cancelled: ${ord.orderNumber} (${ord.invoiceNumber}) — ${cleanReason}`,
-            notes: `Restored batch ${alloc.batchNumberSnapshot} (+${alloc.quantityAllocated})`,
+            notes: `Restored batch ${alloc.batchNumberSnapshot} (+${formatQty(alloc.quantityAllocated)})`,
             userId: actor.id,
             createdAt: now,
           });
@@ -2614,7 +2630,7 @@ export async function cancelOrder(
           unitCostSnapshotPaisa: item.unitPurchaseCostPaisa,
           totalCostPaisa:
             item.totalCostSnapshotPaisa ||
-            Number(BigInt(item.quantity) * BigInt(item.unitPurchaseCostPaisa)),
+            calcAmountPaisaForQty(item.unitPurchaseCostPaisa, item.quantity),
           referenceType: 'order',
           referenceId: orderId,
           reason: `Order cancelled: ${ord.orderNumber} (${ord.invoiceNumber}) — ${cleanReason}`,
@@ -2657,7 +2673,7 @@ export async function cancelOrder(
       (s, i) =>
         s +
         (i.totalCostSnapshotPaisa ||
-          Number(BigInt(i.quantity) * BigInt(i.unitPurchaseCostPaisa))),
+          calcAmountPaisaForQty(i.unitPurchaseCostPaisa, i.quantity)),
       0
     );
 

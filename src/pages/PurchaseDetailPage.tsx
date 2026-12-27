@@ -22,8 +22,12 @@ import { OwnerPasswordConfirmModal } from '../components/OwnerPasswordConfirmMod
 import {
   PURCHASE_PAYMENT_METHODS,
   PURCHASE_PAYMENT_METHOD_LABELS,
+  addQty,
+  compareQty,
   formatPurchasePaymentMethod,
+  formatQty,
   parsePkrToPaisaStrict,
+  parseQuantityStrict,
   type PurchasePaymentMethod,
 } from '../shared/catalog.ts';
 
@@ -182,20 +186,27 @@ export const PurchaseDetailPage: React.FC<{
         let sum = 0;
         const parsed = [];
         for (const a of allocs) {
-          const q = Number(a.quantity);
           if (!a.batchNumber.trim()) {
             setError(`Batch number is required for "${item.productName}".`);
             return;
           }
-          if (!Number.isInteger(q) || q <= 0) {
-            setError(`Batch quantity must be a positive integer for "${item.productName}".`);
+          let q: number;
+          try {
+            q = parseQuantityStrict(a.quantity, {
+              allowZero: false,
+              label: `Batch quantity for "${item.productName}"`,
+            });
+          } catch (err) {
+            setError(
+              err instanceof Error ? err.message : `Invalid batch quantity for "${item.productName}".`
+            );
             return;
           }
           if (item.expiryTrackingEnabled && !a.expiryDate) {
             setError(`Expiry date is required for batch ${a.batchNumber} of "${item.productName}".`);
             return;
           }
-          sum += q;
+          sum = addQty(sum, q);
           parsed.push({
             batchNumber: a.batchNumber.trim(),
             manufacturingDate: a.manufacturingDate || null,
@@ -203,9 +214,9 @@ export const PurchaseDetailPage: React.FC<{
             quantity: q,
           });
         }
-        if (sum !== item.quantity) {
+        if (compareQty(sum, item.quantity) !== 0) {
           setError(
-            `Batch quantities (${sum}) for "${item.productName}" must equal item quantity (${item.quantity}).`
+            `Batch quantities (${formatQty(sum)}) for "${item.productName}" must equal item quantity (${formatQty(item.quantity)}).`
           );
           return;
         }
@@ -599,7 +610,7 @@ export const PurchaseDetailPage: React.FC<{
                             key={b.id}
                             className="inline-flex items-center rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[11px] text-slate-600"
                           >
-                            {b.batchNumber} ({b.quantity}
+                            {b.batchNumber} ({formatQty(b.quantity)}
                             {b.expiryDate ? ` · Exp ${formatDateKarachi(b.expiryDate)}` : ''})
                           </span>
                         ))}
@@ -608,7 +619,7 @@ export const PurchaseDetailPage: React.FC<{
                   </td>
                   <td className="px-4 py-3 font-mono text-xs text-slate-500">{item.sku}</td>
                   <td className="px-4 py-3 text-right font-mono tabular-nums">
-                    {item.quantity} <span className="text-xs text-slate-400">{item.unit}</span>
+                    {formatQty(item.quantity)} <span className="text-xs text-slate-400">{item.unit}</span>
                   </td>
                   <td className="px-4 py-3 text-right font-mono tabular-nums">
                     {formatPKR(item.purchasePricePaisa)}
@@ -811,7 +822,8 @@ export const PurchaseDetailPage: React.FC<{
               Receive Purchase {purchase.purchaseNumber}
             </h3>
             <p className="text-xs text-slate-600">
-              Receiving this draft will add {items.reduce((s, i) => s + i.quantity, 0)} units into
+              Receiving this draft will add{' '}
+              {formatQty(items.reduce((s, i) => addQty(s, i.quantity), 0))} units into
               stock, recalculate Weighted Average Cost, and lock this purchase against editing.
             </p>
 
@@ -887,7 +899,7 @@ export const PurchaseDetailPage: React.FC<{
                       <div>
                         <span className="font-medium text-slate-900">{item.productName}</span>
                         <span className="ml-2 font-mono text-slate-500">
-                          Total Qty: {item.quantity} {item.unit}
+                          Total Qty: {formatQty(item.quantity)} {item.unit}
                         </span>
                         {item.expiryTrackingEnabled && (
                           <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
@@ -970,8 +982,9 @@ export const PurchaseDetailPage: React.FC<{
                           <div className="sm:col-span-2 flex items-center gap-1">
                             <input
                               type="number"
-                              min={1}
-                              step="1"
+                              min={0.001}
+                              max={1000000}
+                              step="any"
                               value={b.quantity}
                               onChange={(e) =>
                                 setReceiveBatches((prev) => ({

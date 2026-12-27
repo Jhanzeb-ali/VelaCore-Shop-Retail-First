@@ -7,6 +7,7 @@ import {
   ClipboardCheck,
   ClipboardList,
   Layers,
+  Loader2,
   PackagePlus,
   RefreshCw,
   Search,
@@ -16,8 +17,16 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
-import { formatMovementTypeLabel } from '../shared/catalog.ts';
+import {
+  calcAmountPaisaForQty,
+  compareQty,
+  formatMovementTypeLabel,
+  formatQty,
+  parsePkrToPaisaStrict,
+  parseQuantityStrict,
+} from '../shared/catalog.ts';
 import { useAuth } from '../context/AuthContext.tsx';
+import { isPathPending, useNavigationStatus } from '../context/NavigationContext.tsx';
 import { useShopScope } from '../context/ShopScopeContext.tsx';
 import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
 import { OwnerShopTabs, ShopBadge, groupRowsByShop } from '../components/ShopBadge.tsx';
@@ -118,6 +127,7 @@ export const InventoryPage: React.FC<{
   const showShopGrouping = isOwner && isAllShopsMode;
   const base = isOwner ? '/owner' : '/seller';
   const { overrideShopId, setOverrideShopId, shopHeaders, needsSelection } = useTargetWriteShop();
+  const { isNavigating, pendingPath } = useNavigationStatus();
 
   const [activeTab, setActiveTab] = useState<'balances' | 'opening' | 'attention'>('balances');
   const [summaryData, setSummaryData] = useState<SummaryData | null>(null);
@@ -221,6 +231,18 @@ export const InventoryPage: React.FC<{
       setError('Select a target branch shop first.');
       return;
     }
+    let parsedOpenQty: number;
+    try {
+      parsedOpenQty = parseQuantityStrict(openingQty, {
+        allowZero: false,
+        min: 0.001,
+        max: 1_000_000,
+        label: 'Initial quantity',
+      });
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Enter a valid initial quantity.');
+      return;
+    }
     setSubmittingOpening(true);
     setError(null);
     try {
@@ -232,7 +254,7 @@ export const InventoryPage: React.FC<{
         headers: shopHeaders,
         body: JSON.stringify({
           productId: openingTarget.id,
-          quantity: parseInt(openingQty, 10),
+          quantity: parsedOpenQty,
           unitCostPkr: openingUnitCostPkr.trim() || '0',
           openingDate: openingDate || undefined,
           batchNumber: openingBatchNumber.trim() || undefined,
@@ -278,13 +300,13 @@ export const InventoryPage: React.FC<{
       <td className="px-4 py-3 text-xs text-slate-600">{p.categoryName || 'Uncategorized'}</td>
       <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-900">
         <div className="font-semibold">
-          {p.saleableQty ?? p.quantityOnHand}{' '}
+          {formatQty(p.saleableQty ?? p.quantityOnHand)}{' '}
           <span className="text-xs font-normal text-slate-500">{p.unit}</span>
         </div>
         {((p.expiredOnHandQty || 0) > 0 || (p.quarantinedQty || 0) > 0) && (
           <div className="text-[11px] text-rose-700">
-            On hand: {p.quantityOnHand} (Exp {p.expiredOnHandQty || 0} / Quar{' '}
-            {p.quarantinedQty || 0})
+            On hand: {formatQty(p.quantityOnHand)} (Exp {formatQty(p.expiredOnHandQty || 0)} / Quar{' '}
+            {formatQty(p.quarantinedQty || 0)})
           </div>
         )}
         {p.nearestExpiryDate && (
@@ -294,7 +316,7 @@ export const InventoryPage: React.FC<{
         )}
       </td>
       <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-500">
-        {p.minStockLevel}
+        {formatQty(p.minStockLevel)}
       </td>
       <td className="px-4 py-3 text-xs font-medium">
         {p.stockStatus === 'out' ? (
@@ -317,7 +339,7 @@ export const InventoryPage: React.FC<{
       )}
       <td className="px-5 py-3 text-right whitespace-nowrap">
         <div className="inline-flex items-center gap-1.5">
-          {!p.openingStockInitialized && p.quantityOnHand === 0 && (
+          {!p.openingStockInitialized && compareQty(p.quantityOnHand, 0) === 0 && (
             <button
               type="button"
               onClick={() => openOpeningModal(p)}
@@ -408,59 +430,94 @@ export const InventoryPage: React.FC<{
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            disabled={isNavigating}
             onClick={() => onNavigate(`${base}/inventory/batches`)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap disabled:opacity-60"
           >
-            <Layers className="h-3.5 w-3.5" />
-            Batches
+            {isPathPending(`${base}/inventory/batches`, pendingPath, isNavigating) ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-700" />
+            ) : (
+              <Layers className="h-3.5 w-3.5" />
+            )}
+            {isPathPending(`${base}/inventory/batches`, pendingPath, isNavigating) ? 'Opening...' : 'Batches'}
           </button>
           <button
             type="button"
+            disabled={isNavigating}
             onClick={() => onNavigate(`${base}/inventory/expiry`)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap disabled:opacity-60"
           >
-            <CalendarClock className="h-3.5 w-3.5" />
-            Expiry Monitor
+            {isPathPending(`${base}/inventory/expiry`, pendingPath, isNavigating) ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-700" />
+            ) : (
+              <CalendarClock className="h-3.5 w-3.5" />
+            )}
+            {isPathPending(`${base}/inventory/expiry`, pendingPath, isNavigating) ? 'Opening...' : 'Expiry Monitor'}
           </button>
           <button
             type="button"
+            disabled={isNavigating}
             onClick={() => onNavigate(`${base}/inventory/reorder`)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap disabled:opacity-60"
           >
-            <RefreshCw className="h-3.5 w-3.5" />
-            Reorder
+            {isPathPending(`${base}/inventory/reorder`, pendingPath, isNavigating) ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-700" />
+            ) : (
+              <RefreshCw className="h-3.5 w-3.5" />
+            )}
+            {isPathPending(`${base}/inventory/reorder`, pendingPath, isNavigating) ? 'Opening...' : 'Reorder'}
           </button>
           <button
             type="button"
+            disabled={isNavigating}
             onClick={() => onNavigate(`${base}/inventory/stock-counts`)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap disabled:opacity-60"
           >
-            <ClipboardCheck className="h-3.5 w-3.5" />
-            Stock Counts
+            {isPathPending(`${base}/inventory/stock-counts`, pendingPath, isNavigating) ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-700" />
+            ) : (
+              <ClipboardCheck className="h-3.5 w-3.5" />
+            )}
+            {isPathPending(`${base}/inventory/stock-counts`, pendingPath, isNavigating) ? 'Opening...' : 'Stock Counts'}
           </button>
           <button
             type="button"
+            disabled={isNavigating}
             onClick={() => onNavigate(`${base}/inventory/movements`)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap disabled:opacity-60"
           >
-            <ClipboardList className="h-3.5 w-3.5" />
-            Movements
+            {isPathPending(`${base}/inventory/movements`, pendingPath, isNavigating) ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-700" />
+            ) : (
+              <ClipboardList className="h-3.5 w-3.5" />
+            )}
+            {isPathPending(`${base}/inventory/movements`, pendingPath, isNavigating) ? 'Opening...' : 'Movements'}
           </button>
           <button
             type="button"
+            disabled={isNavigating}
             onClick={() => onNavigate(`${base}/inventory/adjust`)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap disabled:opacity-60"
           >
-            <SlidersHorizontal className="h-3.5 w-3.5" />
-            Adjust
+            {isPathPending(`${base}/inventory/adjust`, pendingPath, isNavigating) ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-700" />
+            ) : (
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+            )}
+            {isPathPending(`${base}/inventory/adjust`, pendingPath, isNavigating) ? 'Opening...' : 'Adjust'}
           </button>
           <button
             type="button"
+            disabled={isNavigating}
             onClick={() => onNavigate(`${base}/purchases/new`)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 whitespace-nowrap disabled:opacity-75"
           >
-            <ShoppingBag className="h-3.5 w-3.5" />
-            New Purchase
+            {isPathPending(`${base}/purchases/new`, pendingPath, isNavigating) ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <ShoppingBag className="h-3.5 w-3.5" />
+            )}
+            {isPathPending(`${base}/purchases/new`, pendingPath, isNavigating) ? 'Opening...' : 'New Purchase'}
           </button>
         </div>
       </div>
@@ -473,7 +530,7 @@ export const InventoryPage: React.FC<{
             <div className="mt-1.5 font-mono text-xl font-semibold tabular-nums text-slate-900">
               {sum.activeProducts}{' '}
               <span className="text-xs font-normal text-slate-500">
-                ({sum.totalUnits.toLocaleString('en-PK')} units)
+                ({formatQty(sum.totalUnits, { grouped: true })} units)
               </span>
             </div>
           </div>
@@ -730,9 +787,11 @@ export const InventoryPage: React.FC<{
                             : 'text-amber-700 font-semibold'
                         }
                       >
-                        {ap.quantityOnHand} {ap.unit}
+                        {formatQty(ap.quantityOnHand)} {ap.unit}
                       </div>
-                      <div className="text-[11px] text-slate-400">Min: {ap.minStockLevel}</div>
+                      <div className="text-[11px] text-slate-400">
+                        Min: {formatQty(ap.minStockLevel)}
+                      </div>
                     </div>
                   </div>
                 ))
@@ -787,10 +846,12 @@ export const InventoryPage: React.FC<{
                               : 'text-slate-500'
                           }
                         >
-                          {m.quantityChange > 0 ? `+${m.quantityChange}` : m.quantityChange}
+                          {m.quantityChange > 0
+                            ? `+${formatQty(m.quantityChange)}`
+                            : formatQty(m.quantityChange)}
                         </span>
                         <div className="text-[11px] text-slate-400">
-                          {m.previousQty} → {m.newQty}
+                          {formatQty(m.previousQty)} → {formatQty(m.newQty)}
                         </div>
                       </div>
                     </div>
@@ -882,8 +943,9 @@ export const InventoryPage: React.FC<{
                 <input
                   type="number"
                   required
-                  min={1}
-                  step="1"
+                  min={0.001}
+                  max={1000000}
+                  step="any"
                   value={openingQty}
                   onChange={(e) => setOpeningQty(e.target.value)}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
@@ -921,12 +983,15 @@ export const InventoryPage: React.FC<{
               <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 flex flex-col justify-center">
                 <span className="text-[11px] text-slate-500">Opening Stock Value</span>
                 <span className="font-mono text-sm font-semibold tabular-nums text-slate-900">
-                  {formatPKR(
-                    Math.round(
-                      (parseInt(openingQty || '0', 10) || 0) *
-                        (Number(openingUnitCostPkr || 0) * 100)
-                    )
-                  )}
+                  {formatPKR((() => {
+                    try {
+                      const q = parseQuantityStrict(openingQty || '0', { allowZero: true });
+                      const c = parsePkrToPaisaStrict(openingUnitCostPkr || '0');
+                      return calcAmountPaisaForQty(c, q);
+                    } catch {
+                      return 0;
+                    }
+                  })())}
                 </span>
               </div>
             </div>
@@ -1002,7 +1067,9 @@ export const InventoryPage: React.FC<{
         onClose={() => setAddStockTarget(null)}
         onAdded={async ({ productName, addedQty, newQty }) => {
           setAddStockTarget(null);
-          setSuccessMsg(`Added +${addedQty} unit(s) to "${productName}". New stock: ${newQty}.`);
+          setSuccessMsg(
+            `Added +${formatQty(addedQty)} unit(s) to "${productName}". New stock: ${formatQty(newQty)}.`
+          );
           await loadInventory();
         }}
       />

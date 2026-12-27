@@ -20,6 +20,7 @@ import {
 } from '../shared/udhar.ts';
 import { useAuth } from '../context/AuthContext.tsx';
 import { DetailPageSkeleton } from '../components/Loaders.tsx';
+import { formatQty } from '../shared/catalog.ts';
 
 interface CustomerOrderItem {
   id: number;
@@ -640,12 +641,12 @@ export const CustomerDetailPage: React.FC<{
                             {item.productNameSnapshot}{' '}
                             <span className="font-mono text-slate-400">({item.skuSnapshot})</span> ×{' '}
                             <span className="font-mono">
-                              {item.quantity} {item.unitSnapshot}
+                              {formatQty(item.quantity)} {item.unitSnapshot}
                             </span>
                             {item.returnedQty > 0 && (
                               <span className="text-rose-700">
                                 {' '}
-                                ({item.returnedQty} returned)
+                                ({formatQty(item.returnedQty)} returned)
                               </span>
                             )}
                           </span>
@@ -702,7 +703,7 @@ export const CustomerDetailPage: React.FC<{
                       {r.items.map((ri) => (
                         <div key={ri.id} className="flex justify-between">
                           <span>
-                            {ri.productNameSnapshot} × {ri.quantity} ({ri.disposition})
+                            {ri.productNameSnapshot} × {formatQty(ri.quantity)} ({ri.disposition})
                           </span>
                           <span className="font-mono tabular-nums">
                             {formatPKR(ri.refundAmountPaisa)}

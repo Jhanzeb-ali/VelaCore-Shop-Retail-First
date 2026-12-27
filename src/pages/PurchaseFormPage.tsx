@@ -8,7 +8,13 @@ import { SettingsPanelSkeleton } from '../components/Loaders.tsx';
 import {
   PURCHASE_PAYMENT_METHODS,
   PURCHASE_PAYMENT_METHOD_LABELS,
+  addQty,
+  calcAmountPaisaForQty,
+  compareQty,
+  formatQty,
   parsePkrToPaisaStrict,
+  parseQuantityStrict,
+  subQty,
   type PurchasePaymentMethod,
 } from '../shared/catalog.ts';
 
@@ -181,12 +187,17 @@ export const PurchaseFormPage: React.FC<{
           for (const part of initialItemsParam.split(',')) {
             const [pidStr, qtyStr] = part.split(':');
             const pid = Number(pidStr);
-            const qty = Math.max(1, parseInt(qtyStr || '1', 10) || 1);
+            let qty = 1;
+            try {
+              qty = parseQuantityStrict(qtyStr || '1', { allowZero: false });
+            } catch {
+              qty = 1;
+            }
             const prod = prodRes.products.find((p) => p.id === pid);
             if (prod) {
               prefilledLines.push({
                 productId: prod.id,
-                quantity: String(qty),
+                quantity: formatQty(qty),
                 purchasePricePkr: (prod.purchasePricePaisa / 100).toFixed(2),
                 discountAmountPkr: '0',
                 batches: [],
@@ -240,8 +251,21 @@ export const PurchaseFormPage: React.FC<{
     setLines((prev) =>
       prev.map((line, i) => {
         if (i !== lineIdx) return line;
-        const allocated = line.batches.reduce((s, b) => s + (parseInt(b.quantity || '0', 10) || 0), 0);
-        const remaining = Math.max(1, (parseInt(line.quantity || '0', 10) || 1) - allocated);
+        const allocated = line.batches.reduce((s, b) => {
+          try {
+            return addQty(s, parseQuantityStrict(b.quantity || '0', { allowZero: true }));
+          } catch {
+            return s;
+          }
+        }, 0);
+        let lineQty = 1;
+        try {
+          lineQty = parseQuantityStrict(line.quantity || '1', { allowZero: false });
+        } catch {
+          lineQty = 1;
+        }
+        const diff = subQty(lineQty, allocated);
+        const remaining = compareQty(diff, 0) > 0 ? diff : 1;
         return {
           ...line,
           batches: [
@@ -250,7 +274,7 @@ export const PurchaseFormPage: React.FC<{
               batchNumber: `B-${Date.now().toString(36).toUpperCase().slice(-5)}`,
               manufacturingDate: '',
               expiryDate: '',
-              quantity: String(remaining),
+              quantity: formatQty(remaining),
             },
           ],
         };
@@ -294,12 +318,16 @@ export const PurchaseFormPage: React.FC<{
 
   // Safe integer paisa calculations for live preview
   const computeLinePaisa = (line: PurchaseLineDraft) => {
-    const qty = parseInt(line.quantity || '0', 10);
-    if (!Number.isInteger(qty) || qty <= 0) return { valid: false, lineTotalPaisa: 0 };
+    let qty = 0;
+    try {
+      qty = parseQuantityStrict(line.quantity || '0', { allowZero: false });
+    } catch {
+      return { valid: false, lineTotalPaisa: 0 };
+    }
     try {
       const unitPaisa = parsePkrToPaisaStrict(line.purchasePricePkr || '0');
       const discPaisa = parsePkrToPaisaStrict(line.discountAmountPkr || '0');
-      const gross = qty * unitPaisa;
+      const gross = calcAmountPaisaForQty(unitPaisa, qty);
       return {
         valid: discPaisa <= gross,
         lineTotalPaisa: Math.max(0, gross - discPaisa),
@@ -338,13 +366,18 @@ export const PurchaseFormPage: React.FC<{
     }
 
     const preparedItems = lines.map((line, idx) => {
-      const qty = Number(line.quantity);
-      if (!Number.isInteger(qty) || qty <= 0) {
-        throw new Error(`Row ${idx + 1}: Quantity must be a whole number greater than zero.`);
+      let qty: number;
+      try {
+        qty = parseQuantityStrict(line.quantity, {
+          allowZero: false,
+          label: `Row ${idx + 1} quantity`,
+        });
+      } catch (err) {
+        throw new Error(err instanceof Error ? err.message : `Row ${idx + 1}: Invalid quantity.`);
       }
       const unitPaisa = parsePkrToPaisaStrict(line.purchasePricePkr || '0');
       const discPaisa = parsePkrToPaisaStrict(line.discountAmountPkr || '0');
-      if (discPaisa > qty * unitPaisa) {
+      if (discPaisa > calcAmountPaisaForQty(unitPaisa, qty)) {
         throw new Error(`Row ${idx + 1}: Item discount cannot exceed line subtotal.`);
       }
 
@@ -361,19 +394,26 @@ export const PurchaseFormPage: React.FC<{
       if (line.batches.length > 0) {
         let sum = 0;
         preparedBatches = line.batches.map((b, bi) => {
-          const bQty = Number(b.quantity);
           if (!b.batchNumber.trim()) {
             throw new Error(`Row ${idx + 1}, Batch ${bi + 1}: Batch number is required.`);
           }
-          if (!Number.isInteger(bQty) || bQty <= 0) {
-            throw new Error(`Row ${idx + 1}, Batch ${bi + 1}: Quantity must be a positive integer.`);
+          let bQty: number;
+          try {
+            bQty = parseQuantityStrict(b.quantity, {
+              allowZero: false,
+              label: `Row ${idx + 1}, Batch ${bi + 1} quantity`,
+            });
+          } catch (err) {
+            throw new Error(
+              err instanceof Error ? err.message : `Row ${idx + 1}, Batch ${bi + 1}: Invalid quantity.`
+            );
           }
           if (receiveImmediately && prod?.expiryTrackingEnabled && !b.expiryDate) {
             throw new Error(
               `Row ${idx + 1}, Batch ${b.batchNumber}: Expiry date is required for "${prod.name}".`
             );
           }
-          sum += bQty;
+          sum = addQty(sum, bQty);
           return {
             batchNumber: b.batchNumber.trim(),
             manufacturingDate: b.manufacturingDate || null,
@@ -381,9 +421,9 @@ export const PurchaseFormPage: React.FC<{
             quantity: bQty,
           };
         });
-        if (sum !== qty) {
+        if (compareQty(sum, qty) !== 0) {
           throw new Error(
-            `Row ${idx + 1}: Batch allocation quantities (${sum}) must equal item quantity (${qty}).`
+            `Row ${idx + 1}: Batch allocation quantities (${formatQty(sum)}) must equal item quantity (${formatQty(qty)}).`
           );
         }
       } else if (receiveImmediately && prod?.expiryTrackingEnabled) {
@@ -746,15 +786,16 @@ export const PurchaseFormPage: React.FC<{
                       >
                         {selectList.map((p) => (
                           <option key={p.id} value={p.id}>
-                            {p.name} ({p.sku}) — Stock: {p.currentQty}
+                            {p.name} ({p.sku}) — Stock: {formatQty(p.currentQty)}
                           </option>
                         ))}
                       </select>
 
                       <input
                         type="number"
-                        min={1}
-                        step="1"
+                        min={0.001}
+                        max={1000000}
+                        step="any"
                         value={line.quantity}
                         onChange={(e) =>
                           setLines((prev) =>
@@ -877,8 +918,9 @@ export const PurchaseFormPage: React.FC<{
                           <div className="sm:col-span-2 flex items-center gap-1">
                             <input
                               type="number"
-                              min={1}
-                              step="1"
+                              min={0.001}
+                              max={1000000}
+                              step="any"
                               value={b.quantity}
                               onChange={(e) => updateLineBatch(idx, bi, 'quantity', e.target.value)}
                               placeholder="Qty"
@@ -1080,7 +1122,15 @@ export const PurchaseFormPage: React.FC<{
               <div>Line Items: {lines.length}</div>
               <div>
                 Total Units:{' '}
-                {lines.reduce((s, l) => s + (parseInt(l.quantity || '0', 10) || 0), 0)}
+                {formatQty(
+                  lines.reduce((s, l) => {
+                    try {
+                      return addQty(s, parseQuantityStrict(l.quantity || '0', { allowZero: true }));
+                    } catch {
+                      return s;
+                    }
+                  }, 0)
+                )}
               </div>
               <div className="font-semibold text-slate-900">
                 Grand Total: {formatPKR(grandTotalPaisa)}

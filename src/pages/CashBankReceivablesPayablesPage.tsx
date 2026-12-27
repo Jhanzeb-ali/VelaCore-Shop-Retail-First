@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { ArrowRightLeft, CheckCircle2, Download, Info, Plus } from 'lucide-react';
+import { ArrowRightLeft, CheckCircle2, Download, Info, Loader2, Plus } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatDateTimeKarachi, formatPKR, makeIdempotencyKey } from '../lib/format.ts';
 import { DashboardSkeleton, TableSectionSkeleton } from '../components/Loaders.tsx';
@@ -453,6 +453,7 @@ interface ReceivablesResponse {
 export const ReceivablesPage: React.FC<{ onNavigate: (path: string) => void }> = ({ onNavigate }) => {
   const [data, setData] = useState<ReceivablesResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [exportingCsv, setExportingCsv] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -482,11 +483,23 @@ export const ReceivablesPage: React.FC<{ onNavigate: (path: string) => void }> =
         </p>
         <button
           type="button"
-          onClick={() => void apiDownload('/api/accounting/export/receivables', 'velacore-receivables.csv')}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          disabled={exportingCsv}
+          onClick={async () => {
+            setExportingCsv(true);
+            try {
+              await apiDownload('/api/accounting/export/receivables', 'velacore-receivables.csv');
+            } finally {
+              setExportingCsv(false);
+            }
+          }}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
         >
-          <Download className="h-3.5 w-3.5" />
-          Export CSV
+          {exportingCsv ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <Download className="h-3.5 w-3.5" />
+          )}
+          {exportingCsv ? 'Exporting...' : 'Export CSV'}
         </button>
       </div>
 
@@ -643,6 +656,7 @@ interface PayablesResponse {
 export const PayablesPage: React.FC<{ onNavigate: (path: string) => void }> = ({ onNavigate }) => {
   const [data, setData] = useState<PayablesResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [exportingCsv, setExportingCsv] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -672,11 +686,23 @@ export const PayablesPage: React.FC<{ onNavigate: (path: string) => void }> = ({
         </p>
         <button
           type="button"
-          onClick={() => void apiDownload('/api/accounting/export/payables', 'velacore-supplier-payables.csv')}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          disabled={exportingCsv}
+          onClick={async () => {
+            setExportingCsv(true);
+            try {
+              await apiDownload('/api/accounting/export/payables', 'velacore-supplier-payables.csv');
+            } finally {
+              setExportingCsv(false);
+            }
+          }}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
         >
-          <Download className="h-3.5 w-3.5" />
-          Export CSV
+          {exportingCsv ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <Download className="h-3.5 w-3.5" />
+          )}
+          {exportingCsv ? 'Exporting...' : 'Export CSV'}
         </button>
       </div>
 

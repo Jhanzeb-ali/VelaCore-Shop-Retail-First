@@ -31,6 +31,7 @@ import {
 import { withLockLease } from '../lib/turso/primitives.ts';
 import { writeAuditLog } from '../security.ts';
 import { assertShopActiveForWrite, ShopAccessError } from './shop-scope.service.ts';
+import { calcAmountPaisaForQty } from '../../shared/catalog.ts';
 
 type QueryRunner = RuntimeDb;
 type TxExecutor = RuntimeDb;
@@ -2342,10 +2343,10 @@ export async function getFinancialProfitAndLoss(params: {
     db
       .select({
         restockedCogsReversalPaisa: sqlCastInt(
-          sql`coalesce(sum(case when ${returnItems.disposition} = 'restock' then CAST(${returnItems.quantity} AS INTEGER) * CAST(${returnItems.unitPurchaseCostPaisa} AS INTEGER) else 0 end), 0)`
+          sql`ROUND(coalesce(sum(case when ${returnItems.disposition} = 'restock' then coalesce(${returnItems.quantity}, 0) * coalesce(${returnItems.unitPurchaseCostPaisa}, 0) else 0 end), 0))`
         ),
         damagedExpiredReturnCostPaisa: sqlCastInt(
-          sql`coalesce(sum(case when ${returnItems.disposition} in ('damaged', 'expired') then CAST(${returnItems.quantity} AS INTEGER) * CAST(${returnItems.unitPurchaseCostPaisa} AS INTEGER) else 0 end), 0)`
+          sql`ROUND(coalesce(sum(case when ${returnItems.disposition} in ('damaged', 'expired') then coalesce(${returnItems.quantity}, 0) * coalesce(${returnItems.unitPurchaseCostPaisa}, 0) else 0 end), 0))`
         ),
       })
       .from(returnItems)
@@ -2916,12 +2917,12 @@ export async function getAccountingOverviewSummary(params: {
     db
       .select({
         activeProducts: sqlCountAllInt(),
-        totalUnits: sqlCastInt(sql`coalesce(sum(coalesce(${inventoryBalances.quantityOnHand}, ${products.currentQty})), 0)`),
+        totalUnits: sql<number>`ROUND(coalesce(sum(coalesce(${inventoryBalances.quantityOnHand}, ${products.currentQty})), 0), 3)`,
         inventoryCostValuePaisa: sqlCastInt(
-          sql`coalesce(sum(CAST(coalesce(${inventoryBalances.quantityOnHand}, ${products.currentQty}) AS INTEGER) * CAST(coalesce(${inventoryBalances.weightedAverageCostPaisa}, ${products.purchasePricePaisa}) AS INTEGER)), 0)`
+          sql`ROUND(coalesce(sum(coalesce(${inventoryBalances.quantityOnHand}, ${products.currentQty}) * coalesce(${inventoryBalances.weightedAverageCostPaisa}, ${products.purchasePricePaisa})), 0))`
         ),
         inventoryRetailValuePaisa: sqlCastInt(
-          sql`coalesce(sum(CAST(coalesce(${inventoryBalances.quantityOnHand}, ${products.currentQty}) AS INTEGER) * CAST(${products.sellingPricePaisa} AS INTEGER)), 0)`
+          sql`ROUND(coalesce(sum(coalesce(${inventoryBalances.quantityOnHand}, ${products.currentQty}) * coalesce(${products.sellingPricePaisa}, 0)), 0))`
         ),
       })
       .from(products)
@@ -2998,7 +2999,7 @@ export async function getAccountingOverviewSummary(params: {
       .select({
         bucket: rBucket,
         restockedCogsPaisa: sqlCastInt(
-          sql`coalesce(sum(case when ${returnItems.disposition} = 'restock' then CAST(${returnItems.quantity} AS INTEGER) * CAST(${returnItems.unitPurchaseCostPaisa} AS INTEGER) else 0 end), 0)`
+          sql`ROUND(coalesce(sum(case when ${returnItems.disposition} = 'restock' then coalesce(${returnItems.quantity}, 0) * coalesce(${returnItems.unitPurchaseCostPaisa}, 0) else 0 end), 0))`
         ),
       })
       .from(returnItems)
@@ -3282,7 +3283,7 @@ export async function runHistoricalAccountingBackfill(
     const restockCostByReturn = new Map<number, number>();
     for (const ri of allReturnItems) {
       if (ri.disposition === 'restock') {
-        const c = Number(BigInt(ri.quantity) * BigInt(ri.unitPurchaseCostPaisa));
+        const c = calcAmountPaisaForQty(ri.unitPurchaseCostPaisa, ri.quantity);
         restockCostByReturn.set(ri.returnId, (restockCostByReturn.get(ri.returnId) || 0) + c);
       }
     }
@@ -3784,7 +3785,7 @@ export async function getAccountingHealthReport(scope?: AccountingShopScope) {
     db
       .select({
         wacValuePaisa: sqlCastInt(
-          sql`coalesce(sum(CAST(coalesce(${inventoryBalances.quantityOnHand}, ${products.currentQty}) AS INTEGER) * CAST(coalesce(${inventoryBalances.weightedAverageCostPaisa}, ${products.purchasePricePaisa}) AS INTEGER)), 0)`
+          sql`ROUND(coalesce(sum(coalesce(${inventoryBalances.quantityOnHand}, ${products.currentQty}) * coalesce(${inventoryBalances.weightedAverageCostPaisa}, ${products.purchasePricePaisa})), 0))`
         ),
       })
       .from(products)

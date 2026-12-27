@@ -10,6 +10,7 @@ import {
   Download,
   FileText,
   Globe,
+  Loader2,
   Lock,
   Package,
   Palette,
@@ -77,6 +78,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [hub, setHub] = useState<OwnerSettingsHubResponse | null>(null);
   const [loadingHub, setLoadingHub] = useState(true);
   const [savingCategory, setSavingCategory] = useState<string | null>(null);
+  const [exportingType, setExportingType] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
 
@@ -461,19 +463,32 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 { type: 'products', label: 'Products CSV' },
                 { type: 'orders', label: 'Sales & Orders CSV' },
                 { type: 'inventory', label: 'Inventory Movements CSV' },
-              ].map((item) => (
-                <button
-                  key={item.type}
-                  type="button"
-                  onClick={() =>
-                    apiDownload(`/api/exports/${item.type}`, `velacore-${item.type}.csv`)
-                  }
-                  className="flex items-center justify-between rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-700 hover:bg-slate-50"
-                >
-                  <span>{item.label}</span>
-                  <Download className="h-3.5 w-3.5 text-slate-400" />
-                </button>
-              ))}
+              ].map((item) => {
+                const isExporting = exportingType === item.type;
+                return (
+                  <button
+                    key={item.type}
+                    type="button"
+                    disabled={Boolean(exportingType)}
+                    onClick={async () => {
+                      setExportingType(item.type);
+                      try {
+                        await apiDownload(`/api/exports/${item.type}`, `velacore-${item.type}.csv`);
+                      } finally {
+                        setExportingType(null);
+                      }
+                    }}
+                    className="flex items-center justify-between rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                  >
+                    <span>{isExporting ? `Exporting ${item.label}...` : item.label}</span>
+                    {isExporting ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-700" />
+                    ) : (
+                      <Download className="h-3.5 w-3.5 text-slate-400" />
+                    )}
+                  </button>
+                );
+              })}
               {onNavigate && (
                 <button
                   type="button"

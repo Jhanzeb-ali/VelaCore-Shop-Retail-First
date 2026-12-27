@@ -6,6 +6,7 @@ import {
   RETURN_REASONS,
 } from '../../../shared/catalog.ts';
 import { pkrAmountSchema } from './sales.ts';
+import { positiveQuantitySchema } from './quantity.ts';
 
 export const lookupReturnOrdersQuerySchema = z.object({
   q: z
@@ -33,10 +34,7 @@ export const createReturnSchema = z.object({
     .array(
       z.object({
         orderItemId: z.number().int().positive('Valid order item ID is required'),
-        quantity: z
-          .number()
-          .int('Return quantity must be a whole number')
-          .positive('Return quantity must be at least 1'),
+        quantity: positiveQuantitySchema('Return quantity'),
         disposition: z.enum(RETURN_DISPOSITIONS),
       })
     )

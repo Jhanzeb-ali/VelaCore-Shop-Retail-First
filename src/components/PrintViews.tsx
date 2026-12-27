@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Contrast, Download, Palette, Printer } from 'lucide-react';
 import { formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import { apiDownload } from '../lib/api.ts';
+import { formatQty } from '../shared/catalog.ts';
 import type { ShopSettings } from '../context/AuthContext.tsx';
 
 export type PrintPaperSize = '58mm' | '80mm' | 'A4';
@@ -577,7 +578,7 @@ export const SalesInvoicePrint: React.FC<{
                       )}
                     </td>
                     <td className={`${isCompact ? 'py-1' : 'py-1.5'} text-right font-mono tabular-nums align-top whitespace-nowrap`}>
-                      {item.quantity} × {formatPKR(item.unitSellingPricePaisa)}
+                      {formatQty(item.quantity)} × {formatPKR(item.unitSellingPricePaisa)}
                     </td>
                     <td className={`${isCompact ? 'py-1' : 'py-1.5'} text-right font-mono font-semibold tabular-nums align-top whitespace-nowrap`}>
                       {formatPKR(lineTotal)}
@@ -623,7 +624,7 @@ export const SalesInvoicePrint: React.FC<{
                       )}
                     </td>
                     <td className="py-2 px-2.5 text-right font-mono tabular-nums">
-                      {item.quantity}
+                      {formatQty(item.quantity)}
                     </td>
                     <td className="py-2 px-2.5 text-right font-mono tabular-nums">
                       {formatPKR(item.unitSellingPricePaisa)}
@@ -1064,7 +1065,9 @@ export const ReturnReceiptPrint: React.FC<{
                     </div>
                   )}
                 </td>
-                <td className="py-1.5 text-right font-mono tabular-nums">{item.quantity}</td>
+                <td className="py-1.5 text-right font-mono tabular-nums">
+                  {formatQty(item.quantity)}
+                </td>
                 <td className="py-1.5 text-right font-mono font-medium tabular-nums">
                   {formatPKR(item.refundAmountPaisa)}
                 </td>

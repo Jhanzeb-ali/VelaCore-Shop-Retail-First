@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useCallback } from 'react';
-import { useRouter } from 'next/navigation';
+import React from 'react';
+import { useShellNavigate } from '../AppShell.tsx';
 import { POSPage } from '@velacore/pages/POSPage.tsx';
 import { OrdersPage } from '@velacore/pages/OrdersPage.tsx';
 import { OrderDetailPage } from '@velacore/pages/OrderDetailPage.tsx';
@@ -18,13 +18,7 @@ import { BranchInvoiceSettingsPage } from '@velacore/pages/BranchInvoiceSettings
 import { ChangePasswordPage } from '@velacore/pages/ChangePasswordPage.tsx';
 
 function useNav() {
-  const router = useRouter();
-  return useCallback(
-    (nextPath: string) => {
-      router.push(nextPath.startsWith('/') ? nextPath : `/${nextPath}`);
-    },
-    [router]
-  );
+  return useShellNavigate();
 }
 
 export function POSView({ initialQuery = '' }: { initialQuery?: string }) {

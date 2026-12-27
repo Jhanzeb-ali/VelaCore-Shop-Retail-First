@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  Loader2,
   Lock,
   Search,
   Trash2,
@@ -17,6 +18,7 @@ import { useShopScope } from '../context/ShopScopeContext.tsx';
 import { useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
 import { OwnerShopTabs, ShopBadge } from '../components/ShopBadge.tsx';
 import { TableRowsSkeleton } from '../components/Loaders.tsx';
+import { formatQty, parseQuantityStrict } from '../shared/catalog.ts';
 
 interface ExpiryBatchRow {
   id: number;
@@ -90,6 +92,7 @@ export const ExpiryManagementPage: React.FC<{ onNavigate: (path: string) => void
   const [page, setPage] = useState(1);
 
   const [loading, setLoading] = useState(true);
+  const [exportingCsv, setExportingCsv] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
@@ -148,9 +151,19 @@ export const ExpiryManagementPage: React.FC<{ onNavigate: (path: string) => void
   const handleActionSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!actionModal || submitting) return;
-    const parsedQty = Number(qty);
-    if (!Number.isInteger(parsedQty) || parsedQty <= 0 || parsedQty > actionModal.batch.remainingQuantity) {
-      setError(`Quantity must be between 1 and ${actionModal.batch.remainingQuantity}.`);
+    let parsedQty: number;
+    try {
+      parsedQty = parseQuantityStrict(qty, {
+        allowZero: false,
+        max: actionModal.batch.remainingQuantity,
+        label: 'Quantity',
+      });
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : `Quantity must be between 0.001 and ${formatQty(actionModal.batch.remainingQuantity)}.`
+      );
       return;
     }
     if (!reason.trim()) {
@@ -175,7 +188,7 @@ export const ExpiryManagementPage: React.FC<{ onNavigate: (path: string) => void
             idempotencyKey: makeIdempotencyKey(`exp_q_${batch.id}`),
           }),
         });
-        setSuccessMsg(`Quarantined ${parsedQty} unit(s) of ${batch.batchNumber}.`);
+        setSuccessMsg(`Quarantined ${formatQty(parsedQty)} unit(s) of ${batch.batchNumber}.`);
       } else {
         await apiFetch(`/api/inventory/batches/${batch.id}/write-off`, {
           method: 'POST',
@@ -187,7 +200,7 @@ export const ExpiryManagementPage: React.FC<{ onNavigate: (path: string) => void
             idempotencyKey: makeIdempotencyKey(`exp_wo_${batch.id}`),
           }),
         });
-        setSuccessMsg(`Wrote off ${parsedQty} unit(s) from ${batch.batchNumber}.`);
+        setSuccessMsg(`Wrote off ${formatQty(parsedQty)} unit(s) from ${batch.batchNumber}.`);
       }
       setActionModal(null);
       await loadExpiry();
@@ -224,11 +237,23 @@ export const ExpiryManagementPage: React.FC<{ onNavigate: (path: string) => void
           {isOwner && (
             <button
               type="button"
-              onClick={() => apiDownload('/api/exports/inventory_expiry', 'velacore-expiry-monitor.csv')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              disabled={exportingCsv}
+              onClick={async () => {
+                setExportingCsv(true);
+                try {
+                  await apiDownload('/api/exports/inventory_expiry', 'velacore-expiry-monitor.csv');
+                } finally {
+                  setExportingCsv(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
             >
-              <Download className="h-3.5 w-3.5" />
-              Export CSV
+              {exportingCsv ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              {exportingCsv ? 'Exporting...' : 'Export CSV'}
             </button>
           )}
         </div>
@@ -244,8 +269,8 @@ export const ExpiryManagementPage: React.FC<{ onNavigate: (path: string) => void
               value: `${s.expiredBatches} batch(es)`,
               sub:
                 isOwner && s.expiredCostPaisa !== undefined
-                  ? `${s.expiredUnits} units · ${formatPKR(s.expiredCostPaisa)}`
-                  : `${s.expiredUnits} units`,
+                  ? `${formatQty(s.expiredUnits)} units · ${formatPKR(s.expiredCostPaisa)}`
+                  : `${formatQty(s.expiredUnits)} units`,
               tone: s.expiredBatches > 0 ? 'text-rose-700' : 'text-slate-900',
             },
             {
@@ -254,8 +279,8 @@ export const ExpiryManagementPage: React.FC<{ onNavigate: (path: string) => void
               value: `${s.within7DaysBatches} batch(es)`,
               sub:
                 isOwner && s.within7DaysCostPaisa !== undefined
-                  ? `${s.within7DaysUnits} units · ${formatPKR(s.within7DaysCostPaisa)}`
-                  : `${s.within7DaysUnits} units`,
+                  ? `${formatQty(s.within7DaysUnits)} units · ${formatPKR(s.within7DaysCostPaisa)}`
+                  : `${formatQty(s.within7DaysUnits)} units`,
               tone: s.within7DaysBatches > 0 ? 'text-rose-700' : 'text-slate-900',
             },
             {
@@ -264,22 +289,22 @@ export const ExpiryManagementPage: React.FC<{ onNavigate: (path: string) => void
               value: `${s.within30DaysBatches} batch(es)`,
               sub:
                 isOwner && s.within30DaysCostPaisa !== undefined
-                  ? `${s.within30DaysUnits} units · ${formatPKR(s.within30DaysCostPaisa)}`
-                  : `${s.within30DaysUnits} units`,
+                  ? `${formatQty(s.within30DaysUnits)} units · ${formatPKR(s.within30DaysCostPaisa)}`
+                  : `${formatQty(s.within30DaysUnits)} units`,
               tone: s.within30DaysBatches > 0 ? 'text-amber-700' : 'text-slate-900',
             },
             {
               key: '60' as const,
               label: 'Expiring ≤ 60 Days',
               value: `${s.within60DaysBatches} batch(es)`,
-              sub: `${s.within60DaysUnits} units`,
+              sub: `${formatQty(s.within60DaysUnits)} units`,
               tone: 'text-slate-900',
             },
             {
               key: '90' as const,
               label: 'Expiring ≤ 90 Days',
               value: `${s.within90DaysBatches} batch(es)`,
-              sub: `${s.within90DaysUnits} units`,
+              sub: `${formatQty(s.within90DaysUnits)} units`,
               tone: 'text-slate-900',
             },
             {
@@ -494,7 +519,7 @@ export const ExpiryManagementPage: React.FC<{ onNavigate: (path: string) => void
                       </span>
                     </td>
                     <td className="px-4 py-3 text-right font-mono font-semibold tabular-nums">
-                      {b.remainingQuantity} <span className="text-xs text-slate-400">{b.unit}</span>
+                      {formatQty(b.remainingQuantity)} <span className="text-xs text-slate-400">{b.unit}</span>
                     </td>
                     {isOwner && (
                       <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-slate-900">
@@ -509,7 +534,7 @@ export const ExpiryManagementPage: React.FC<{ onNavigate: (path: string) => void
                               type="button"
                               onClick={() => {
                                 setActionModal({ mode: 'quarantine', batch: b });
-                                setQty(String(b.remainingQuantity));
+                                setQty(formatQty(b.remainingQuantity));
                                 setReason('Expiry proximity review hold');
                               }}
                               className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800 hover:bg-amber-100"
@@ -522,7 +547,7 @@ export const ExpiryManagementPage: React.FC<{ onNavigate: (path: string) => void
                             type="button"
                             onClick={() => {
                               setActionModal({ mode: 'write_off', batch: b });
-                              setQty(String(b.remainingQuantity));
+                              setQty(formatQty(b.remainingQuantity));
                               setReason(
                                 b.effectiveStatus === 'expired'
                                   ? 'Expired batch removed from shelf'
@@ -591,13 +616,14 @@ export const ExpiryManagementPage: React.FC<{ onNavigate: (path: string) => void
             </div>
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
-                Quantity (Max {actionModal.batch.remainingQuantity})
+                Quantity (Max {formatQty(actionModal.batch.remainingQuantity)})
               </label>
               <input
                 type="number"
                 required
-                min={1}
+                min={0.001}
                 max={actionModal.batch.remainingQuantity}
+                step="any"
                 value={qty}
                 onChange={(e) => setQty(e.target.value)}
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"

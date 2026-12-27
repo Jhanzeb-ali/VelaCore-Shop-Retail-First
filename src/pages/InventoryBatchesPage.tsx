@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Download,
   Eye,
+  Loader2,
   Lock,
   Search,
   Trash2,
@@ -19,6 +20,7 @@ import { useShopScope } from '../context/ShopScopeContext.tsx';
 import { useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
 import { OwnerShopTabs, ShopBadge } from '../components/ShopBadge.tsx';
 import { InlineLoader, TableRowsSkeleton } from '../components/Loaders.tsx';
+import { compareQty, formatQty, parseQuantityStrict } from '../shared/catalog.ts';
 
 interface BatchRow {
   id: number;
@@ -128,6 +130,7 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
   const [page, setPage] = useState(1);
 
   const [loading, setLoading] = useState(true);
+  const [exportingCsv, setExportingCsv] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
@@ -214,7 +217,7 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
     setError(null);
     setSuccessMsg(null);
     setActionModal({ mode, batch });
-    setActionQty(String(Math.max(1, batch.remainingQuantity)));
+    setActionQty(compareQty(batch.remainingQuantity, 0) > 0 ? formatQty(batch.remainingQuantity) : '1');
     setWriteOffType(batch.effectiveStatus === 'expired' ? 'expired' : 'damaged');
     setActionReason('');
     setActionNotes('');
@@ -223,9 +226,19 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
   const handleSubmitAction = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!actionModal || submittingAction) return;
-    const qty = Number(actionQty);
-    if (!Number.isInteger(qty) || qty <= 0 || qty > actionModal.batch.remainingQuantity) {
-      setError(`Quantity must be between 1 and ${actionModal.batch.remainingQuantity}.`);
+    let qty: number;
+    try {
+      qty = parseQuantityStrict(actionQty, {
+        allowZero: false,
+        max: actionModal.batch.remainingQuantity,
+        label: 'Quantity',
+      });
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : `Quantity must be between 0.001 and ${formatQty(actionModal.batch.remainingQuantity)}.`
+      );
       return;
     }
     if (!actionReason.trim()) {
@@ -262,10 +275,10 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
       setActionModal(null);
       setSuccessMsg(
         mode === 'quarantine'
-          ? `Quarantined ${qty} unit(s) of batch ${batch.batchNumber}.`
+          ? `Quarantined ${formatQty(qty)} unit(s) of batch ${batch.batchNumber}.`
           : mode === 'release'
-          ? `Released ${qty} unit(s) of batch ${batch.batchNumber} back to saleable stock.`
-          : `Wrote off ${qty} unit(s) from batch ${batch.batchNumber} as ${writeOffType}.`
+          ? `Released ${formatQty(qty)} unit(s) of batch ${batch.batchNumber} back to saleable stock.`
+          : `Wrote off ${formatQty(qty)} unit(s) from batch ${batch.batchNumber} as ${writeOffType}.`
       );
       await loadBatches();
     } catch (err: unknown) {
@@ -306,11 +319,23 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
           {isOwner && (
             <button
               type="button"
-              onClick={() => apiDownload('/api/exports/inventory_batches', 'velacore-inventory-batches.csv')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              disabled={exportingCsv}
+              onClick={async () => {
+                setExportingCsv(true);
+                try {
+                  await apiDownload('/api/exports/inventory_batches', 'velacore-inventory-batches.csv');
+                } finally {
+                  setExportingCsv(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
             >
-              <Download className="h-3.5 w-3.5" />
-              Export CSV
+              {exportingCsv ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              {exportingCsv ? 'Exporting...' : 'Export CSV'}
             </button>
           )}
         </div>
@@ -519,8 +544,8 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
                         <StatusBadge status={b.effectiveStatus} days={b.daysUntilExpiry} />
                       </td>
                       <td className="px-4 py-3 text-right font-mono tabular-nums">
-                        <span className="font-semibold text-slate-900">{b.remainingQuantity}</span>
-                        <span className="text-slate-400"> / {b.initialQuantity}</span>
+                        <span className="font-semibold text-slate-900">{formatQty(b.remainingQuantity)}</span>
+                        <span className="text-slate-400"> / {formatQty(b.initialQuantity)}</span>
                         <span className="text-xs text-slate-500 ml-1">{b.unit}</span>
                       </td>
                       {isOwner && (
@@ -655,7 +680,7 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
                     <div>
                       <div className="text-slate-500">Remaining / Initial</div>
                       <div className="mt-1 font-mono font-semibold text-slate-900">
-                        {detailBatch.remainingQuantity} / {detailBatch.initialQuantity} {detailBatch.unit}
+                        {formatQty(detailBatch.remainingQuantity)} / {formatQty(detailBatch.initialQuantity)} {detailBatch.unit}
                       </div>
                     </div>
                     <div>
@@ -683,7 +708,7 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
                   )}
                   {detailBatch.writtenOffReason && (
                     <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-900">
-                      <strong>Write-Off ({detailBatch.writtenOffQty} units · {detailBatch.writtenOffType}):</strong>{' '}
+                      <strong>Write-Off ({formatQty(detailBatch.writtenOffQty)} units · {detailBatch.writtenOffType}):</strong>{' '}
                       {detailBatch.writtenOffReason}
                     </div>
                   )}
@@ -718,10 +743,10 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
                                     : 'text-slate-600'
                                 }
                               >
-                                {m.quantityChange > 0 ? `+${m.quantityChange}` : m.quantityChange}
+                                {m.quantityChange > 0 ? `+${formatQty(m.quantityChange)}` : formatQty(m.quantityChange)}
                               </span>
                               <div className="text-[11px] text-slate-400">
-                                {m.previousQty} → {m.newQty}
+                                {formatQty(m.previousQty)} → {formatQty(m.newQty)}
                               </div>
                             </div>
                           </div>
@@ -765,7 +790,7 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
             <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs space-y-1">
               <div className="font-semibold text-slate-900">{actionModal.batch.productName}</div>
               <div className="font-mono text-slate-600">
-                Batch: {actionModal.batch.batchNumber} · Available: {actionModal.batch.remainingQuantity}{' '}
+                Batch: {actionModal.batch.batchNumber} · Available: {formatQty(actionModal.batch.remainingQuantity)}{' '}
                 {actionModal.batch.unit}
               </div>
             </div>
@@ -778,9 +803,9 @@ export const InventoryBatchesPage: React.FC<{ onNavigate: (path: string) => void
                 <input
                   type="number"
                   required
-                  min={1}
+                  min={0.001}
                   max={actionModal.batch.remainingQuantity}
-                  step="1"
+                  step="any"
                   value={actionQty}
                   onChange={(e) => setActionQty(e.target.value)}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"

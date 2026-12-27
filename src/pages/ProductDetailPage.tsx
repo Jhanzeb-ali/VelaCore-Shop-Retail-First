@@ -18,8 +18,12 @@ import { apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import {
   PRODUCT_UNIT_GROUPS,
+  calcAmountPaisaForQty,
+  compareQty,
   formatProductUnitLabel,
+  formatQty,
   parsePkrToPaisaStrict,
+  parseQuantityStrict,
 } from '../shared/catalog.ts';
 import { DetailPageSkeleton } from '../components/Loaders.tsx';
 import {
@@ -362,6 +366,27 @@ export const ProductDetailPage: React.FC<{
       }
     }
 
+    let parsedMinStock: number;
+    let parsedTargetStock: number;
+    try {
+      parsedMinStock = parseQuantityStrict(minStockLevel.trim() === '' ? '0' : minStockLevel, {
+        allowZero: true,
+        max: 1_000_000,
+        label: 'Minimum stock threshold',
+      });
+      parsedTargetStock = parseQuantityStrict(
+        targetStockLevel.trim() === '' ? '0' : targetStockLevel,
+        {
+          allowZero: true,
+          max: 1_000_000,
+          label: 'Target stock level',
+        }
+      );
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Invalid stock threshold quantity');
+      return;
+    }
+
     setSaving(true);
     try {
       const payload = isOwner
@@ -375,8 +400,8 @@ export const ProductDetailPage: React.FC<{
             description: description.trim() || null,
             purchasePricePkr: purchasePricePkr.trim() || '0',
             sellingPricePkr: sellingPricePkr.trim() || '0',
-            minStockLevel: parseInt(minStockLevel || '0', 10),
-            targetStockLevel: parseInt(targetStockLevel || '0', 10),
+            minStockLevel: parsedMinStock,
+            targetStockLevel: parsedTargetStock,
             batchTrackingEnabled,
             expiryTrackingEnabled,
             defaultExpiryAlertDays: Math.min(365, Math.max(1, parseInt(defaultExpiryAlertDays || '30', 10) || 30)),
@@ -393,8 +418,8 @@ export const ProductDetailPage: React.FC<{
             brand: brand.trim() || null,
             unit,
             description: description.trim() || null,
-            minStockLevel: Math.max(0, parseInt(minStockLevel || '0', 10) || 0),
-            targetStockLevel: Math.max(0, parseInt(targetStockLevel || '0', 10) || 0),
+            minStockLevel: parsedMinStock,
+            targetStockLevel: parsedTargetStock,
             defaultExpiryAlertDays: Math.min(365, Math.max(1, parseInt(defaultExpiryAlertDays || '30', 10) || 30)),
             imageUrl: imageUrl || null,
             imageStorageKey: imageStorageKey || null,
@@ -577,8 +602,8 @@ export const ProductDetailPage: React.FC<{
                   <div>
                     <div className="text-slate-500">Saleable Stock</div>
                     <div className="font-mono font-semibold text-slate-900">
-                      {(p.saleableQty ?? p.currentQty) > 0
-                        ? `${p.saleableQty ?? p.currentQty} ${p.unit}`
+                      {compareQty(p.saleableQty ?? p.currentQty, 0) > 0
+                        ? `${formatQty(p.saleableQty ?? p.currentQty)} ${p.unit}`
                         : <span className="text-rose-700 font-bold">SOLD OUT</span>}
                     </div>
                   </div>
@@ -682,7 +707,7 @@ export const ProductDetailPage: React.FC<{
               <input
                 type="number"
                 min={0}
-                step="1"
+                step="any"
                 value={minStockLevel}
                 onChange={(e) => setMinStockLevel(e.target.value)}
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
@@ -696,7 +721,7 @@ export const ProductDetailPage: React.FC<{
               <input
                 type="number"
                 min={0}
-                step="1"
+                step="any"
                 value={targetStockLevel}
                 onChange={(e) => setTargetStockLevel(e.target.value)}
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
@@ -819,7 +844,9 @@ export const ProductDetailPage: React.FC<{
           onClose={() => setAddStockTarget(null)}
           onAdded={async ({ addedQty, newQty, productName }) => {
             setAddStockTarget(null);
-            setSavedMsg(`Added +${addedQty} stock to "${productName}" (new total: ${newQty}). Owner notified.`);
+            setSavedMsg(
+              `Added +${formatQty(addedQty)} stock to "${productName}" (new total: ${formatQty(newQty)}). Owner notified.`
+            );
             await loadProduct();
           }}
         />
@@ -904,7 +931,7 @@ export const ProductDetailPage: React.FC<{
         onClose={() => setAddStockTarget(null)}
         onAdded={async ({ addedQty, newQty, productName }) => {
           setAddStockTarget(null);
-          setSavedMsg(`Added +${addedQty} stock to "${productName}" (new total: ${newQty}).`);
+          setSavedMsg(`Added +${formatQty(addedQty)} stock to "${productName}" (new total: ${formatQty(newQty)}).`);
           await loadProduct();
         }}
       />
@@ -914,14 +941,14 @@ export const ProductDetailPage: React.FC<{
         <div className="rounded-xl border border-slate-200 bg-white p-3.5">
           <div className="text-xs text-slate-500">Saleable / On Hand</div>
           <div className="mt-1 font-mono text-base font-semibold text-slate-900">
-            {p.saleableQty ?? p.currentQty}{' '}
+            {formatQty(p.saleableQty ?? p.currentQty)}{' '}
             <span className="text-xs font-normal text-slate-500">
-              / {p.onHandQty ?? p.currentQty} {p.unit}
+              / {formatQty(p.onHandQty ?? p.currentQty)} {p.unit}
             </span>
           </div>
           {((p.expiredOnHandQty || 0) > 0 || (p.quarantinedQty || 0) > 0) && (
             <div className="text-[11px] font-mono text-rose-700 mt-0.5">
-              Exp: {p.expiredOnHandQty || 0} · Quar: {p.quarantinedQty || 0}
+              Exp: {formatQty(p.expiredOnHandQty || 0)} · Quar: {formatQty(p.quarantinedQty || 0)}
             </div>
           )}
         </div>
@@ -936,7 +963,7 @@ export const ProductDetailPage: React.FC<{
           <div className="mt-1 font-mono text-base font-semibold text-blue-700">
             {formatPKR(
               p.inventoryValuationPaisa ??
-                p.currentQty * (p.weightedAverageCostPaisa ?? p.purchasePricePaisa ?? 0)
+                calcAmountPaisaForQty(p.weightedAverageCostPaisa ?? p.purchasePricePaisa ?? 0, p.currentQty)
             )}
           </div>
         </div>
@@ -952,9 +979,9 @@ export const ProductDetailPage: React.FC<{
         <div className="rounded-xl border border-slate-200 bg-white p-3.5">
           <div className="text-xs text-slate-500">Catalog &amp; Stock Status</div>
           <div className="mt-1 text-sm font-semibold">
-            {(p.saleableQty ?? p.currentQty) <= 0 ? (
+            {compareQty(p.saleableQty ?? p.currentQty, 0) <= 0 ? (
               <span className="text-rose-700 font-bold">SOLD OUT</span>
-            ) : (p.saleableQty ?? p.currentQty) <= p.minStockLevel ? (
+            ) : compareQty(p.saleableQty ?? p.currentQty, p.minStockLevel) <= 0 ? (
               <span className="text-amber-700">Low Stock</span>
             ) : (
               <span className="text-emerald-700">In Stock</span>
@@ -1107,7 +1134,7 @@ export const ProductDetailPage: React.FC<{
             <input
               type="number"
               min={0}
-              step="1"
+              step="any"
               value={minStockLevel}
               onChange={(e) => setMinStockLevel(e.target.value)}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
@@ -1121,7 +1148,7 @@ export const ProductDetailPage: React.FC<{
             <input
               type="number"
               min={0}
-              step="1"
+              step="any"
               value={targetStockLevel}
               onChange={(e) => setTargetStockLevel(e.target.value)}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
@@ -1311,8 +1338,8 @@ export const ProductDetailPage: React.FC<{
                       )}
                     </td>
                     <td className="px-4 py-2.5 text-right font-mono tabular-nums">
-                      <span className="font-semibold text-slate-900">{b.remainingQuantity}</span>
-                      <span className="text-slate-400"> / {b.initialQuantity}</span>
+                      <span className="font-semibold text-slate-900">{formatQty(b.remainingQuantity)}</span>
+                      <span className="text-slate-400"> / {formatQty(b.initialQuantity)}</span>
                     </td>
                     <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-700">
                       {formatPKR(b.unitCostSnapshotPaisa)}
@@ -1409,10 +1436,12 @@ export const ProductDetailPage: React.FC<{
                           : 'text-slate-600'
                       }`}
                     >
-                      {m.quantityChange > 0 ? `+${m.quantityChange}` : m.quantityChange}
+                      {m.quantityChange > 0
+                        ? `+${formatQty(m.quantityChange)}`
+                        : formatQty(m.quantityChange)}
                     </div>
                     <div className="text-[11px] text-slate-400">
-                      {m.previousQty} → {m.newQty}
+                      {formatQty(m.previousQty)} → {formatQty(m.newQty)}
                     </div>
                   </div>
                 </div>

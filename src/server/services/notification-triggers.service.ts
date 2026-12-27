@@ -7,6 +7,7 @@ import {
   evaluateProductStockNotifications,
   notifyOwners,
 } from './notification.service.ts';
+import { formatQty } from '../../shared/catalog.ts';
 
 export interface ShopkeeperProductDiff {
   field: string;
@@ -140,7 +141,7 @@ export async function triggerInventoryAdjustmentNotificationSafe(params: {
         title: `${branchPrefix}${isShopkeeperAction ? 'Shopkeeper ' : 'Large '}Stock ${directionLabel}: ${params.productName}`,
         message: `${params.movementType.replace(/_/g, ' ')}${actorLabel} on ${params.productName} (${params.sku})${batchPart}: ${
           params.quantityChange > 0 ? '+' : ''
-        }${params.quantityChange} unit(s), cost impact ${formatPkrCompact(params.totalCostPaisa)}. Reason: ${params.reason}`,
+        }${formatQty(params.quantityChange)} unit(s), cost impact ${formatPkrCompact(params.totalCostPaisa)}. Reason: ${params.reason}`,
         notificationType: 'inventory',
         severity,
         relatedEntityType: 'inventory_movement',
@@ -457,7 +458,9 @@ export async function triggerStockCountCompletedNotificationSafe(params: {
       await notifyOwners(() => ({
         shopId: shopInfo.shopId,
         title: `${branchPrefix}Stock Count Discrepancy Recorded: ${params.countNumber}`,
-        message: `Stock count ${params.countNumber} applied ${params.adjustmentsApplied} variance adjustment(s) totaling ${params.totalAbsVarianceUnits} unit(s) (cost impact: ${formatPkrCompact(
+        message: `Stock count ${params.countNumber} applied ${params.adjustmentsApplied} variance adjustment(s) totaling ${formatQty(
+          params.totalAbsVarianceUnits
+        )} unit(s) (cost impact: ${formatPkrCompact(
           params.totalLossCostPaisa
         )}).`,
         notificationType: 'inventory',

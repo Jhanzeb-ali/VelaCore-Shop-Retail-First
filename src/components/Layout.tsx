@@ -20,6 +20,7 @@ import {
   Landmark,
   Layers,
   LayoutDashboard,
+  Loader2,
   LogOut,
   Menu,
   Package,
@@ -45,7 +46,7 @@ import {
 import { useAuth, type AuthUser, type ShopSettings } from '../context/AuthContext.tsx';
 import { useShopScope } from '../context/ShopScopeContext.tsx';
 import { useOnlineStatus, usePWAInstall } from '../lib/usePWAInstall.ts';
-import { RouteProgressBar } from './Loaders.tsx';
+import { InlineLoader, RouteProgressBar } from './Loaders.tsx';
 import { NotificationBell } from './NotificationBell.tsx';
 
 interface NavItem {
@@ -381,6 +382,8 @@ interface SidebarPanelProps {
   settings: ShopSettings | null;
   activeBranchLabel: string;
   currentPath: string;
+  pendingPath?: string | null;
+  isNavigating?: boolean;
   navGroups: Array<{ section: string; items: NavItem[] }>;
   onNavigate: (path: string) => void;
   onPrefetch?: (path: string) => void;
@@ -395,6 +398,8 @@ const SidebarPanel: React.FC<SidebarPanelProps> = memo(
     settings,
     activeBranchLabel,
     currentPath,
+    pendingPath = null,
+    isNavigating = false,
     navGroups,
     onNavigate,
     onPrefetch,
@@ -484,6 +489,7 @@ const SidebarPanel: React.FC<SidebarPanelProps> = memo(
               <div className="space-y-0.5">
                 {group.items.map((item) => {
                   const active = isItemActive(item);
+                  const isPendingItem = Boolean(isNavigating && pendingPath === item.path);
                   const Icon = item.icon;
                   return (
                     <button
@@ -493,18 +499,23 @@ const SidebarPanel: React.FC<SidebarPanelProps> = memo(
                       onMouseEnter={() => onPrefetch?.(item.path)}
                       onFocus={() => onPrefetch?.(item.path)}
                       onClick={() => onNavigate(item.path)}
-                      className={`w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors whitespace-nowrap ${
+                      className={`w-full flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-sm font-medium transition-colors whitespace-nowrap ${
                         active
                           ? 'bg-blue-50 text-blue-700'
                           : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                       }`}
                     >
-                      <Icon
-                        className={`h-4 w-4 shrink-0 ${
-                          active ? 'text-blue-700' : 'text-slate-400'
-                        }`}
-                      />
-                      <span className="truncate">{item.label}</span>
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <Icon
+                          className={`h-4 w-4 shrink-0 ${
+                            active ? 'text-blue-700' : 'text-slate-400'
+                          }`}
+                        />
+                        <span className="truncate">{item.label}</span>
+                      </span>
+                      {isPendingItem && (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-700 shrink-0" />
+                      )}
                     </button>
                   );
                 })}
@@ -561,6 +572,7 @@ interface LayoutProps {
   onNavigate: (path: string) => void;
   onPrefetch?: (path: string) => void;
   isNavigating?: boolean;
+  pendingPath?: string | null;
   pageTitle: string;
   fallbackUser?: AuthUser | null;
   children: React.ReactNode;
@@ -571,6 +583,7 @@ export const AppLayout: React.FC<LayoutProps> = ({
   onNavigate,
   onPrefetch,
   isNavigating = false,
+  pendingPath = null,
   pageTitle,
   fallbackUser = null,
   children,
@@ -649,6 +662,8 @@ export const AppLayout: React.FC<LayoutProps> = ({
           settings={settings}
           activeBranchLabel={activeBranchLabel}
           currentPath={currentPath}
+          pendingPath={pendingPath}
+          isNavigating={isNavigating}
           navGroups={navGroups}
           onNavigate={handleNavClick}
           onPrefetch={onPrefetch}
@@ -675,6 +690,8 @@ export const AppLayout: React.FC<LayoutProps> = ({
               settings={settings}
               activeBranchLabel={activeBranchLabel}
               currentPath={currentPath}
+              pendingPath={pendingPath}
+              isNavigating={isNavigating}
               navGroups={navGroups}
               onNavigate={handleNavClick}
               onPrefetch={onPrefetch}
@@ -701,6 +718,11 @@ export const AppLayout: React.FC<LayoutProps> = ({
             <h1 className="font-display text-base sm:text-lg font-semibold text-slate-900 truncate">
               {pageTitle}
             </h1>
+            {isNavigating && (
+              <span className="inline-flex items-center gap-1.5 rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-medium text-blue-700 shrink-0">
+                <InlineLoader label="Loading..." size="sm" className="text-blue-700" />
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
@@ -762,8 +784,12 @@ export const AppLayout: React.FC<LayoutProps> = ({
               onMouseEnter={() => onPrefetch?.(isOwner ? '/owner/pos' : '/seller/pos')}
               className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-2.5 sm:px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0"
             >
-              <ShoppingCart className="h-3.5 w-3.5" />
-              <span>New Sale</span>
+              {isNavigating && pendingPath?.endsWith('/pos') ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <ShoppingCart className="h-3.5 w-3.5" />
+              )}
+              <span>{isNavigating && pendingPath?.endsWith('/pos') ? 'Opening...' : 'New Sale'}</span>
             </button>
           </div>
         </header>

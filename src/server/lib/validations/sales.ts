@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { parsePkrToPaisaStrict } from '../../../shared/catalog.ts';
+import { positiveQuantitySchema } from './quantity.ts';
 import {
   formatCustomerCnic,
   isValidCustomerCnic,
@@ -197,10 +198,7 @@ export const posCatalogQuerySchema = z.object({
 
 export const checkoutItemSchema = z.object({
   productId: z.number().int().positive('Valid product ID is required'),
-  quantity: z
-    .number()
-    .int('Quantity must be a whole number')
-    .positive('Quantity must be at least 1'),
+  quantity: positiveQuantitySchema('Quantity'),
   lineDiscountPkr: pkrAmountSchema.default(0),
   overrideSellingPricePkr: pkrAmountSchema.optional(),
   batchId: z.number().int().positive().optional().nullable(),

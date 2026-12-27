@@ -1,4 +1,5 @@
 import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFImage, type PDFPage } from 'pdf-lib';
+import { formatQty } from '../../shared/catalog.ts';
 import { loadAssetBufferForPdf } from './image.service.ts';
 import type { getInvoiceDetail, getPaymentReceiptDetail } from './invoice.service.ts';
 
@@ -296,7 +297,7 @@ export async function generateInvoicePdfBuffer(
         y -= smallSize + 2.5;
       }
 
-      const qtyRate = `${item.quantity} x ${formatPkrAscii(item.unitSellingPricePaisa)}`;
+      const qtyRate = `${formatQty(item.quantity)} x ${formatPkrAscii(item.unitSellingPricePaisa)}`;
       page.drawText(sanitizeWinAnsi(qtyRate), {
         x: margin,
         y: y - smallSize,
@@ -535,7 +536,7 @@ export async function generateInvoicePdfBuffer(
         });
       }
 
-      drawRightText(String(item.quantity), colQtyRight, y - 9, 9, fontMono, dark);
+      drawRightText(formatQty(item.quantity), colQtyRight, y - 9, 9, fontMono, dark);
       drawRightText(formatPkrAscii(item.unitSellingPricePaisa), colRateRight, y - 9, 9, fontMono, dark);
       drawRightText(
         item.allocatedDiscountPaisa > 0 ? `-${formatPkrAscii(item.allocatedDiscountPaisa)}` : '-',

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Download, FileText, Info } from 'lucide-react';
+import { Download, FileText, Info, Loader2 } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatPKR } from '../lib/format.ts';
 import { DatePresetSelector, type AnalyticsPreset } from '../components/AnalyticsControls.tsx';
@@ -51,6 +51,7 @@ export const ProfitLossStatementPage: React.FC = () => {
   const [customEnd, setCustomEnd] = useState('');
   const [data, setData] = useState<ProfitLossResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [downloading, setDownloading] = useState<'csv' | 'pdf' | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const buildQuery = useCallback(() => {
@@ -98,23 +99,43 @@ export const ProfitLossStatementPage: React.FC = () => {
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() =>
-              void apiDownload(`/api/accounting/export/profit_loss?${buildQuery()}`, `velacore-pnl-${preset}.csv`)
-            }
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            disabled={downloading !== null}
+            onClick={async () => {
+              setDownloading('csv');
+              try {
+                await apiDownload(`/api/accounting/export/profit_loss?${buildQuery()}`, `velacore-pnl-${preset}.csv`);
+              } finally {
+                setDownloading(null);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
           >
-            <Download className="h-3.5 w-3.5" />
-            Export CSV
+            {downloading === 'csv' ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Download className="h-3.5 w-3.5" />
+            )}
+            {downloading === 'csv' ? 'Exporting...' : 'Export CSV'}
           </button>
           <button
             type="button"
-            onClick={() =>
-              void apiDownload(`/api/accounting/reports/profit_loss/pdf?${buildQuery()}`, `velacore-pnl-${preset}.pdf`)
-            }
-            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
+            disabled={downloading !== null}
+            onClick={async () => {
+              setDownloading('pdf');
+              try {
+                await apiDownload(`/api/accounting/reports/profit_loss/pdf?${buildQuery()}`, `velacore-pnl-${preset}.pdf`);
+              } finally {
+                setDownloading(null);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-60"
           >
-            <FileText className="h-3.5 w-3.5" />
-            Download A4 PDF
+            {downloading === 'pdf' ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <FileText className="h-3.5 w-3.5" />
+            )}
+            {downloading === 'pdf' ? 'Generating PDF...' : 'Download A4 PDF'}
           </button>
         </div>
       </div>
@@ -299,6 +320,7 @@ export const CashFlowStatementPage: React.FC = () => {
   const [customEnd, setCustomEnd] = useState('');
   const [data, setData] = useState<CashFlowResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [downloading, setDownloading] = useState<'csv' | 'pdf' | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const buildQuery = useCallback(() => {
@@ -346,23 +368,43 @@ export const CashFlowStatementPage: React.FC = () => {
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() =>
-              void apiDownload(`/api/accounting/export/cash_flow?${buildQuery()}`, `velacore-cashflow-${preset}.csv`)
-            }
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            disabled={downloading !== null}
+            onClick={async () => {
+              setDownloading('csv');
+              try {
+                await apiDownload(`/api/accounting/export/cash_flow?${buildQuery()}`, `velacore-cashflow-${preset}.csv`);
+              } finally {
+                setDownloading(null);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
           >
-            <Download className="h-3.5 w-3.5" />
-            Export CSV
+            {downloading === 'csv' ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Download className="h-3.5 w-3.5" />
+            )}
+            {downloading === 'csv' ? 'Exporting...' : 'Export CSV'}
           </button>
           <button
             type="button"
-            onClick={() =>
-              void apiDownload(`/api/accounting/reports/cash_flow/pdf?${buildQuery()}`, `velacore-cashflow-${preset}.pdf`)
-            }
-            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
+            disabled={downloading !== null}
+            onClick={async () => {
+              setDownloading('pdf');
+              try {
+                await apiDownload(`/api/accounting/reports/cash_flow/pdf?${buildQuery()}`, `velacore-cashflow-${preset}.pdf`);
+              } finally {
+                setDownloading(null);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-60"
           >
-            <FileText className="h-3.5 w-3.5" />
-            Download A4 PDF
+            {downloading === 'pdf' ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <FileText className="h-3.5 w-3.5" />
+            )}
+            {downloading === 'pdf' ? 'Generating PDF...' : 'Download A4 PDF'}
           </button>
         </div>
       </div>

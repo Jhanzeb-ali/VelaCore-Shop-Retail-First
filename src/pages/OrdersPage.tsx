@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ChevronLeft, ChevronRight, Download, Search } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Download, Loader2, Search } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import type { UdharChargeCalculation } from '../shared/udhar.ts';
@@ -66,6 +66,7 @@ export const OrdersPage: React.FC<{
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [loading, setLoading] = useState(true);
+  const [exportingCsv, setExportingCsv] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const loadOrders = async (targetPage = page) => {
@@ -194,11 +195,30 @@ export const OrdersPage: React.FC<{
           {isOwner && (
             <button
               type="button"
-              onClick={() => apiDownload('/api/exports/orders', 'velacore-orders.csv')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              disabled={exportingCsv}
+              onClick={async () => {
+                setExportingCsv(true);
+                try {
+                  await apiDownload('/api/exports/orders', 'velacore-orders.csv');
+                } catch (err: unknown) {
+                  setError(err instanceof Error ? err.message : 'Failed to export orders CSV');
+                } finally {
+                  setExportingCsv(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
             >
-              <Download className="h-3.5 w-3.5" />
-              Export CSV
+              {exportingCsv ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-700" />
+                  Exporting...
+                </>
+              ) : (
+                <>
+                  <Download className="h-3.5 w-3.5" />
+                  Export CSV
+                </>
+              )}
             </button>
           )}
         </div>

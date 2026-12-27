@@ -33,6 +33,7 @@ import {
 import { getCustomerReportsAndInsights } from './customer.service.ts';
 import { listExpenses } from './expense.service.ts';
 import { getSupplierReports } from './supplier.service.ts';
+import { addQty, calcAmountPaisaForQty, normalizeQty, subQty } from '../../shared/catalog.ts';
 
 export interface ReportScopeOptions {
   shopId?: number | null;
@@ -423,7 +424,7 @@ export async function getSalesReportData(
     : new Set(periodReturnsByDate.map((r) => r.orderId)).size;
 
   const netSalesPaisa = grossSalesPaisa - returnsPaisa;
-  const unitsSold = isCancelledQuery ? 0 : filteredItems.reduce((s, i) => s + i.quantity, 0);
+  const unitsSold = isCancelledQuery ? 0 : filteredItems.reduce((s, i) => addQty(s, i.quantity), 0);
   const distinctProductsSold = isCancelledQuery ? 0 : new Set(filteredItems.map((i) => i.productId)).size;
   const averageOrderValuePaisa =
     !isCancelledQuery && filteredOrders.length > 0
@@ -701,11 +702,11 @@ export async function getReturnsReportData(
   const filtered = rawReturns
     .map((r) => {
       const items = itemsByReturn.get(r.id) || [];
-      const qtyTotal = items.reduce((s, i) => s + i.quantity, 0);
-      const restockQty = items.filter((i) => i.disposition === 'restock').reduce((s, i) => s + i.quantity, 0);
-      const damagedQty = items.filter((i) => i.disposition === 'damaged').reduce((s, i) => s + i.quantity, 0);
-      const expiredQty = items.filter((i) => i.disposition === 'expired').reduce((s, i) => s + i.quantity, 0);
-      const costImpactPaisa = items.reduce((s, i) => s + i.quantity * i.unitPurchaseCostPaisa, 0);
+      const qtyTotal = items.reduce((s, i) => addQty(s, i.quantity), 0);
+      const restockQty = items.filter((i) => i.disposition === 'restock').reduce((s, i) => addQty(s, i.quantity), 0);
+      const damagedQty = items.filter((i) => i.disposition === 'damaged').reduce((s, i) => addQty(s, i.quantity), 0);
+      const expiredQty = items.filter((i) => i.disposition === 'expired').reduce((s, i) => addQty(s, i.quantity), 0);
+      const costImpactPaisa = items.reduce((s, i) => s + calcAmountPaisaForQty(i.unitPurchaseCostPaisa, i.quantity), 0);
       return {
         ...r,
         originalSellerName: userMap.get(r.originalSellerId) || 'Staff',
@@ -739,9 +740,9 @@ export async function getReturnsReportData(
     re.count += 1;
     re.amountPaisa += r.totalRefundPaisa;
     reasonMap.set(r.reason, re);
-    dispositionTotals.restock += r.restockQty;
-    dispositionTotals.damaged += r.damagedQty;
-    dispositionTotals.expired += r.expiredQty;
+    dispositionTotals.restock = addQty(dispositionTotals.restock, r.restockQty);
+    dispositionTotals.damaged = addQty(dispositionTotals.damaged, r.damagedQty);
+    dispositionTotals.expired = addQty(dispositionTotals.expired, r.expiredQty);
   }
 
   const totalReturnValuePaisa = filtered.reduce((s, r) => s + r.totalRefundPaisa, 0);
@@ -769,7 +770,7 @@ export async function getReturnsReportData(
     ),
     summary: {
       returnCount: filtered.length,
-      totalUnitsReturned: filtered.reduce((s, r) => s + r.totalUnitsReturned, 0),
+      totalUnitsReturned: filtered.reduce((s, r) => addQty(s, r.totalUnitsReturned), 0),
       totalReturnValuePaisa,
       refundedAgainstReturnsPaisa,
       pendingLiabilityPaisa,
@@ -1018,7 +1019,7 @@ export async function getInventoryStockReportData(
     db
       .select({
         productId: inventoryBatches.productId,
-        qty: sqlCastInt(sql`coalesce(sum(${inventoryBatches.remainingQuantity}), 0)`),
+        qty: sql<number>`ROUND(coalesce(sum(${inventoryBatches.remainingQuantity}), 0), 3)`,
       })
       .from(inventoryBatches)
       .where(
@@ -1063,22 +1064,23 @@ export async function getInventoryStockReportData(
 
   const enrichedItems = active.map((p) => {
     const bd = breakdownMap.get(p.id);
-    const saleableQty = bd?.saleableQty ?? p.currentQty;
-    const expiredQty = bd?.expiredOnHandQty ?? 0;
-    const quarantinedQty = bd?.quarantinedQty ?? 0;
+    const currentQty = normalizeQty(p.currentQty);
+    const saleableQty = bd ? normalizeQty(bd.saleableQty) : currentQty;
+    const expiredQty = normalizeQty(bd?.expiredOnHandQty ?? 0);
+    const quarantinedQty = normalizeQty(bd?.quarantinedQty ?? 0);
     const nearestExpiryDate = bd?.nearestExpiryDate ?? null;
-    const expiringWithin30DaysQty = expiring30Map.get(p.id) ?? 0;
-    const costVal = p.currentQty * p.purchasePricePaisa;
-    const retailVal = p.currentQty * p.sellingPricePaisa;
-    totalUnits += p.currentQty;
-    saleableUnits += saleableQty;
-    expiredUnits += expiredQty;
-    quarantinedUnits += quarantinedQty;
+    const expiringWithin30DaysQty = normalizeQty(expiring30Map.get(p.id) ?? 0);
+    const costVal = calcAmountPaisaForQty(p.purchasePricePaisa, currentQty);
+    const retailVal = calcAmountPaisaForQty(p.sellingPricePaisa, currentQty);
+    totalUnits = addQty(totalUnits, currentQty);
+    saleableUnits = addQty(saleableUnits, saleableQty);
+    expiredUnits = addQty(expiredUnits, expiredQty);
+    quarantinedUnits = addQty(quarantinedUnits, quarantinedQty);
     totalCostValuePaisa += costVal;
     totalRetailValuePaisa += retailVal;
 
     let stockState: 'out_of_stock' | 'low_stock' | 'healthy' = 'healthy';
-    if (p.currentQty <= 0 || saleableQty <= 0) {
+    if (currentQty <= 0 || saleableQty <= 0) {
       outOfStockCount += 1;
       stockState = 'out_of_stock';
     } else if (saleableQty <= p.minStockLevel) {
@@ -1095,13 +1097,14 @@ export async function getInventoryStockReportData(
       retailValuePaisa: 0,
     };
     cv.productCount += 1;
-    cv.totalUnits += p.currentQty;
+    cv.totalUnits = addQty(cv.totalUnits, currentQty);
     cv.costValuePaisa += costVal;
     cv.retailValuePaisa += retailVal;
     categoryValuationMap.set(catName, cv);
 
     return {
       ...p,
+      currentQty,
       saleableQty,
       expiredQty,
       quarantinedQty,
@@ -1226,10 +1229,10 @@ export async function getInventoryMovementsReportData(
 
   for (const m of filtered) {
     if (m.quantityChange >= 0) {
-      unitsIn += m.quantityChange;
+      unitsIn = addQty(unitsIn, m.quantityChange);
       costInPaisa += m.totalCostPaisa;
     } else {
-      unitsOut += Math.abs(m.quantityChange);
+      unitsOut = addQty(unitsOut, Math.abs(m.quantityChange));
       costOutPaisa += m.totalCostPaisa;
     }
     const bt = byTypeMap.get(m.movementType) || {
@@ -1239,7 +1242,7 @@ export async function getInventoryMovementsReportData(
       totalCostPaisa: 0,
     };
     bt.count += 1;
-    bt.netUnits += m.quantityChange;
+    bt.netUnits = addQty(bt.netUnits, m.quantityChange);
     bt.totalCostPaisa += m.totalCostPaisa;
     byTypeMap.set(m.movementType, bt);
   }
@@ -1259,7 +1262,7 @@ export async function getInventoryMovementsReportData(
       movementCount: filtered.length,
       unitsIn,
       unitsOut,
-      netUnits: unitsIn - unitsOut,
+      netUnits: subQty(unitsIn, unitsOut),
       costInPaisa,
       costOutPaisa,
     },
@@ -1372,7 +1375,7 @@ export async function getProductPerformanceReportData(
     db
       .select({
         productId: orderItems.productId,
-        unitsSold: sqlCastInt(sql`coalesce(sum(${orderItems.quantity}), 0)`),
+        unitsSold: sql<number>`ROUND(coalesce(sum(${orderItems.quantity}), 0), 3)`,
         grossRevenuePaisa: sqlCastInt(sql`coalesce(sum(${orderItems.netLineTotalPaisa}), 0)`),
         discountsPaisa: sqlCastInt(sql`coalesce(sum(${orderItems.allocatedDiscountPaisa}), 0)`),
         grossCogsPaisa: sqlCastInt(sql`coalesce(sum(${orderItems.totalCostSnapshotPaisa}), 0)`),
@@ -1393,13 +1396,11 @@ export async function getProductPerformanceReportData(
     db
       .select({
         productId: returnItems.productId,
-        unitsReturned: sqlCastInt(sql`coalesce(sum(${returnItems.quantity}), 0)`),
-        restockedUnits: sqlCastInt(
-          sql`coalesce(sum(case when ${returnItems.disposition} = 'restock' then ${returnItems.quantity} else 0 end), 0)`
-        ),
+        unitsReturned: sql<number>`ROUND(coalesce(sum(${returnItems.quantity}), 0), 3)`,
+        restockedUnits: sql<number>`ROUND(coalesce(sum(case when ${returnItems.disposition} = 'restock' then ${returnItems.quantity} else 0 end), 0), 3)`,
         returnsPaisa: sqlCastInt(sql`coalesce(sum(${returnItems.refundAmountPaisa}), 0)`),
         restockedCostPaisa: sqlCastInt(
-          sql`coalesce(sum(case when ${returnItems.disposition} = 'restock' then CAST(${returnItems.quantity} AS INTEGER) * CAST(${returnItems.unitPurchaseCostPaisa} AS INTEGER) else 0 end), 0)`
+          sql`ROUND(coalesce(sum(case when ${returnItems.disposition} = 'restock' then coalesce(${returnItems.quantity}, 0) * coalesce(${returnItems.unitPurchaseCostPaisa}, 0) else 0 end), 0))`
         ),
       })
       .from(returnItems)
@@ -1431,9 +1432,9 @@ export async function getProductPerformanceReportData(
       const r = retMap.get(p.id);
       const bd = breakdownMap.get(p.id);
 
-      const unitsSold = Number(s?.unitsSold || 0);
-      const unitsReturned = Number(r?.unitsReturned || 0);
-      const netUnitsSold = unitsSold - unitsReturned;
+      const unitsSold = normalizeQty(Number(s?.unitsSold || 0));
+      const unitsReturned = normalizeQty(Number(r?.unitsReturned || 0));
+      const netUnitsSold = subQty(unitsSold, unitsReturned);
       const grossRevenuePaisa = Number(s?.grossRevenuePaisa || 0);
       const returnsPaisa = Number(r?.returnsPaisa || 0);
       const netRevenuePaisa = grossRevenuePaisa - returnsPaisa;
@@ -1530,8 +1531,8 @@ export async function getProductPerformanceReportData(
       totalProducts: rows.length,
       productsWithSales: rows.filter((r) => r.unitsSold > 0).length,
       zeroSaleProducts: rows.filter((r) => r.unitsSold === 0).length,
-      totalUnitsSold: rows.reduce((s, r) => s + r.unitsSold, 0),
-      totalUnitsReturned: rows.reduce((s, r) => s + r.unitsReturned, 0),
+      totalUnitsSold: rows.reduce((s, r) => addQty(s, r.unitsSold), 0),
+      totalUnitsReturned: rows.reduce((s, r) => addQty(s, r.unitsReturned), 0),
       totalGrossRevenuePaisa,
       totalReturnsPaisa,
       totalNetRevenuePaisa,
@@ -1595,10 +1596,10 @@ export async function getCategoryPerformanceReportData(
       grossProfitPaisa: 0,
     };
     cur.productCount += 1;
-    cur.currentStockUnits += p.currentQty;
-    cur.unitsSold += p.unitsSold;
-    cur.unitsReturned += p.unitsReturned;
-    cur.netUnitsSold += p.netUnitsSold;
+    cur.currentStockUnits = addQty(cur.currentStockUnits, p.currentQty);
+    cur.unitsSold = addQty(cur.unitsSold, p.unitsSold);
+    cur.unitsReturned = addQty(cur.unitsReturned, p.unitsReturned);
+    cur.netUnitsSold = addQty(cur.netUnitsSold, p.netUnitsSold);
     cur.discountsPaisa += p.discountsPaisa;
     cur.grossRevenuePaisa += p.grossRevenuePaisa;
     cur.returnsPaisa += p.returnsPaisa;
@@ -2054,7 +2055,7 @@ export async function getPurchaseReportData(
       .select({
         purchaseId: stockPurchaseItems.purchaseId,
         lineCount: sqlCountAllInt(),
-        totalUnits: sqlCastInt(sql`coalesce(sum(${stockPurchaseItems.quantity}), 0)`),
+        totalUnits: sql<number>`ROUND(coalesce(sum(${stockPurchaseItems.quantity}), 0), 3)`,
       })
       .from(stockPurchaseItems)
       .groupBy(stockPurchaseItems.purchaseId),
@@ -2105,7 +2106,7 @@ export async function getPurchaseReportData(
       purchaseCount: filtered.length,
       receivedCount: received.length,
       draftCount,
-      totalUnitsReceived: received.reduce((s, p) => s + p.totalUnits, 0),
+      totalUnitsReceived: received.reduce((s, p) => addQty(s, p.totalUnits), 0),
       receivedTotalPaisa,
       receivedPaidPaisa,
       totalPayablePaisa,

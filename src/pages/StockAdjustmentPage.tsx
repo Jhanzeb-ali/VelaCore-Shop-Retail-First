@@ -7,7 +7,14 @@ import { useShopScope } from '../context/ShopScopeContext.tsx';
 import { TargetShopBanner, useTargetWriteShop } from '../components/OwnerWriteShopSelector.tsx';
 import { formatShopLabel } from '../components/ShopBadge.tsx';
 import { SettingsPanelSkeleton } from '../components/Loaders.tsx';
-import type { InventoryAdjustmentType } from '../shared/catalog.ts';
+import {
+  addQty,
+  compareQty,
+  formatQty,
+  parseQuantityStrict,
+  subQty,
+  type InventoryAdjustmentType,
+} from '../shared/catalog.ts';
 
 interface ProductInventoryOption {
   id: number;
@@ -131,15 +138,34 @@ export const StockAdjustmentPage: React.FC<{
   const selectedProduct = products.find((p) => String(p.id) === selectedId) || null;
   const currentQty = selectedProduct?.quantityOnHand ?? 0;
 
+  const safeQtyValue = (() => {
+    try {
+      return quantity.trim() === ''
+        ? 0
+        : parseQuantityStrict(quantity, { allowZero: true, max: 1_000_000 });
+    } catch {
+      return 0;
+    }
+  })();
+  const safeCountedValue = (() => {
+    try {
+      return countedQuantity.trim() === ''
+        ? 0
+        : parseQuantityStrict(countedQuantity, { allowZero: true, max: 1_000_000 });
+    } catch {
+      return 0;
+    }
+  })();
+
   let projectedDelta = 0;
   if (adjustmentType === 'stock_correction') {
-    projectedDelta = (parseInt(countedQuantity || '0', 10) || 0) - currentQty;
+    projectedDelta = subQty(safeCountedValue, currentQty);
   } else if (adjustmentType === 'manual_increase') {
-    projectedDelta = parseInt(quantity || '0', 10) || 0;
+    projectedDelta = safeQtyValue;
   } else {
-    projectedDelta = -(parseInt(quantity || '0', 10) || 0);
+    projectedDelta = -safeQtyValue;
   }
-  const projectedNewQty = currentQty + projectedDelta;
+  const projectedNewQty = addQty(currentQty, projectedDelta);
 
   const handleRequestConfirm = (e: React.FormEvent) => {
     e.preventDefault();
@@ -149,17 +175,36 @@ export const StockAdjustmentPage: React.FC<{
       setError('Please select a product.');
       return;
     }
+    try {
+      if (adjustmentType === 'stock_correction') {
+        parseQuantityStrict(countedQuantity, {
+          allowZero: true,
+          max: 1_000_000,
+          label: 'Counted quantity',
+        });
+      } else {
+        parseQuantityStrict(quantity, {
+          allowZero: false,
+          min: 0.001,
+          max: 1_000_000,
+          label: 'Affected quantity',
+        });
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Enter a valid quantity (up to 3 decimals).');
+      return;
+    }
     if (!reason.trim()) {
       setError('Adjustment reason is required.');
       return;
     }
-    if (adjustmentType === 'stock_correction' && projectedDelta === 0) {
+    if (adjustmentType === 'stock_correction' && compareQty(projectedDelta, 0) === 0) {
       setError('Counted quantity matches current system stock. No adjustment needed.');
       return;
     }
-    if (projectedNewQty < 0) {
+    if (compareQty(projectedNewQty, 0) < 0) {
       setError(
-        `Adjustment rejected: negative stock is not allowed (current: ${currentQty}, projected: ${projectedNewQty}).`
+        `Adjustment rejected: negative stock is not allowed (current: ${formatQty(currentQty)}, projected: ${formatQty(projectedNewQty)}).`
       );
       return;
     }
@@ -199,13 +244,27 @@ export const StockAdjustmentPage: React.FC<{
       }
 
       if (adjustmentType === 'damaged' || adjustmentType === 'expired') {
-        payload.quantity = parseInt(quantity, 10);
+        payload.quantity = parseQuantityStrict(quantity, {
+          allowZero: false,
+          min: 0.001,
+          max: 1_000_000,
+          label: 'Affected quantity',
+        });
       } else if (adjustmentType === 'stock_correction') {
         payload.adjustmentType = 'stock_correction';
-        payload.countedQuantity = parseInt(countedQuantity, 10);
+        payload.countedQuantity = parseQuantityStrict(countedQuantity, {
+          allowZero: true,
+          max: 1_000_000,
+          label: 'Counted quantity',
+        });
       } else {
         payload.adjustmentType = adjustmentType;
-        payload.quantity = parseInt(quantity, 10);
+        payload.quantity = parseQuantityStrict(quantity, {
+          allowZero: false,
+          min: 0.001,
+          max: 1_000_000,
+          label: 'Affected quantity',
+        });
         if (adjustmentType === 'manual_increase') {
           if (isOwner && unitCostPkr.trim() !== '') payload.unitCostPkr = unitCostPkr.trim();
           if (batchNumber.trim()) payload.batchNumber = batchNumber.trim();
@@ -222,7 +281,7 @@ export const StockAdjustmentPage: React.FC<{
 
       setConfirmOpen(false);
       setSuccessMsg(
-        `Recorded ${adjustmentType.replace(/_/g, ' ')} for "${selectedProduct.name}" (${currentQty} → ${projectedNewQty} ${selectedProduct.unit}).`
+        `Recorded ${adjustmentType.replace(/_/g, ' ')} for "${selectedProduct.name}" (${formatQty(currentQty)} → ${formatQty(projectedNewQty)} ${selectedProduct.unit}).`
       );
       setReason('');
       setNotes('');
@@ -333,7 +392,7 @@ export const StockAdjustmentPage: React.FC<{
                   {isOwner && isAllShopsMode && (p.shopCode || p.shopName)
                     ? `[${formatShopLabel(p)}] `
                     : ''}
-                  {p.name} ({p.sku}) — {p.quantityOnHand} {p.unit}
+                  {p.name} ({p.sku}) — {formatQty(p.quantityOnHand)} {p.unit}
                 </option>
               ))}
             </select>
@@ -347,7 +406,7 @@ export const StockAdjustmentPage: React.FC<{
             <div>
               <div className="text-slate-500">Current System Stock</div>
               <div className="font-mono text-sm font-semibold text-slate-900 mt-0.5">
-                {selectedProduct.quantityOnHand} {selectedProduct.unit}
+                {formatQty(selectedProduct.quantityOnHand)} {selectedProduct.unit}
               </div>
             </div>
             {isOwner && (
@@ -365,8 +424,8 @@ export const StockAdjustmentPage: React.FC<{
                   projectedNewQty < 0 ? 'text-rose-700' : 'text-blue-700'
                 }`}
               >
-                {projectedNewQty} {selectedProduct.unit} (
-                {projectedDelta > 0 ? `+${projectedDelta}` : projectedDelta})
+                {formatQty(projectedNewQty)} {selectedProduct.unit} (
+                {projectedDelta > 0 ? `+${formatQty(projectedDelta)}` : formatQty(projectedDelta)})
               </div>
             </div>
           </div>
@@ -400,7 +459,8 @@ export const StockAdjustmentPage: React.FC<{
                 type="number"
                 required
                 min={0}
-                step="1"
+                max={1000000}
+                step="any"
                 value={countedQuantity}
                 onChange={(e) => setCountedQuantity(e.target.value)}
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
@@ -414,8 +474,9 @@ export const StockAdjustmentPage: React.FC<{
               <input
                 type="number"
                 required
-                min={1}
-                step="1"
+                min={0.001}
+                max={1000000}
+                step="any"
                 value={quantity}
                 onChange={(e) => setQuantity(e.target.value)}
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
@@ -491,7 +552,7 @@ export const StockAdjustmentPage: React.FC<{
                 <option value="">Auto-allocate from eligible batches</option>
                 {productBatches.map((b) => (
                   <option key={b.id} value={b.id}>
-                    {b.batchNumber} · Qty: {b.remainingQuantity} ·{' '}
+                    {b.batchNumber} · Qty: {formatQty(b.remainingQuantity)} ·{' '}
                     {b.expiryDate ? `Exp: ${formatDateKarachi(b.expiryDate)}` : 'No Expiry'} ·{' '}
                     {b.effectiveStatus}
                   </option>
@@ -557,14 +618,15 @@ export const StockAdjustmentPage: React.FC<{
             </p>
             <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs space-y-1 font-mono">
               <div>
-                Current Stock: {currentQty} {selectedProduct.unit}
+                Current Stock: {formatQty(currentQty)} {selectedProduct.unit}
               </div>
               <div>
-                Adjustment Delta: {projectedDelta > 0 ? `+${projectedDelta}` : projectedDelta}{' '}
+                Adjustment Delta:{' '}
+                {projectedDelta > 0 ? `+${formatQty(projectedDelta)}` : formatQty(projectedDelta)}{' '}
                 {selectedProduct.unit}
               </div>
               <div className="font-semibold text-slate-900">
-                New Stock Balance: {projectedNewQty} {selectedProduct.unit}
+                New Stock Balance: {formatQty(projectedNewQty)} {selectedProduct.unit}
               </div>
               <div className="font-sans text-slate-600 pt-1">Reason: {reason}</div>
             </div>

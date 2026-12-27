@@ -1,18 +1,12 @@
 'use client';
 
-import React, { useCallback } from 'react';
-import { useRouter } from 'next/navigation';
+import React from 'react';
+import { useShellNavigate } from '../AppShell.tsx';
 import { OwnerDashboardPage } from '@velacore/pages/OwnerDashboardPage.tsx';
 import { SellerDashboardPage } from '@velacore/pages/SellerDashboardPage.tsx';
 
 function useNav() {
-  const router = useRouter();
-  return useCallback(
-    (nextPath: string) => {
-      router.push(nextPath.startsWith('/') ? nextPath : `/${nextPath}`);
-    },
-    [router]
-  );
+  return useShellNavigate();
 }
 
 export function OwnerDashboardView() {
