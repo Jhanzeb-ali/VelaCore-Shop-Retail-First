@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, isNull } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, isNull, ne, or, sql } from 'drizzle-orm';
 import { isUniqueConstraintError } from '../../db/dialect.ts';
 import { getRuntimeDb, getRuntimeTables, runInRuntimeTransaction } from '../../db/runtime.ts';
 import { writeAuditLog } from '../security.ts';
@@ -214,6 +214,36 @@ export async function createSellerAccount(
     };
   }
 
+  const normalizedUsername = input.username.trim().toLowerCase();
+  const normalizedEmail = input.email ? input.email.trim().toLowerCase() || null : null;
+
+  const conflictRows = await db
+    .select({ id: users.id, username: users.username, email: users.email })
+    .from(users)
+    .where(
+      normalizedEmail
+        ? or(
+            eq(sql`lower(${users.username})`, normalizedUsername),
+            eq(sql`lower(${users.email})`, normalizedUsername),
+            eq(sql`lower(${users.username})`, normalizedEmail),
+            eq(sql`lower(${users.email})`, normalizedEmail)
+          )
+        : or(
+            eq(sql`lower(${users.username})`, normalizedUsername),
+            eq(sql`lower(${users.email})`, normalizedUsername)
+          )
+    )
+    .limit(1);
+
+  if (conflictRows.length > 0) {
+    return {
+      ok: false as const,
+      status: 409,
+      code: 'DUPLICATE_ACCOUNT',
+      error: 'Username or email is already in use by another account.',
+    };
+  }
+
   const passwordHash = await hashPassword(input.password);
 
   try {
@@ -221,10 +251,10 @@ export async function createSellerAccount(
       const [row] = await tx
         .insert(users)
         .values({
-          username: input.username,
-          email: input.email || null,
-          fullName: input.fullName,
-          phone: input.phone || null,
+          username: normalizedUsername,
+          email: normalizedEmail,
+          fullName: input.fullName.trim(),
+          phone: input.phone ? input.phone.trim() || null : null,
           role: 'seller', // Never allow creating owner accounts via seller management
           assignedShopId: shopRow.id,
           passwordHash,
@@ -304,6 +334,7 @@ export async function updateSellerAccount(
   targetId: number,
   input: {
     fullName?: string;
+    email?: string | null;
     phone?: string | null;
     isActive?: boolean;
     isArchived?: boolean;
@@ -376,6 +407,39 @@ export async function updateSellerAccount(
     }
   }
 
+  let nextEmail = existing.email;
+  let emailChanged = false;
+  if (input.email !== undefined) {
+    const normalizedEmail = input.email ? input.email.trim().toLowerCase() || null : null;
+    if (normalizedEmail !== (existing.email ? existing.email.trim().toLowerCase() : null)) {
+      if (normalizedEmail) {
+        const emailConflict = await db
+          .select({ id: users.id })
+          .from(users)
+          .where(
+            and(
+              ne(users.id, targetId),
+              or(
+                eq(sql`lower(${users.email})`, normalizedEmail),
+                eq(sql`lower(${users.username})`, normalizedEmail)
+              )
+            )
+          )
+          .limit(1);
+        if (emailConflict.length > 0) {
+          return {
+            ok: false as const,
+            status: 409,
+            code: 'DUPLICATE_ACCOUNT',
+            error: 'Email is already in use by another account.',
+          };
+        }
+      }
+      nextEmail = normalizedEmail;
+      emailChanged = true;
+    }
+  }
+
   const nextHash = input.newPassword ? await hashPassword(input.newPassword) : existing.passwordHash;
   const nextIsActive =
     input.isArchived === true
@@ -390,14 +454,16 @@ export async function updateSellerAccount(
       ? null
       : existing.archivedAt;
   const shouldRevokeSessions =
-    nextIsActive === false || Boolean(input.newPassword) || assignedShopChanged;
+    nextIsActive === false || Boolean(input.newPassword) || assignedShopChanged || emailChanged;
 
   const updated = await runInRuntimeTransaction(async (tx) => {
     const [row] = await tx
       .update(users)
       .set({
-        fullName: input.fullName ?? existing.fullName,
-        phone: input.phone !== undefined ? input.phone : existing.phone,
+        fullName: input.fullName ? input.fullName.trim() : existing.fullName,
+        email: nextEmail,
+        uid: emailChanged ? null : existing.uid,
+        phone: input.phone !== undefined ? (input.phone ? input.phone.trim() || null : null) : existing.phone,
         assignedShopId: nextAssignedShopId,
         isActive: nextIsActive,
         archivedAt: nextArchivedAt,

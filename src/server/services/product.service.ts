@@ -26,7 +26,95 @@ import { postOpeningStockJournalInTx } from './accounting.service.ts';
 import {
   triggerProductStockEvaluationsSafe,
   triggerShopkeeperProductChangeNotificationSafe,
+  type ShopkeeperProductDiff,
 } from './notification-triggers.service.ts';
+
+function formatPkrForDiff(paisa: number | null | undefined): string {
+  const num = Number(paisa ?? 0) / 100;
+  return `Rs. ${num.toLocaleString('en-PK', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
+function isSensitiveCostField(field: string): boolean {
+  const f = field.toLowerCase();
+  return (
+    f.includes('purchaseprice') ||
+    f.includes('weightedaveragecost') ||
+    f.includes('unitcost') ||
+    f.includes('inventoryvaluation')
+  );
+}
+
+const PRODUCT_AUDIT_ACTIONS_SHOWN = new Set([
+  'PRODUCT_CREATED',
+  'PRODUCT_UPDATED',
+  'PRODUCT_UPDATED_BY_SHOPKEEPER',
+  'PRODUCT_SELLING_PRICE_CHANGED',
+  'PRODUCT_PURCHASE_PRICE_CHANGED',
+  'PRODUCT_IMAGE_REPLACED',
+  'PRODUCT_IMAGE_REMOVED',
+  'PRODUCT_ARCHIVED',
+  'PRODUCT_RESTORED',
+]);
+
+function formatProductDiffValue(value: unknown): string {
+  if (value === null || value === undefined || value === '') return '—';
+  if (typeof value === 'boolean') return value ? 'Enabled' : 'Disabled';
+  return String(value);
+}
+
+function buildFallbackDiffs(
+  prevObj: Record<string, unknown> | null,
+  nextObj: Record<string, unknown> | null,
+  isOwner: boolean
+): ShopkeeperProductDiff[] {
+  if (!prevObj || !nextObj) return [];
+  const specs: Array<{ key: string; label: string; isPrice?: boolean }> = [
+    { key: 'name', label: 'Name' },
+    { key: 'sku', label: 'SKU' },
+    { key: 'barcode', label: 'Barcode' },
+    { key: 'brand', label: 'Brand' },
+    { key: 'categoryId', label: 'Category ID' },
+    { key: 'unit', label: 'Unit' },
+    { key: 'minStockLevel', label: 'Min Stock Level' },
+    { key: 'targetStockLevel', label: 'Target Stock Level' },
+    { key: 'defaultExpiryAlertDays', label: 'Expiry Alert Days' },
+    { key: 'description', label: 'Description' },
+    { key: 'sellingPricePaisa', label: 'Selling Price', isPrice: true },
+    { key: 'purchasePricePaisa', label: 'Purchase Price', isPrice: true },
+    { key: 'batchTrackingEnabled', label: 'Batch Tracking' },
+    { key: 'expiryTrackingEnabled', label: 'Expiry Tracking' },
+    { key: 'preferredSupplierId', label: 'Preferred Supplier ID' },
+    { key: 'imageStorageKey', label: 'Product Image' },
+    { key: 'status', label: 'Status' },
+  ];
+  const diffs: ShopkeeperProductDiff[] = [];
+  for (const spec of specs) {
+    if (!isOwner && isSensitiveCostField(spec.key)) continue;
+    const prevVal = prevObj[spec.key];
+    const nextVal = nextObj[spec.key];
+    if (prevVal === undefined && nextVal === undefined) continue;
+    if (prevVal === nextVal) continue;
+    if (spec.key === 'imageStorageKey') {
+      diffs.push({
+        field: 'image',
+        label: spec.label,
+        before: prevVal ? 'Set' : 'None',
+        after: nextVal ? 'Set' : 'Removed',
+      });
+      continue;
+    }
+    diffs.push({
+      field: spec.key,
+      label: spec.label,
+      before: spec.isPrice ? formatPkrForDiff(Number(prevVal ?? 0)) : formatProductDiffValue(prevVal),
+      after: spec.isPrice ? formatPkrForDiff(Number(nextVal ?? 0)) : formatProductDiffValue(nextVal),
+    });
+  }
+  return diffs;
+}
 
 export function sanitizeProductForRole<
   T extends Record<string, unknown> & {
@@ -217,6 +305,7 @@ export async function getProductDetail(
 ) {
   const db = getRuntimeDb();
   const {
+    auditLogs,
     categories,
     inventoryBalances,
     inventoryBatches,
@@ -296,54 +385,33 @@ export async function getProductDetail(
     );
   }
 
-  const breakdownMap = await getProductStockBreakdownMap(db, [id]);
-  const bd = breakdownMap.get(id);
-  const onHandQty = Number(raw.currentQty ?? 0);
-  const saleableQty = bd ? bd.saleableQty : Math.max(0, onHandQty);
-
-  const wac = Number(raw.weightedAverageCostPaisa ?? raw.purchasePricePaisa ?? 0);
-  const valuation = Number(BigInt(Math.max(0, onHandQty)) * BigInt(Math.max(0, wac)));
-  const stockState: 'out' | 'low' | 'in' =
-    saleableQty <= 0 ? 'out' : saleableQty <= raw.minStockLevel ? 'low' : 'in';
-
-  const productBase = {
-    ...raw,
-    openingStockInitialized: toBool(raw.openingStockInitialized),
-    onHandQty,
-    saleableQty,
-    expiredOnHandQty: bd?.expiredOnHandQty || 0,
-    quarantinedQty: bd?.quarantinedQty || 0,
-    activeBatchCount: bd?.activeBatchCount || 0,
-    nearestExpiryDate: bd?.nearestExpiryDate || null,
-    currentQty: onHandQty,
-    stockState,
-    isSoldOut: saleableQty <= 0,
-    weightedAverageCostPaisa: wac,
-    inventoryValuationPaisa: valuation,
-  };
-
   const todayYmd = todayKarachiYmd();
-  const [priceHistory, stockHistory, batchRows] = await Promise.all([
-    db
-      .select({
-        id: productPriceHistory.id,
-        priceType: productPriceHistory.priceType,
-        previousPricePaisa: productPriceHistory.previousPricePaisa,
-        newPricePaisa: productPriceHistory.newPricePaisa,
-        previousPurchasePricePaisa: productPriceHistory.previousPurchasePricePaisa,
-        newPurchasePricePaisa: productPriceHistory.newPurchasePricePaisa,
-        previousSellingPricePaisa: productPriceHistory.previousSellingPricePaisa,
-        newSellingPricePaisa: productPriceHistory.newSellingPricePaisa,
-        reason: productPriceHistory.reason,
-        createdAt: productPriceHistory.createdAt,
-        changedBy: productPriceHistory.changedBy,
-        changedByName: users.fullName,
-      })
-      .from(productPriceHistory)
-      .leftJoin(users, eq(productPriceHistory.changedBy, users.id))
-      .where(eq(productPriceHistory.productId, id))
-      .orderBy(desc(productPriceHistory.createdAt), desc(productPriceHistory.id))
-      .limit(100),
+  const isOwner = role === 'owner';
+
+  const [breakdownMap, priceHistory, stockHistory, batchRows, rawAuditRows] = await Promise.all([
+    getProductStockBreakdownMap(db, [id], { skipEnsureLegacy: true }),
+    isOwner
+      ? db
+          .select({
+            id: productPriceHistory.id,
+            priceType: productPriceHistory.priceType,
+            previousPricePaisa: productPriceHistory.previousPricePaisa,
+            newPricePaisa: productPriceHistory.newPricePaisa,
+            previousPurchasePricePaisa: productPriceHistory.previousPurchasePricePaisa,
+            newPurchasePricePaisa: productPriceHistory.newPurchasePricePaisa,
+            previousSellingPricePaisa: productPriceHistory.previousSellingPricePaisa,
+            newSellingPricePaisa: productPriceHistory.newSellingPricePaisa,
+            reason: productPriceHistory.reason,
+            createdAt: productPriceHistory.createdAt,
+            changedBy: productPriceHistory.changedBy,
+            changedByName: users.fullName,
+          })
+          .from(productPriceHistory)
+          .leftJoin(users, eq(productPriceHistory.changedBy, users.id))
+          .where(eq(productPriceHistory.productId, id))
+          .orderBy(desc(productPriceHistory.createdAt), desc(productPriceHistory.id))
+          .limit(100)
+      : Promise.resolve([]),
     db
       .select({
         id: inventoryMovements.id,
@@ -394,7 +462,47 @@ export async function getProductDetail(
         asc(inventoryBatches.receivedDate),
         asc(inventoryBatches.id)
       ),
+    db
+      .select({
+        id: auditLogs.id,
+        action: auditLogs.action,
+        userRole: auditLogs.userRole,
+        userName: users.fullName,
+        previousValues: auditLogs.previousValues,
+        newValues: auditLogs.newValues,
+        createdAt: auditLogs.createdAt,
+      })
+      .from(auditLogs)
+      .leftJoin(users, eq(auditLogs.userId, users.id))
+      .where(and(eq(auditLogs.entityType, 'product'), eq(auditLogs.entityId, String(id))))
+      .orderBy(desc(auditLogs.createdAt), desc(auditLogs.id))
+      .limit(35),
   ]);
+
+  const bd = breakdownMap.get(id);
+  const onHandQty = Number(raw.currentQty ?? 0);
+  const saleableQty = bd ? bd.saleableQty : Math.max(0, onHandQty);
+
+  const wac = Number(raw.weightedAverageCostPaisa ?? raw.purchasePricePaisa ?? 0);
+  const valuation = Number(BigInt(Math.max(0, onHandQty)) * BigInt(Math.max(0, wac)));
+  const stockState: 'out' | 'low' | 'in' =
+    saleableQty <= 0 ? 'out' : saleableQty <= raw.minStockLevel ? 'low' : 'in';
+
+  const productBase = {
+    ...raw,
+    openingStockInitialized: toBool(raw.openingStockInitialized),
+    onHandQty,
+    saleableQty,
+    expiredOnHandQty: bd?.expiredOnHandQty || 0,
+    quarantinedQty: bd?.quarantinedQty || 0,
+    activeBatchCount: bd?.activeBatchCount || 0,
+    nearestExpiryDate: bd?.nearestExpiryDate || null,
+    currentQty: onHandQty,
+    stockState,
+    isSoldOut: saleableQty <= 0,
+    weightedAverageCostPaisa: wac,
+    inventoryValuationPaisa: valuation,
+  };
 
   const batches = batchRows.map((b) => ({
     ...b,
@@ -405,15 +513,71 @@ export async function getProductDetail(
     ),
   }));
 
-  if (role !== 'owner') {
+  const editHistory = rawAuditRows
+    .filter((log) => {
+      if (!PRODUCT_AUDIT_ACTIONS_SHOWN.has(log.action)) return false;
+      if (!isOwner && log.action === 'PRODUCT_PURCHASE_PRICE_CHANGED') return false;
+      return true;
+    })
+    .map((log) => {
+      const prevObj =
+        log.previousValues && typeof log.previousValues === 'object'
+          ? (log.previousValues as Record<string, unknown>)
+          : null;
+      const nextObj =
+        log.newValues && typeof log.newValues === 'object'
+          ? (log.newValues as Record<string, unknown>)
+          : null;
+
+      let changes: ShopkeeperProductDiff[] = [];
+      if (nextObj && Array.isArray(nextObj.changes)) {
+        changes = (nextObj.changes as ShopkeeperProductDiff[]).filter(
+          (c) => c && typeof c.field === 'string' && (isOwner || !isSensitiveCostField(c.field))
+        );
+      } else if (log.action === 'PRODUCT_CREATED') {
+        changes = [];
+      } else {
+        changes = buildFallbackDiffs(prevObj, nextObj, isOwner);
+      }
+
+      const summary =
+        log.action === 'PRODUCT_CREATED'
+          ? `Added product${nextObj?.name ? ` "${String(nextObj.name)}"` : ''}`
+          : log.action === 'PRODUCT_ARCHIVED'
+            ? 'Archived product'
+            : log.action === 'PRODUCT_RESTORED'
+              ? 'Restored product'
+              : log.action === 'PRODUCT_IMAGE_REMOVED'
+                ? 'Removed product image'
+                : log.action === 'PRODUCT_IMAGE_REPLACED'
+                  ? 'Replaced product image'
+                  : changes.length > 0
+                    ? changes.map((c) => `${c.label}: ${c.before} → ${c.after}`).join('; ')
+                    : null;
+
+      return {
+        id: log.id,
+        action: log.action,
+        actorName: log.userName || (log.userRole === 'owner' ? 'Owner' : 'Shopkeeper'),
+        actorRole: log.userRole,
+        createdAt: log.createdAt,
+        changes,
+        summary,
+      };
+    })
+    .filter((entry) => entry.action === 'PRODUCT_CREATED' || entry.changes.length > 0 || Boolean(entry.summary))
+    .slice(0, 30);
+
+  if (!isOwner) {
     return {
       product: sanitizeProductForRole(productBase, role),
       priceHistory: [],
       stockHistory,
       batches: batches.map((b) => sanitizeBatchForRole(b, role)),
+      editHistory,
     };
   }
-  return { product: productBase, priceHistory, stockHistory, batches };
+  return { product: productBase, priceHistory, stockHistory, batches, editHistory };
 }
 
 export async function getProductPriceHistory(
@@ -810,6 +974,26 @@ export async function createProduct(
       await triggerProductStockEvaluationsSafe([created.id]);
     }
 
+    if (actor.role === 'seller') {
+      const openingDiffs: ShopkeeperProductDiff[] = [
+        { field: 'name', label: 'Name', before: '—', after: created.name },
+        { field: 'sku', label: 'SKU', before: '—', after: created.sku },
+        { field: 'sellingPricePaisa', label: 'Selling Price', before: '—', after: formatPkrForDiff(created.sellingPricePaisa) },
+        { field: 'openingQty', label: 'Opening Stock', before: '0', after: `${input.openingQty} ${created.unit}` },
+      ];
+      await triggerShopkeeperProductChangeNotificationSafe({
+        shopId: targetShopId,
+        productId: created.id,
+        productName: created.name,
+        sku: created.sku,
+        actorUserId: actor.id,
+        eventKind: 'PRODUCT_CREATED',
+        summary: `New product added · Price: ${formatPkrForDiff(created.sellingPricePaisa)} · Opening Qty: ${input.openingQty} ${created.unit}`,
+        diffs: openingDiffs,
+        occurredAt: new Date().toISOString(),
+      });
+    }
+
     return { ok: true as const, product: created };
   } catch (err) {
     if (err instanceof ShopAccessError) {
@@ -897,8 +1081,9 @@ export async function updateProduct(
     };
   }
 
-  // Anti-fraud: Shopkeepers can only edit safe descriptive fields (name, brand, category, unit, barcode, description, image).
-  // Prices, SKU, supplier, reorder thresholds, and batch/expiry rules are strictly Owner-only.
+  // Anti-fraud: Shopkeepers can edit safe descriptive & operational threshold fields
+  // (name, brand, category, unit, barcode, description, image, minStockLevel, targetStockLevel, defaultExpiryAlertDays).
+  // Prices, SKU, preferred supplier, and batch/expiry tracking flags are strictly Owner-only.
   if (actor.role !== 'owner') {
     const blockedFields: string[] = [];
     if (
@@ -915,15 +1100,6 @@ export async function updateProduct(
     }
     if (input.sku !== undefined && normalizeSku(input.sku) !== existing.normalizedSku) {
       blockedFields.push('sku');
-    }
-    if (input.minStockLevel !== undefined && input.minStockLevel !== existing.minStockLevel) {
-      blockedFields.push('minStockLevel');
-    }
-    if (
-      input.targetStockLevel !== undefined &&
-      input.targetStockLevel !== existing.targetStockLevel
-    ) {
-      blockedFields.push('targetStockLevel');
     }
     if (
       input.preferredSupplierId !== undefined &&
@@ -942,12 +1118,6 @@ export async function updateProduct(
       Boolean(input.expiryTrackingEnabled) !== Boolean(existing.expiryTrackingEnabled)
     ) {
       blockedFields.push('expiryTracking');
-    }
-    if (
-      input.defaultExpiryAlertDays !== undefined &&
-      input.defaultExpiryAlertDays !== existing.defaultExpiryAlertDays
-    ) {
-      blockedFields.push('expiryAlertDays');
     }
 
     if (blockedFields.length > 0) {
@@ -975,7 +1145,7 @@ export async function updateProduct(
         ok: false as const,
         status: 403,
         code: 'OWNER_ONLY_PRODUCT_FIELD',
-        error: `Only the Owner can change ${blockedFields.join(', ')}. You can update product name, image, brand, category, unit, barcode, or description.`,
+        error: `Only the Owner can change ${blockedFields.join(', ')}. You can update product name, image, brand, category, unit, barcode, description, and stock/expiry alert levels.`,
       };
     }
 
@@ -1299,6 +1469,12 @@ export async function updateProduct(
         );
       }
 
+      const fieldDiffs = buildFallbackDiffs(
+        existing as unknown as Record<string, unknown>,
+        prod as unknown as Record<string, unknown>,
+        true
+      );
+
       await writeAuditLog(
         {
           shopId: existing.shopId,
@@ -1309,13 +1485,13 @@ export async function updateProduct(
           entityType: 'product',
           entityId: id,
           previousValues: existing,
-          newValues: prod,
+          newValues: { ...prod, changes: fieldDiffs },
           ipAddress,
         },
         tx
       );
 
-      return prod;
+      return { prod, fieldDiffs };
     });
 
     if (imageChanged && existing.imageStorageKey) {
@@ -1323,28 +1499,23 @@ export async function updateProduct(
     }
 
     if (actor.role === 'seller') {
-      const changes: string[] = [];
-      if (updated.name !== existing.name) changes.push(`Name: "${existing.name}" → "${updated.name}"`);
-      if (updated.brand !== existing.brand) changes.push(`Brand: "${existing.brand || '—'}" → "${updated.brand || '—'}"`);
-      if (updated.categoryId !== existing.categoryId) changes.push('Category changed');
-      if (updated.unit !== existing.unit) changes.push(`Unit: "${existing.unit}" → "${updated.unit}"`);
-      if (updated.barcode !== existing.barcode) changes.push(`Barcode: "${existing.barcode || '—'}" → "${updated.barcode || '—'}"`);
-      if (updated.description !== existing.description) changes.push('Description updated');
-      if (imageChanged) changes.push(updated.imageStorageKey ? 'Image replaced' : 'Image removed');
-      if (changes.length > 0) {
+      const safeDiffs = updated.fieldDiffs.filter((d) => !isSensitiveCostField(d.field));
+      if (safeDiffs.length > 0) {
         await triggerShopkeeperProductChangeNotificationSafe({
           shopId: existing.shopId,
           productId: id,
-          productName: updated.name,
-          sku: updated.sku,
+          productName: updated.prod.name,
+          sku: updated.prod.sku,
           actorUserId: actor.id,
           eventKind: 'PRODUCT_EDITED',
-          summary: changes.join('; '),
+          summary: safeDiffs.map((d) => `${d.label}: "${d.before}" → "${d.after}"`).join('; '),
+          diffs: safeDiffs,
+          occurredAt: new Date().toISOString(),
         });
       }
     }
 
-    return { ok: true as const, product: updated };
+    return { ok: true as const, product: updated.prod };
   } catch (err) {
     if (err instanceof ShopAccessError) {
       return { ok: false as const, status: err.statusCode, code: err.code, error: err.message };
@@ -1570,6 +1741,8 @@ export async function removeProductImage(
       actorUserId: actor.id,
       eventKind: 'IMAGE_REMOVED',
       summary: 'Removed the product image.',
+      diffs: [{ field: 'image', label: 'Product Image', before: 'Set', after: 'Removed' }],
+      occurredAt: new Date().toISOString(),
     });
   }
 

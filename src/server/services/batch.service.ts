@@ -33,24 +33,33 @@ import { assertShopActiveForWrite, ShopAccessError } from './shop-scope.service.
 type TxExecutor = RuntimeDb;
 
 let legacyEnsuredAtMs = 0;
+let legacyEnsuredDbRef: object | null = null;
 let inFlightLegacyBatchCheck: Promise<number> | null = null;
+const LEGACY_BATCH_CHECK_TTL_MS = 60_000;
 
 export function resetLegacyStockBatchThrottle() {
   legacyEnsuredAtMs = 0;
+  legacyEnsuredDbRef = null;
   inFlightLegacyBatchCheck = null;
 }
 
 export async function ensureLegacyStockBatches(force = false): Promise<number> {
+  const db = getRuntimeDb();
   const nowMs = Date.now();
-  if (!force && nowMs - legacyEnsuredAtMs < 1_000) {
+  if (
+    !force &&
+    legacyEnsuredDbRef === db &&
+    nowMs - legacyEnsuredAtMs < LEGACY_BATCH_CHECK_TTL_MS
+  ) {
     return 0;
   }
-  if (!force && inFlightLegacyBatchCheck) {
+  if (!force && inFlightLegacyBatchCheck && legacyEnsuredDbRef === db) {
     return inFlightLegacyBatchCheck;
   }
 
+  legacyEnsuredDbRef = db;
+
   const run = async (): Promise<number> => {
-    const db = getRuntimeDb();
     const { inventoryBatches } = getRuntimeTables();
 
     const missingRows = await executeRawRows<{

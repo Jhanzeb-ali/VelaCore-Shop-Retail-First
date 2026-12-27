@@ -1,19 +1,26 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Archive,
   ArrowLeft,
   CheckCircle2,
+  History,
+  Loader2,
   Lock,
   Package,
   PackagePlus,
   RotateCcw,
   ShieldCheck,
   SlidersHorizontal,
+  X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { apiFetch } from '../lib/api.ts';
 import { formatDateKarachi, formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
-import { PRODUCT_UNITS, parsePkrToPaisaStrict } from '../shared/catalog.ts';
+import {
+  PRODUCT_UNIT_GROUPS,
+  formatProductUnitLabel,
+  parsePkrToPaisaStrict,
+} from '../shared/catalog.ts';
 import { DetailPageSkeleton } from '../components/Loaders.tsx';
 import {
   ProductImagePicker,
@@ -101,6 +108,20 @@ interface ProductDetailData {
     daysUntilExpiry: number | null;
     isLegacy: boolean;
   }>;
+  editHistory?: Array<{
+    id: number;
+    action: string;
+    actorName: string;
+    actorRole: string;
+    createdAt: string;
+    summary: string | null;
+    changes: Array<{
+      field: string;
+      label: string;
+      before: string;
+      after: string;
+    }>;
+  }>;
 }
 
 interface CategoryOption {
@@ -129,12 +150,15 @@ export const ProductDetailPage: React.FC<{
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [archiving, setArchiving] = useState(false);
+  const [slowLoad, setSlowLoad] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [confirmArchive, setConfirmArchive] = useState(false);
   const [addStockTarget, setAddStockTarget] = useState<AddStockTarget | null>(null);
+  const loadAbortRef = useRef<AbortController | null>(null);
 
-  // Editable form state (Shopkeepers only submit safe fields)
+  // Editable form state (Shopkeepers only submit safe operational fields)
   const [name, setName] = useState('');
   const [sku, setSku] = useState('');
   const [barcode, setBarcode] = useState('');
@@ -158,26 +182,40 @@ export const ProductDetailPage: React.FC<{
   const [pendingImagePayload, setPendingImagePayload] = useState<SelectedImagePayload | null>(null);
 
   const loadProduct = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [detail, cats, sups] = await Promise.all([
-        apiFetch<ProductDetailData>(`/api/products/${productId}`),
-        apiFetch<{ categories: CategoryOption[] }>(
-          isOwner ? '/api/categories?status=all' : '/api/categories?status=active'
-        ),
-        isOwner
-          ? apiFetch<{ suppliers: SupplierOption[] }>('/api/suppliers?status=all')
-          : Promise.resolve(null),
-      ]);
-      setData(detail);
-      if (cats) {
-        setCategories(cats.categories);
-      }
-      if (sups) {
-        setSuppliers(sups.suppliers);
-      }
+    if (loadAbortRef.current) {
+      loadAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
 
+    setLoading(true);
+    setSlowLoad(false);
+    setError(null);
+    const slowTimer = window.setTimeout(() => {
+      if (!controller.signal.aborted) {
+        setSlowLoad(true);
+      }
+    }, 1500);
+
+    try {
+      const detailPromise = apiFetch<ProductDetailData>(`/api/products/${productId}`, {
+        signal: controller.signal,
+      });
+      const catsPromise = apiFetch<{ categories: CategoryOption[] }>(
+        isOwner ? '/api/categories?status=all' : '/api/categories?status=active',
+        { signal: controller.signal }
+      );
+      const supsPromise = isOwner
+        ? apiFetch<{ suppliers: SupplierOption[] }>('/api/suppliers?status=all', {
+            signal: controller.signal,
+          })
+        : Promise.resolve(null);
+
+      // Render product edit form immediately as soon as product detail resolves.
+      const detail = await detailPromise;
+      if (controller.signal.aborted) return;
+
+      setData(detail);
       const p = detail.product;
       setName(p.name);
       setSku(p.sku);
@@ -199,15 +237,39 @@ export const ProductDetailPage: React.FC<{
       setLocalImagePreview('');
       setImageError(null);
       setPendingImagePayload(null);
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to load product');
-    } finally {
       setLoading(false);
+
+      // Finish populating dropdown options without blocking the edit screen.
+      const [catsRes, supsRes] = await Promise.allSettled([catsPromise, supsPromise]);
+      if (controller.signal.aborted) return;
+      if (catsRes.status === 'fulfilled' && catsRes.value) {
+        setCategories(catsRes.value.categories);
+      }
+      if (supsRes.status === 'fulfilled' && supsRes.value) {
+        setSuppliers(supsRes.value.suppliers);
+      }
+    } catch (err: unknown) {
+      if (controller.signal.aborted) return;
+      setError(err instanceof Error ? err.message : 'Failed to load product');
+      setLoading(false);
+    } finally {
+      window.clearTimeout(slowTimer);
     }
   }, [isOwner, productId]);
 
+  const handleCancelLoad = () => {
+    if (loadAbortRef.current) {
+      loadAbortRef.current.abort();
+      loadAbortRef.current = null;
+    }
+    onNavigate(backPath);
+  };
+
   useEffect(() => {
-    loadProduct();
+    void loadProduct();
+    return () => {
+      loadAbortRef.current?.abort();
+    };
   }, [loadProduct]);
 
   const uploadSelectedImage = async (payload: SelectedImagePayload) => {
@@ -324,13 +386,16 @@ export const ProductDetailPage: React.FC<{
             imageStorageKey: imageStorageKey || null,
           }
         : {
-            // Shopkeeper safe-only fields — never send prices, SKU, or Owner tracking controls
+            // Shopkeeper safe operational fields — never send prices, SKU, supplier, or tracking flags
             name: name.trim(),
             barcode: barcode.trim() || null,
             categoryId: categoryId ? Number(categoryId) : null,
             brand: brand.trim() || null,
             unit,
             description: description.trim() || null,
+            minStockLevel: Math.max(0, parseInt(minStockLevel || '0', 10) || 0),
+            targetStockLevel: Math.max(0, parseInt(targetStockLevel || '0', 10) || 0),
+            defaultExpiryAlertDays: Math.min(365, Math.max(1, parseInt(defaultExpiryAlertDays || '30', 10) || 30)),
             imageUrl: imageUrl || null,
             imageStorageKey: imageStorageKey || null,
           };
@@ -354,8 +419,10 @@ export const ProductDetailPage: React.FC<{
   };
 
   const handleArchiveOrRestore = async (target: 'archive' | 'restore') => {
+    if (archiving || saving || uploading) return;
     setError(null);
     setSavedMsg(null);
+    setArchiving(true);
     try {
       await apiFetch(`/api/products/${productId}/${target}`, { method: 'POST' });
       setConfirmArchive(false);
@@ -367,11 +434,39 @@ export const ProductDetailPage: React.FC<{
       await loadProduct();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to update product status');
+    } finally {
+      setArchiving(false);
     }
   };
 
+  const isBusy = saving || uploading || archiving;
+
   if (loading) {
-    return <DetailPageSkeleton />;
+    return (
+      <div className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3">
+          <div className="flex items-center gap-2.5 text-sm font-medium text-blue-900">
+            <Loader2 className="h-4 w-4 animate-spin text-blue-700 shrink-0" />
+            <span>
+              {slowLoad
+                ? 'Still loading product editor… You can cancel and return to Products anytime.'
+                : 'Opening product editor…'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={handleCancelLoad}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-blue-300 bg-white px-3 py-1.5 text-xs font-medium text-blue-800 hover:bg-blue-100"
+          >
+            <X className="h-3.5 w-3.5" />
+            Cancel &amp; Go Back
+          </button>
+        </div>
+        <div aria-busy="true" className="pointer-events-none opacity-75">
+          <DetailPageSkeleton />
+        </div>
+      </div>
+    );
   }
 
   if (!data) {
@@ -412,6 +507,7 @@ export const ProductDetailPage: React.FC<{
           {p.status === 'active' && (
             <button
               type="button"
+              disabled={isBusy}
               onClick={() =>
                 setAddStockTarget({
                   id: p.id,
@@ -424,7 +520,7 @@ export const ProductDetailPage: React.FC<{
                   shopName: p.shopName,
                 })
               }
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-800"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
             >
               <PackagePlus className="h-3.5 w-3.5" />
               Add New Stock
@@ -435,7 +531,7 @@ export const ProductDetailPage: React.FC<{
         <div className="rounded-xl border border-blue-200 bg-blue-50/70 px-4 py-2.5 text-xs text-blue-900 flex items-start gap-2">
           <ShieldCheck className="h-4 w-4 text-blue-700 shrink-0 mt-0.5" />
           <span>
-            You can update product <strong>name, image, brand, category, unit, barcode, and description</strong>, or <strong>add new stock</strong>. Selling price, SKU, archiving, and deletion are locked for the Owner. All changes are logged and alerted to the Owner.
+            You can update product <strong>name, image, brand, category, unit, barcode, description, and stock/expiry alert levels</strong>, or <strong>add new stock</strong>. Selling price, purchase cost, SKU, preferred supplier, archiving, and deletion remain locked for the Owner. All edits show in the history below and notify the Owner.
           </span>
         </div>
 
@@ -567,12 +663,59 @@ export const ProductDetailPage: React.FC<{
                 onChange={(e) => setUnit(e.target.value)}
                 className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
               >
-                {PRODUCT_UNITS.map((u) => (
-                  <option key={u} value={u}>
-                    {u}
-                  </option>
+                {PRODUCT_UNIT_GROUPS.map((group) => (
+                  <optgroup key={group.label} label={group.label}>
+                    {group.units.map((u) => (
+                      <option key={u} value={u}>
+                        {formatProductUnitLabel(u)}
+                      </option>
+                    ))}
+                  </optgroup>
                 ))}
               </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Min Stock Alert Level
+              </label>
+              <input
+                type="number"
+                min={0}
+                step="1"
+                value={minStockLevel}
+                onChange={(e) => setMinStockLevel(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Target / Par Stock Level
+              </label>
+              <input
+                type="number"
+                min={0}
+                step="1"
+                value={targetStockLevel}
+                onChange={(e) => setTargetStockLevel(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+              />
+            </div>
+
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Expiry Alert Window (Days)
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={365}
+                step="1"
+                value={defaultExpiryAlertDays}
+                onChange={(e) => setDefaultExpiryAlertDays(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono sm:max-w-xs"
+              />
             </div>
 
             <div className="sm:col-span-2">
@@ -581,7 +724,7 @@ export const ProductDetailPage: React.FC<{
                 imageUrl={imageUrl}
                 localPreviewUrl={localImagePreview}
                 uploading={uploading}
-                disabled={saving}
+                disabled={saving || archiving}
                 error={imageError}
                 onSelectImage={handleSelectImage}
                 onRemoveImage={handleRemoveImage}
@@ -600,16 +743,76 @@ export const ProductDetailPage: React.FC<{
             </div>
           </div>
 
-          <div className="flex justify-end pt-2">
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => onNavigate(backPath)}
+              className="rounded-lg border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              Cancel
+            </button>
             <button
               type="submit"
-              disabled={saving || uploading}
-              className="rounded-lg bg-blue-700 px-5 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-60"
+              disabled={isBusy}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-5 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-60"
             >
-              {saving ? 'Saving...' : 'Save Safe Changes'}
+              {saving && <Loader2 className="h-4 w-4 animate-spin" />}
+              {saving ? 'Saving...' : 'Save Changes'}
             </button>
           </div>
         </form>
+
+        {/* Product Edit History (visible to Shopkeeper — cost redacted) */}
+        <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 flex items-center gap-2">
+            <History className="h-4 w-4 text-slate-500" />
+            <h3 className="font-display text-sm font-semibold text-slate-900">
+              Product Edit History ({data.editHistory?.length || 0})
+            </h3>
+          </div>
+          <div className="divide-y divide-slate-100 max-h-80 overflow-y-auto">
+            {!data.editHistory || data.editHistory.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500">
+                No edits recorded for this product yet.
+              </div>
+            ) : (
+              data.editHistory.map((entry) => (
+                <div key={entry.id} className="px-5 py-3 space-y-1.5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-medium text-slate-900">
+                      {entry.actorName}{' '}
+                      <span className="text-[11px] font-normal text-slate-500">
+                        ({entry.actorRole === 'owner' ? 'Owner' : 'Shopkeeper'})
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-400 font-mono">
+                      {formatDateTimeKarachi(entry.createdAt)}
+                    </div>
+                  </div>
+                  {entry.changes.length > 0 ? (
+                    <div className="space-y-1">
+                      {entry.changes.map((c, idx) => (
+                        <div key={`${entry.id}-${c.field}-${idx}`} className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                          <span className="font-medium text-slate-600">{c.label}:</span>
+                          <span className="rounded bg-rose-50 px-1.5 py-0.5 text-rose-700 line-through">
+                            {c.before}
+                          </span>
+                          <span className="text-slate-400">→</span>
+                          <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-medium text-emerald-800">
+                            {c.after}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="text-slate-600">{entry.summary || entry.action.replace(/_/g, ' ')}</div>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+        </div>
 
         <AddStockModal
           target={addStockTarget}
@@ -644,6 +847,7 @@ export const ProductDetailPage: React.FC<{
           {p.status === 'active' && (
             <button
               type="button"
+              disabled={isBusy}
               onClick={() =>
                 setAddStockTarget({
                   id: p.id,
@@ -656,7 +860,7 @@ export const ProductDetailPage: React.FC<{
                   shopName: p.shopName,
                 })
               }
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-800"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
             >
               <PackagePlus className="h-3.5 w-3.5" />
               Add Stock
@@ -664,8 +868,9 @@ export const ProductDetailPage: React.FC<{
           )}
           <button
             type="button"
+            disabled={isBusy}
             onClick={() => onNavigate(`/owner/inventory/adjust?productId=${p.id}`)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
           >
             <SlidersHorizontal className="h-3.5 w-3.5" />
             Adjust Stock
@@ -673,17 +878,19 @@ export const ProductDetailPage: React.FC<{
           {p.status === 'archived' ? (
             <button
               type="button"
+              disabled={isBusy}
               onClick={() => handleArchiveOrRestore('restore')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-800 hover:bg-emerald-100"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
             >
               <RotateCcw className="h-3.5 w-3.5" />
-              Restore Product
+              {archiving ? 'Restoring...' : 'Restore Product'}
             </button>
           ) : (
             <button
               type="button"
+              disabled={isBusy}
               onClick={() => setConfirmArchive(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
             >
               <Archive className="h-3.5 w-3.5" />
               Archive Product
@@ -850,10 +1057,14 @@ export const ProductDetailPage: React.FC<{
                 onChange={(e) => setUnit(e.target.value)}
                 className="w-full rounded-lg border border-slate-300 bg-white px-2 py-2 text-sm"
               >
-                {PRODUCT_UNITS.map((u) => (
-                  <option key={u} value={u}>
-                    {u}
-                  </option>
+                {PRODUCT_UNIT_GROUPS.map((group) => (
+                  <optgroup key={group.label} label={group.label}>
+                    {group.units.map((u) => (
+                      <option key={u} value={u}>
+                        {formatProductUnitLabel(u)}
+                      </option>
+                    ))}
+                  </optgroup>
                 ))}
               </select>
             </div>
@@ -1012,12 +1223,21 @@ export const ProductDetailPage: React.FC<{
           </div>
         </div>
 
-        <div className="flex justify-end pt-2">
+        <div className="flex justify-end gap-2 pt-2">
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={() => onNavigate(backPath)}
+            className="rounded-lg border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+          >
+            Cancel
+          </button>
           <button
             type="submit"
-            disabled={saving || uploading}
-            className="rounded-lg bg-blue-700 px-5 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-60"
+            disabled={isBusy}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-5 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-60"
           >
+            {saving && <Loader2 className="h-4 w-4 animate-spin" />}
             {saving ? 'Saving...' : 'Save Product Changes'}
           </button>
         </div>
@@ -1199,6 +1419,64 @@ export const ProductDetailPage: React.FC<{
               ))
             )}
           </div>
+        </div>
+      </div>
+
+      {/* Owner Product Edit History with Before → After Diffs */}
+      <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <History className="h-4 w-4 text-slate-500" />
+            <h3 className="font-display text-sm font-semibold text-slate-900">
+              Product Edit History — Before &amp; After ({data.editHistory?.length || 0})
+            </h3>
+          </div>
+          <span className="text-[11px] text-slate-500">All changes by Owner &amp; Shopkeepers</span>
+        </div>
+        <div className="divide-y divide-slate-100 max-h-96 overflow-y-auto">
+          {!data.editHistory || data.editHistory.length === 0 ? (
+            <div className="p-6 text-center text-xs text-slate-500">
+              No edits recorded for this product yet.
+            </div>
+          ) : (
+            data.editHistory.map((entry) => (
+              <div key={entry.id} className="px-5 py-3 space-y-1.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-medium text-slate-900">
+                    {entry.actorName}{' '}
+                    <span className="text-[11px] font-normal text-slate-500">
+                      ({entry.actorRole === 'owner' ? 'Owner' : 'Shopkeeper'})
+                    </span>
+                    <span className="mx-1.5 text-slate-300">·</span>
+                    <span className="text-[11px] font-normal text-slate-600 capitalize">
+                      {entry.action.replace(/_/g, ' ').toLowerCase()}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-400 font-mono">
+                    {formatDateTimeKarachi(entry.createdAt)}
+                  </div>
+                </div>
+                {entry.changes.length > 0 ? (
+                  <div className="space-y-1">
+                    {entry.changes.map((c, idx) => (
+                      <div key={`${entry.id}-${c.field}-${idx}`} className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                        <span className="font-medium text-slate-600">{c.label}:</span>
+                        <span className="rounded bg-rose-50 px-1.5 py-0.5 text-rose-700 line-through">
+                          {c.before}
+                        </span>
+                        <span className="text-slate-400">→</span>
+                        <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-medium text-emerald-800">
+                          {c.after}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="text-slate-600">{entry.summary || 'Updated'}</div>
+                )}
+              </div>
+            ))
+          )}
         </div>
       </div>
 

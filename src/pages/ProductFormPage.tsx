@@ -7,7 +7,12 @@ import {
   ProductImagePicker,
   type SelectedImagePayload,
 } from '../components/ProductImagePicker.tsx';
-import { PRODUCT_UNITS, type ProductUnit, parsePkrToPaisaStrict } from '../shared/catalog.ts';
+import {
+  PRODUCT_UNIT_GROUPS,
+  formatProductUnitLabel,
+  type ProductUnit,
+  parsePkrToPaisaStrict,
+} from '../shared/catalog.ts';
 
 interface CategoryOption {
   id: number;
@@ -562,10 +567,14 @@ export const ProductFormPage: React.FC<{
               onChange={(e) => setUnit(e.target.value as ProductUnit)}
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
             >
-              {PRODUCT_UNITS.map((u) => (
-                <option key={u} value={u}>
-                  {u}
-                </option>
+              {PRODUCT_UNIT_GROUPS.map((group) => (
+                <optgroup key={group.label} label={group.label}>
+                  {group.units.map((u) => (
+                    <option key={u} value={u}>
+                      {formatProductUnitLabel(u)}
+                    </option>
+                  ))}
+                </optgroup>
               ))}
             </select>
           </div>

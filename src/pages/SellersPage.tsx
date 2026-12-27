@@ -276,6 +276,7 @@ export const SellersPage: React.FC = () => {
     <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
       <form
         onSubmit={handleCreateShopkeeper}
+        autoComplete="off"
         className="rounded-xl border border-slate-200 bg-white p-5 space-y-4"
       >
         <div>
@@ -370,6 +371,7 @@ export const SellersPage: React.FC = () => {
             <input
               type={showCreatePw ? 'text' : 'password'}
               required
+              autoComplete="new-password"
               minLength={8}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
@@ -671,6 +673,7 @@ export const SellersPage: React.FC = () => {
                 <input
                   type={showResetPw ? 'text' : 'password'}
                   required
+                  autoComplete="new-password"
                   minLength={8}
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}

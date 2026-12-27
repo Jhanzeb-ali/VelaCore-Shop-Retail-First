@@ -701,10 +701,11 @@ export const ShopsPage: React.FC<{ onNavigate?: (path: string) => void }> = ({ o
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Branch Email
+                  Branch Contact Email (Receipts only — NOT login)
                 </label>
                 <input
                   type="email"
+                  autoComplete="off"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="hyd@velacore.pk"
@@ -738,6 +739,9 @@ export const ShopsPage: React.FC<{ onNavigate?: (path: string) => void }> = ({ o
 
               {includeInitialShopkeeper && (
                 <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-3">
+                  <p className="text-[11px] text-slate-600">
+                    Only this <strong>Username</strong> or <strong>Shopkeeper Login Email</strong> below can sign in to this branch (never the Branch Contact Email above).
+                  </p>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-xs font-medium text-slate-700 mb-1">
@@ -746,6 +750,7 @@ export const ShopsPage: React.FC<{ onNavigate?: (path: string) => void }> = ({ o
                       <input
                         type="text"
                         required={includeInitialShopkeeper}
+                        autoComplete="off"
                         value={skFullName}
                         onChange={(e) => setSkFullName(e.target.value)}
                         placeholder="e.g. Kamran Ali"
@@ -754,11 +759,12 @@ export const ShopsPage: React.FC<{ onNavigate?: (path: string) => void }> = ({ o
                     </div>
                     <div>
                       <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Username <span className="text-rose-600">*</span>
+                        Login Username <span className="text-rose-600">*</span>
                       </label>
                       <input
                         type="text"
                         required={includeInitialShopkeeper}
+                        autoComplete="off"
                         value={skUsername}
                         onChange={(e) => setSkUsername(e.target.value)}
                         placeholder="kamran_hyd"
@@ -769,12 +775,14 @@ export const ShopsPage: React.FC<{ onNavigate?: (path: string) => void }> = ({ o
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Email (optional)
+                        Shopkeeper Login Email (unique, optional)
                       </label>
                       <input
                         type="email"
+                        autoComplete="off"
                         value={skEmail}
                         onChange={(e) => setSkEmail(e.target.value)}
+                        placeholder="kamran@velacore.pk"
                         className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
                       />
                     </div>
@@ -784,6 +792,7 @@ export const ShopsPage: React.FC<{ onNavigate?: (path: string) => void }> = ({ o
                       </label>
                       <input
                         type="text"
+                        autoComplete="off"
                         value={skPhone}
                         onChange={(e) => setSkPhone(e.target.value)}
                         className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
@@ -798,6 +807,7 @@ export const ShopsPage: React.FC<{ onNavigate?: (path: string) => void }> = ({ o
                       <input
                         type={showSkPw ? 'text' : 'password'}
                         required={includeInitialShopkeeper}
+                        autoComplete="new-password"
                         minLength={8}
                         value={skPassword}
                         onChange={(e) => setSkPassword(e.target.value)}

@@ -59,6 +59,7 @@ export async function GET(
       priceHistory: isOwner ? detail.priceHistory : [],
       stockHistory: detail.stockHistory,
       batches: detail.batches,
+      editHistory: detail.editHistory,
     });
   } catch (error) {
     return handleApiError('Next.js GET /api/products/[id] error:', error, {

@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { asc, desc, eq, ne, or } from 'drizzle-orm';
+import { asc, desc, eq, ne, or, sql } from 'drizzle-orm';
 import {
   getRuntimeDb,
   getRuntimeTables,
@@ -175,9 +175,9 @@ export async function bootstrapOwner(
     const [owner] = await tx
       .insert(users)
       .values({
-        username: input.username,
-        email: input.email,
-        fullName: input.fullName,
+        username: input.username.trim().toLowerCase(),
+        email: input.email.trim().toLowerCase(),
+        fullName: input.fullName.trim(),
         role: 'owner',
         assignedShopId: null,
         passwordHash,
@@ -275,6 +275,15 @@ export async function loginWithPassword(
   const ip = meta.ipAddress || 'unknown';
   const identifier = identifierRaw.trim().toLowerCase();
 
+  if (!identifier) {
+    return {
+      ok: false as const,
+      status: 401,
+      code: 'INVALID_CREDENTIALS',
+      error: 'Invalid username/email or password',
+    };
+  }
+
   const [ipRate, accountRate] = await Promise.all([
     checkPersistentRateLimit(`login:ip:${ip}`, 25, 60_000),
     checkPersistentRateLimit(`login:acct:${ip}:${identifier.slice(0, 64)}`, 10, 60_000),
@@ -301,8 +310,27 @@ export async function loginWithPassword(
     })
     .from(users)
     .leftJoin(shops, eq(users.assignedShopId, shops.id))
-    .where(or(eq(users.username, identifier), eq(users.email, identifier)))
-    .limit(1);
+    .where(or(eq(sql`lower(${users.username})`, identifier), eq(sql`lower(${users.email})`, identifier)))
+    .limit(2);
+
+  if (matched.length > 1) {
+    await writeAuditLog({
+      userId: null,
+      userRole: 'anonymous',
+      action: 'AUTH_AMBIGUOUS_IDENTIFIER',
+      actionResult: 'denied',
+      entityType: 'user',
+      entityId: null,
+      newValues: { identifier },
+      ipAddress: meta.ipAddress,
+    }).catch(() => {});
+    return {
+      ok: false as const,
+      status: 401,
+      code: 'INVALID_CREDENTIALS',
+      error: 'Invalid username/email or password',
+    };
+  }
 
   const row = matched[0];
   const user = row?.user;

@@ -1,4 +1,4 @@
-import { eq } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { getRuntimeDb, getRuntimeTables } from '@velacore/db/runtime.ts';
 import { adminAuth } from '@velacore/server/firebase-admin.ts';
 import { writeAuditLog } from '@velacore/server/security.ts';
@@ -15,6 +15,7 @@ export type FirebaseVerificationResult =
         | 'FIREBASE_TOKEN_REVOKED'
         | 'INVALID_FIREBASE_TOKEN'
         | 'EMAIL_NOT_VERIFIED'
+        | 'EMAIL_MISMATCH'
         | 'FORBIDDEN'
         | 'ACCOUNT_INACTIVE'
         | 'SHOP_NOT_ASSIGNED'
@@ -84,6 +85,8 @@ export async function verifyFirebaseGoogleIdentity(params: {
     };
   }
 
+  const normalizedEmail = decoded.email ? decoded.email.trim().toLowerCase() : '';
+
   const db = getRuntimeDb();
   const { users } = getRuntimeTables();
 
@@ -95,20 +98,54 @@ export async function verifyFirebaseGoogleIdentity(params: {
 
   let matchedUser = existingByUid[0];
 
-  if (!matchedUser && decoded.email && decoded.email_verified === true) {
+  if (matchedUser && normalizedEmail && matchedUser.email) {
+    if (matchedUser.email.trim().toLowerCase() !== normalizedEmail) {
+      await writeAuditLog({
+        userId: matchedUser.id,
+        userRole: matchedUser.role,
+        action: 'GOOGLE_SIGNIN_EMAIL_MISMATCH',
+        actionResult: 'denied',
+        entityType: 'user',
+        entityId: matchedUser.id,
+        newValues: { uid: decoded.uid, attemptedEmail: normalizedEmail },
+        ipAddress: params.ipAddress ?? null,
+      }).catch(() => {});
+      return {
+        ok: false,
+        status: 403,
+        code: 'EMAIL_MISMATCH',
+        message: 'This Google email does not match the registered email for this account.',
+      };
+    }
+  }
+
+  if (!matchedUser && normalizedEmail && decoded.email_verified === true) {
     const existingByEmail = await db
       .select()
       .from(users)
-      .where(eq(users.email, decoded.email.toLowerCase()))
-      .limit(1);
+      .where(eq(sql`lower(${users.email})`, normalizedEmail))
+      .limit(2);
 
-    if (existingByEmail.length > 0) {
+    if (existingByEmail.length === 1 && !existingByEmail[0].uid) {
       const [updated] = await db
         .update(users)
         .set({ uid: decoded.uid, updatedAt: new Date() })
-        .where(eq(users.id, existingByEmail[0].id))
+        .where(and(eq(users.id, existingByEmail[0].id), isNull(users.uid)))
         .returning();
-      matchedUser = updated;
+      if (updated) {
+        matchedUser = updated;
+      }
+    } else if (existingByEmail.length === 1 && existingByEmail[0].uid && existingByEmail[0].uid !== decoded.uid) {
+      await writeAuditLog({
+        userId: existingByEmail[0].id,
+        userRole: existingByEmail[0].role,
+        action: 'GOOGLE_SIGNIN_UID_CONFLICT',
+        actionResult: 'denied',
+        entityType: 'user',
+        entityId: existingByEmail[0].id,
+        newValues: { email: normalizedEmail },
+        ipAddress: params.ipAddress ?? null,
+      }).catch(() => {});
     }
   }
 
@@ -117,10 +154,11 @@ export async function verifyFirebaseGoogleIdentity(params: {
       userId: null,
       userRole: 'anonymous',
       action: 'GOOGLE_SIGNIN_DENIED',
+      actionResult: 'denied',
       entityType: 'user',
       entityId: decoded.uid,
       newValues: {
-        email: decoded.email ? decoded.email.toLowerCase() : null,
+        email: normalizedEmail || null,
         emailVerified: Boolean(decoded.email_verified),
       },
       ipAddress: params.ipAddress ?? null,

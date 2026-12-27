@@ -1,13 +1,16 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   ArrowUpRight,
   Bell,
   Check,
   CheckCheck,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Info,
   Search,
   ShieldAlert,
@@ -50,6 +53,132 @@ function SeverityGlyph({ severity }: { severity: string }) {
   if (severity === 'warning') return <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0" />;
   if (severity === 'success') return <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />;
   return <Info className="h-4 w-4 text-blue-600 shrink-0" />;
+}
+
+interface DigestDiffItem {
+  field: string;
+  label: string;
+  before: string;
+  after: string;
+}
+
+interface DigestEntryItem {
+  eventKind: 'PRODUCT_CREATED' | 'PRODUCT_EDITED' | 'IMAGE_REMOVED';
+  productId: number;
+  productName: string;
+  sku?: string | null;
+  actorName: string;
+  occurredAt: string;
+  summary?: string | null;
+  diffs?: DigestDiffItem[];
+}
+
+function getDigestEntries(metadataJson: Record<string, unknown> | null | undefined): DigestEntryItem[] {
+  if (!metadataJson || metadataJson.digestKind !== 'shopkeeper_product_changes') return [];
+  const raw = metadataJson.digestEntries;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is DigestEntryItem => {
+    return Boolean(
+      item &&
+        typeof item === 'object' &&
+        typeof (item as DigestEntryItem).productName === 'string' &&
+        typeof (item as DigestEntryItem).eventKind === 'string'
+    );
+  });
+}
+
+function ProductDigestDetails({
+  entries,
+  onOpenProduct,
+}: {
+  entries: DigestEntryItem[];
+  onOpenProduct: (productId: number) => void;
+}) {
+  const [expanded, setExpanded] = useState(entries.length <= 3);
+
+  const badgeForKind = (kind: DigestEntryItem['eventKind']) => {
+    if (kind === 'PRODUCT_CREATED') {
+      return { label: 'New', cls: 'border-emerald-200 bg-emerald-50 text-emerald-700' };
+    }
+    if (kind === 'IMAGE_REMOVED') {
+      return { label: 'Image Removed', cls: 'border-amber-200 bg-amber-50 text-amber-800' };
+    }
+    return { label: 'Edited', cls: 'border-blue-200 bg-blue-50 text-blue-700' };
+  };
+
+  return (
+    <div className="mt-2.5 rounded-lg border border-slate-200 bg-slate-50/80 overflow-hidden">
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        className="w-full flex items-center justify-between gap-2 px-3 py-2 text-[11px] font-medium text-slate-700 hover:bg-slate-100/80 transition-colors"
+      >
+        <span>
+          {expanded ? 'Hide details' : `Show ${entries.length} change detail${entries.length === 1 ? '' : 's'}`}
+        </span>
+        {expanded ? (
+          <ChevronUp className="h-3.5 w-3.5 text-slate-500" />
+        ) : (
+          <ChevronDown className="h-3.5 w-3.5 text-slate-500" />
+        )}
+      </button>
+
+      {expanded && (
+        <div className="divide-y divide-slate-200/80 border-t border-slate-200 bg-white">
+          {entries.map((entry, idx) => {
+            const badge = badgeForKind(entry.eventKind);
+            const diffs = Array.isArray(entry.diffs) ? entry.diffs : [];
+            return (
+              <div key={`${entry.productId}-${entry.occurredAt}-${idx}`} className="px-3 py-2.5 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-semibold ${badge.cls}`}>
+                      {badge.label}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onOpenProduct(entry.productId)}
+                      className="font-semibold text-slate-900 hover:text-blue-700 hover:underline text-left"
+                    >
+                      {entry.productName}
+                    </button>
+                    {entry.sku && (
+                      <span className="font-mono text-[10px] text-slate-500">({entry.sku})</span>
+                    )}
+                  </div>
+                  <span className="text-[10px] text-slate-500 tabular-nums">
+                    {entry.actorName} · {formatDateTimeKarachi(entry.occurredAt)}
+                  </span>
+                </div>
+
+                {diffs.length > 0 ? (
+                  <div className="flex flex-wrap gap-1.5 pt-0.5">
+                    {diffs.map((d, dIdx) => (
+                      <div
+                        key={`${d.field}-${dIdx}`}
+                        className="inline-flex flex-wrap items-center gap-1 rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px]"
+                      >
+                        <span className="font-semibold text-slate-600">{d.label}:</span>
+                        <span className="rounded bg-rose-50 px-1 text-rose-700 line-through">
+                          {d.before || '—'}
+                        </span>
+                        <ArrowRight className="h-2.5 w-2.5 text-slate-400 shrink-0" />
+                        <span className="rounded bg-emerald-50 px-1 font-medium text-emerald-700">
+                          {d.after || '—'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : entry.summary ? (
+                  <p className="text-[11px] text-slate-600">{entry.summary}</p>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export const NotificationsPage: React.FC<NotificationsPageProps> = ({ onNavigate }) => {
@@ -398,6 +527,21 @@ export const NotificationsPage: React.FC<NotificationsPageProps> = ({ onNavigate
                         <p className="mt-1.5 text-xs text-slate-700 leading-relaxed whitespace-pre-line">
                           {notif.message}
                         </p>
+
+                        {(() => {
+                          const digestEntries = getDigestEntries(notif.metadataJson);
+                          if (digestEntries.length === 0) return null;
+                          return (
+                            <ProductDigestDetails
+                              entries={digestEntries}
+                              onOpenProduct={(pid) =>
+                                onNavigate(
+                                  isOwner ? `/owner/products/${pid}` : `/seller/products/${pid}`
+                                )
+                              }
+                            />
+                          );
+                        })()}
 
                         <div className="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-slate-500 tabular-nums">
                           <span>Created: {formatDateTimeKarachi(notif.createdAt)}</span>

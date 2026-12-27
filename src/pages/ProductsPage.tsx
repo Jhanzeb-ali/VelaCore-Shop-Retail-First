@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Download,
   Edit2,
+  Loader2,
   Package,
   PackagePlus,
   Plus,
@@ -83,9 +84,19 @@ export const ProductsPage: React.FC<{
   const [confirmTarget, setConfirmTarget] = useState<ProductRow | null>(null);
   const [addStockTarget, setAddStockTarget] = useState<AddStockTarget | null>(null);
   const [actionBusyId, setActionBusyId] = useState<number | null>(null);
+  const [openingEditId, setOpeningEditId] = useState<number | null>(null);
 
   const detailBase = isOwner ? '/owner/products' : '/seller/products';
   const showShopGrouping = isOwner && isAllShopsMode;
+
+  const openProductEdit = useCallback(
+    (productId: number) => {
+      if (openingEditId !== null) return;
+      setOpeningEditId(productId);
+      onNavigate(`${detailBase}/${productId}`);
+    },
+    [detailBase, onNavigate, openingEditId]
+  );
   const shopGroups = useMemo(() => groupRowsByShop(products), [products]);
 
   const loadProducts = useCallback(async () => {
@@ -374,8 +385,10 @@ export const ProductsPage: React.FC<{
                         return (
                           <tr
                             key={p.id}
-                            onClick={() => onNavigate(`${detailBase}/${p.id}`)}
-                            className="hover:bg-slate-50 cursor-pointer"
+                            onClick={() => openProductEdit(p.id)}
+                            className={`hover:bg-slate-50 cursor-pointer ${
+                              openingEditId === p.id ? 'bg-blue-50/50' : ''
+                            }`}
                           >
                             <td className="px-5 py-3">
                               <div className="flex items-center gap-3">
@@ -458,6 +471,7 @@ export const ProductsPage: React.FC<{
                               {p.status === 'active' && (
                                 <button
                                   type="button"
+                                  disabled={openingEditId !== null || actionBusyId !== null}
                                   onClick={() =>
                                     setAddStockTarget({
                                       id: p.id,
@@ -470,7 +484,7 @@ export const ProductsPage: React.FC<{
                                       shopName: p.shopName,
                                     })
                                   }
-                                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-100"
+                                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
                                 >
                                   <PackagePlus className="h-3 w-3" />
                                   Add Stock
@@ -478,16 +492,26 @@ export const ProductsPage: React.FC<{
                               )}
                               <button
                                 type="button"
-                                onClick={() => onNavigate(`${detailBase}/${p.id}`)}
-                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-100"
+                                disabled={openingEditId !== null || actionBusyId !== null}
+                                onClick={() => openProductEdit(p.id)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-100 disabled:opacity-60"
                               >
-                                <Edit2 className="h-3 w-3" />
-                                Edit
+                                {openingEditId === p.id ? (
+                                  <>
+                                    <Loader2 className="h-3 w-3 animate-spin text-blue-700" />
+                                    Opening...
+                                  </>
+                                ) : (
+                                  <>
+                                    <Edit2 className="h-3 w-3" />
+                                    Edit
+                                  </>
+                                )}
                               </button>
                               {isOwner && (
                                 <button
                                   type="button"
-                                  disabled={actionBusyId === p.id}
+                                  disabled={openingEditId !== null || actionBusyId === p.id}
                                   onClick={() =>
                                     p.status === 'archived'
                                       ? executeStatusChange(p)
@@ -555,8 +579,10 @@ export const ProductsPage: React.FC<{
                 {grp.items.map((p) => (
                   <div
                     key={p.id}
-                    onClick={() => onNavigate(`${detailBase}/${p.id}`)}
-                    className="rounded-xl border border-slate-200 bg-white p-4 space-y-3 cursor-pointer"
+                    onClick={() => openProductEdit(p.id)}
+                    className={`rounded-xl border border-slate-200 bg-white p-4 space-y-3 cursor-pointer ${
+                      openingEditId === p.id ? 'bg-blue-50/50 border-blue-200' : ''
+                    }`}
                   >
                     <div className="flex items-start justify-between gap-3">
                       <div className="flex items-center gap-3 min-w-0">
@@ -625,6 +651,7 @@ export const ProductsPage: React.FC<{
                         {p.status === 'active' && (
                           <button
                             type="button"
+                            disabled={openingEditId !== null || actionBusyId !== null}
                             onClick={() =>
                               setAddStockTarget({
                                 id: p.id,
@@ -637,20 +664,38 @@ export const ProductsPage: React.FC<{
                                 shopName: p.shopName,
                               })
                             }
-                            className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-100"
+                            className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
                           >
                             <PackagePlus className="h-3 w-3" />
                             Add Stock
                           </button>
                         )}
+                        <button
+                          type="button"
+                          disabled={openingEditId !== null || actionBusyId !== null}
+                          onClick={() => openProductEdit(p.id)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                        >
+                          {openingEditId === p.id ? (
+                            <>
+                              <Loader2 className="h-3 w-3 animate-spin text-blue-700" />
+                              Opening...
+                            </>
+                          ) : (
+                            <>
+                              <Edit2 className="h-3 w-3" />
+                              Edit
+                            </>
+                          )}
+                        </button>
                         {isOwner && (
                           <button
                             type="button"
-                            disabled={actionBusyId === p.id}
+                            disabled={openingEditId !== null || actionBusyId === p.id}
                             onClick={() =>
                               p.status === 'archived' ? executeStatusChange(p) : setConfirmTarget(p)
                             }
-                            className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                            className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                           >
                             {p.status === 'archived' ? 'Restore' : 'Archive'}
                           </button>

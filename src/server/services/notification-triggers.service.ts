@@ -1,4 +1,4 @@
-import { eq } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import { getRuntimeDb, getRuntimeTables } from '../../db/runtime.ts';
 import { writeAuditLog } from '../security.ts';
 import {
@@ -7,6 +7,25 @@ import {
   evaluateProductStockNotifications,
   notifyOwners,
 } from './notification.service.ts';
+
+export interface ShopkeeperProductDiff {
+  field: string;
+  label: string;
+  before: string;
+  after: string;
+}
+
+export interface ShopkeeperDigestEntry {
+  eventKind: 'PRODUCT_EDITED' | 'PRODUCT_CREATED' | 'IMAGE_REMOVED';
+  productId: number;
+  productName: string;
+  sku: string;
+  actorUserId: number;
+  actorName: string;
+  summary: string;
+  diffs: ShopkeeperProductDiff[];
+  occurredAt: string;
+}
 
 function formatPkrCompact(paisa: number): string {
   const rupees = paisa / 100;
@@ -174,12 +193,20 @@ export async function triggerShopkeeperProductChangeNotificationSafe(params: {
   productName: string;
   sku: string;
   actorUserId: number;
-  eventKind: 'PRODUCT_EDITED' | 'IMAGE_REMOVED' | 'BLOCKED_SENSITIVE_EDIT' | 'BLOCKED_ARCHIVE' | 'BLOCKED_STOCK_REDUCTION';
+  eventKind:
+    | 'PRODUCT_CREATED'
+    | 'PRODUCT_EDITED'
+    | 'IMAGE_REMOVED'
+    | 'BLOCKED_SENSITIVE_EDIT'
+    | 'BLOCKED_ARCHIVE'
+    | 'BLOCKED_STOCK_REDUCTION';
   summary: string;
+  diffs?: ShopkeeperProductDiff[];
+  occurredAt?: string;
 }): Promise<void> {
   try {
     const db = getRuntimeDb();
-    const { users } = getRuntimeTables();
+    const { notifications, users } = getRuntimeTables();
     const [shopInfo, actorRows] = await Promise.all([
       resolveShopLabel(params.shopId, null),
       db
@@ -192,34 +219,200 @@ export async function triggerShopkeeperProductChangeNotificationSafe(params: {
     const branchPrefix = shopInfo.shopName ? `[${shopInfo.shopName}] ` : '';
     const isBlocked = params.eventKind.startsWith('BLOCKED_');
 
-    const titleMap: Record<typeof params.eventKind, string> = {
-      PRODUCT_EDITED: `${branchPrefix}Shopkeeper Updated Product: ${params.productName}`,
-      IMAGE_REMOVED: `${branchPrefix}Shopkeeper Removed Image: ${params.productName}`,
-      BLOCKED_SENSITIVE_EDIT: `${branchPrefix}Blocked Price/SKU Change Attempt: ${params.productName}`,
-      BLOCKED_ARCHIVE: `${branchPrefix}Blocked Archive/Restore Attempt: ${params.productName}`,
-      BLOCKED_STOCK_REDUCTION: `${branchPrefix}Blocked Stock Reduction Attempt: ${params.productName}`,
+    // Critical security attempts always send immediate, un-suppressed alerts.
+    if (isBlocked) {
+      const blockedTitleMap: Record<
+        'BLOCKED_SENSITIVE_EDIT' | 'BLOCKED_ARCHIVE' | 'BLOCKED_STOCK_REDUCTION',
+        string
+      > = {
+        BLOCKED_SENSITIVE_EDIT: `${branchPrefix}Blocked Price/SKU Change Attempt: ${params.productName}`,
+        BLOCKED_ARCHIVE: `${branchPrefix}Blocked Archive/Restore Attempt: ${params.productName}`,
+        BLOCKED_STOCK_REDUCTION: `${branchPrefix}Blocked Stock Reduction Attempt: ${params.productName}`,
+      };
+      const blockedKey = params.eventKind as
+        | 'BLOCKED_SENSITIVE_EDIT'
+        | 'BLOCKED_ARCHIVE'
+        | 'BLOCKED_STOCK_REDUCTION';
+
+      await notifyOwners(() => ({
+        shopId: shopInfo.shopId,
+        title: blockedTitleMap[blockedKey],
+        message: `${actorName} on ${params.productName} (${params.sku}): ${params.summary}`,
+        notificationType: 'security',
+        severity: 'critical',
+        relatedEntityType: 'product',
+        relatedEntityId: params.productId,
+        actionUrl: `/owner/products/${params.productId}`,
+        metadataJson: {
+          shopId: shopInfo.shopId,
+          shopName: shopInfo.shopName,
+          productId: params.productId,
+          sku: params.sku,
+          actorUserId: params.actorUserId,
+          actorName,
+          eventKind: params.eventKind,
+          occurredAt: params.occurredAt || new Date().toISOString(),
+        },
+        bypassUserPreference: true,
+        deduplicationKey: `sk-prod:${params.eventKind}:p${params.productId}:u${params.actorUserId}:${Date.now()}`,
+      }));
+      return;
+    }
+
+    // Low-read/write digest coalescing: keep ONE rolling digest row per (shopId, ownerId).
+    // If the previous digest is unread, append to it in-place (1 read + 1 write).
+    // If the owner already marked it read, reset it into a fresh unread digest cycle.
+    const owners = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(and(eq(users.role, 'owner'), eq(users.isActive, true)));
+
+    if (owners.length === 0) return;
+
+    const ownerIds = owners.map((o) => o.id);
+    const dedupKey = `sk-prod-digest:shop-${params.shopId}`;
+    const existingRows = await db
+      .select()
+      .from(notifications)
+      .where(
+        and(
+          inArray(notifications.recipientUserId, ownerIds),
+          eq(notifications.deduplicationKey, dedupKey)
+        )
+      );
+    const existingByOwner = new Map(existingRows.map((row) => [row.recipientUserId, row]));
+
+    const now = new Date();
+    const occurredAt = params.occurredAt || now.toISOString();
+    const newEntry: ShopkeeperDigestEntry = {
+      eventKind: params.eventKind as 'PRODUCT_EDITED' | 'PRODUCT_CREATED' | 'IMAGE_REMOVED',
+      productId: params.productId,
+      productName: params.productName,
+      sku: params.sku,
+      actorUserId: params.actorUserId,
+      actorName,
+      summary: params.summary,
+      diffs: Array.isArray(params.diffs) ? params.diffs.slice(0, 12) : [],
+      occurredAt,
     };
 
-    await notifyOwners(() => ({
-      shopId: shopInfo.shopId,
-      title: titleMap[params.eventKind],
-      message: `${actorName} on ${params.productName} (${params.sku}): ${params.summary}`,
-      notificationType: isBlocked ? 'security' : 'inventory',
-      severity: isBlocked ? 'critical' : 'info',
-      relatedEntityType: 'product',
-      relatedEntityId: params.productId,
-      actionUrl: `/owner/products/${params.productId}`,
-      metadataJson: {
+    const formatCounts = (counts: { editCount: number; createdCount: number; imageRemovedCount: number }) => {
+      const parts: string[] = [];
+      if (counts.createdCount > 0) parts.push(`${counts.createdCount} new`);
+      if (counts.editCount > 0) parts.push(`${counts.editCount} edit${counts.editCount === 1 ? '' : 's'}`);
+      if (counts.imageRemovedCount > 0) {
+        parts.push(`${counts.imageRemovedCount} image removal${counts.imageRemovedCount === 1 ? '' : 's'}`);
+      }
+      return parts.join(', ');
+    };
+
+    for (const owner of owners) {
+      const existing = existingByOwner.get(owner.id);
+      const reuseUnread = Boolean(existing && !existing.isRead);
+      const prevMeta =
+        reuseUnread && existing?.metadataJson && typeof existing.metadataJson === 'object'
+          ? (existing.metadataJson as {
+              editCount?: number;
+              createdCount?: number;
+              imageRemovedCount?: number;
+              digestEntries?: ShopkeeperDigestEntry[];
+            })
+          : {};
+
+      const counts = {
+        editCount: Number(prevMeta.editCount || 0) + (newEntry.eventKind === 'PRODUCT_EDITED' ? 1 : 0),
+        createdCount: Number(prevMeta.createdCount || 0) + (newEntry.eventKind === 'PRODUCT_CREATED' ? 1 : 0),
+        imageRemovedCount:
+          Number(prevMeta.imageRemovedCount || 0) + (newEntry.eventKind === 'IMAGE_REMOVED' ? 1 : 0),
+      };
+
+      const totalCount = counts.editCount + counts.createdCount + counts.imageRemovedCount;
+      const digestEntries = [
+        newEntry,
+        ...(Array.isArray(prevMeta.digestEntries) ? prevMeta.digestEntries : []),
+      ].slice(0, 25);
+
+      let title: string;
+      if (totalCount === 1) {
+        if (newEntry.eventKind === 'PRODUCT_CREATED') {
+          title = `${branchPrefix}Shopkeeper Added New Product: ${params.productName}`;
+        } else if (newEntry.eventKind === 'IMAGE_REMOVED') {
+          title = `${branchPrefix}Shopkeeper Removed Image: ${params.productName}`;
+        } else {
+          title = `${branchPrefix}Shopkeeper Updated Product: ${params.productName}`;
+        }
+      } else {
+        title = `${branchPrefix}Shopkeeper Product Updates (${formatCounts(counts)})`;
+      }
+
+      const message =
+        totalCount === 1
+          ? `${actorName} on ${params.productName} (${params.sku}): ${params.summary}`
+          : digestEntries
+              .slice(0, 5)
+              .map((entry) => {
+                const tag =
+                  entry.eventKind === 'PRODUCT_CREATED'
+                    ? 'New'
+                    : entry.eventKind === 'IMAGE_REMOVED'
+                      ? 'Image Removed'
+                      : 'Edited';
+                return `• [${tag}] ${entry.productName} (${entry.sku}) by ${entry.actorName}: ${entry.summary}`;
+              })
+              .join('\n') +
+            (totalCount > 5 ? `\n…and ${totalCount - 5} more change(s)` : '');
+
+      const metadataJson = {
+        digestKind: 'shopkeeper_product_changes',
         shopId: shopInfo.shopId,
         shopName: shopInfo.shopName,
         productId: params.productId,
         sku: params.sku,
         actorUserId: params.actorUserId,
+        actorName,
         eventKind: params.eventKind,
-      },
-      bypassUserPreference: isBlocked,
-      deduplicationKey: `sk-prod:${params.eventKind}:p${params.productId}:u${params.actorUserId}:${Date.now()}`,
-    }));
+        editCount: counts.editCount,
+        createdCount: counts.createdCount,
+        imageRemovedCount: counts.imageRemovedCount,
+        totalCount,
+        digestEntries,
+        lastUpdatedAt: occurredAt,
+      };
+
+      if (existing) {
+        await db
+          .update(notifications)
+          .set({
+            shopId: shopInfo.shopId,
+            title,
+            message,
+            notificationType: 'inventory',
+            severity: 'info',
+            relatedEntityType: 'product',
+            relatedEntityId: String(params.productId),
+            actionUrl: `/owner/products/${params.productId}`,
+            metadataJson,
+            isRead: false,
+            readAt: null,
+            createdAt: now,
+          })
+          .where(eq(notifications.id, existing.id));
+      } else {
+        await createNotification({
+          recipientUserId: owner.id,
+          shopId: shopInfo.shopId,
+          title,
+          message,
+          notificationType: 'inventory',
+          severity: 'info',
+          relatedEntityType: 'product',
+          relatedEntityId: params.productId,
+          actionUrl: `/owner/products/${params.productId}`,
+          metadataJson,
+          deduplicationKey: dedupKey,
+        });
+      }
+    }
   } catch (err) {
     console.error('Non-fatal shopkeeper product notification error:', err);
   }

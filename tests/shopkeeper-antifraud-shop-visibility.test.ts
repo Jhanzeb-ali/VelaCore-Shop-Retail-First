@@ -16,6 +16,10 @@ import {
   products,
   users,
 } from '../src/db/sqlite-schema.ts';
+import {
+  ensureLegacyStockBatches,
+  resetLegacyStockBatchThrottle,
+} from '../src/server/services/batch.service.ts';
 import { createNextApiHttpServer } from './helpers/next-route-dispatcher.ts';
 import { startMockR2Server, type MockR2ServerController } from './helpers/r2-mock-server.ts';
 
@@ -99,6 +103,7 @@ describe('Per-Shop Visibility & Shopkeeper Anti-Fraud Controls', () => {
 
   let ownerClient: TestHttpClient;
   let sk1Client: TestHttpClient;
+  let unauthClient: TestHttpClient;
 
   const ownerPassword = 'OwnerAntiFraud@2026!';
   const skPassword = 'SellerAntiFraud@2026!';
@@ -142,6 +147,7 @@ describe('Per-Shop Visibility & Shopkeeper Anti-Fraud Controls', () => {
 
     ownerClient = new TestHttpClient(server.baseUrl);
     sk1Client = new TestHttpClient(server.baseUrl);
+    unauthClient = new TestHttpClient(server.baseUrl);
 
     // Bootstrap Owner + Shop #1
     const bootRes = await ownerClient.request('POST', '/api/auth/bootstrap-owner', {
@@ -281,20 +287,56 @@ describe('Per-Shop Visibility & Shopkeeper Anti-Fraud Controls', () => {
     assert.equal(inv2?.shopName, 'Islamabad F-7 Branch');
   });
 
-  it('Shopkeeper can edit safe descriptive fields, writes audit trail, and notifies Owner', async () => {
+  it('Shopkeeper can edit expanded safe operational fields, records before/after diffs, and exposes editHistory to both roles (cost-redacted for Shopkeeper)', async () => {
     const patchRes = await sk1Client.request('PATCH', `/api/products/${s1ProductId}`, {
       body: {
         name: 'Hydra Serum 30ml',
         brand: 'VelaDerma Pro',
         barcode: '8901234567890',
         description: 'Updated bottle label text',
+        minStockLevel: 5,
+        targetStockLevel: 25,
+        defaultExpiryAlertDays: 45,
       },
     });
     assert.equal(patchRes.status, 200, patchRes.text);
     assert.equal(patchRes.json.product.name, 'Hydra Serum 30ml');
     assert.equal(patchRes.json.product.brand, 'VelaDerma Pro');
     assert.equal(patchRes.json.product.barcode, '8901234567890');
+    assert.equal(patchRes.json.product.minStockLevel, 5);
+    assert.equal(patchRes.json.product.targetStockLevel, 25);
+    assert.equal(patchRes.json.product.defaultExpiryAlertDays, 45);
     assert.equal(patchRes.json.product.purchasePricePaisa, undefined, 'Cost must remain redacted');
+
+    // Both Shopkeeper and Owner can see editHistory with before->after diffs
+    const skDetailRes = await sk1Client.request('GET', `/api/products/${s1ProductId}`);
+    assert.equal(skDetailRes.status, 200, skDetailRes.text);
+    assert.ok(Array.isArray(skDetailRes.json.editHistory), 'Shopkeeper must receive editHistory');
+    const skEditEntry = skDetailRes.json.editHistory.find(
+      (h: any) => h.action === 'PRODUCT_UPDATED_BY_SHOPKEEPER'
+    );
+    assert.ok(skEditEntry, 'Expected Shopkeeper editHistory entry');
+    assert.ok(
+      skEditEntry.changes.some(
+        (d: any) => d.field === 'minStockLevel' && String(d.before) === '3' && String(d.after) === '5'
+      ),
+      'Expected minStockLevel before->after diff'
+    );
+    assert.ok(
+      skEditEntry.changes.every(
+        (d: any) => d.field !== 'purchasePricePkr' && d.field !== 'purchasePricePaisa'
+      ),
+      'Cost fields must never appear in Shopkeeper editHistory'
+    );
+
+    const ownerDetailRes = await ownerClient.request('GET', `/api/products/${s1ProductId}`, {
+      shopScope: shop1Id,
+    });
+    assert.equal(ownerDetailRes.status, 200, ownerDetailRes.text);
+    assert.ok(
+      ownerDetailRes.json.editHistory.some((h: any) => h.action === 'PRODUCT_UPDATED_BY_SHOPKEEPER'),
+      'Owner must receive editHistory with Shopkeeper update'
+    );
 
     await runWithTursoExecution({ client, db }, async () => {
       const logs = await db
@@ -319,12 +361,14 @@ describe('Per-Shop Visibility & Shopkeeper Anti-Fraud Controls', () => {
     });
   });
 
-  it('Shopkeeper is blocked from editing sensitive price/SKU/min-stock fields and triggers critical Owner alert', async () => {
+  it('Shopkeeper is blocked from editing sensitive price/SKU/supplier/tracking fields and triggers critical Owner alert', async () => {
     const attempts = [
       { sellingPricePkr: '9999.00' },
       { purchasePricePkr: '10.00' },
       { sku: 'FAKE-SKU-999' },
-      { minStockLevel: 99 },
+      { preferredSupplierId: 1 },
+      { batchTrackingEnabled: true },
+      { expiryTrackingEnabled: true },
     ];
 
     for (const payload of attempts) {
@@ -345,7 +389,7 @@ describe('Per-Shop Visibility & Shopkeeper Anti-Fraud Controls', () => {
         .select()
         .from(auditLogs)
         .where(eq(auditLogs.action, 'SHOPKEEPER_FORBIDDEN_PRODUCT_EDIT'));
-      assert.ok(logs.length >= 4, 'Expected audit log for every blocked sensitive edit');
+      assert.ok(logs.length >= attempts.length, 'Expected audit log for every blocked sensitive edit');
 
       const ownerNotifs = await db
         .select()
@@ -467,7 +511,7 @@ describe('Per-Shop Visibility & Shopkeeper Anti-Fraud Controls', () => {
     });
   });
 
-  it('DELETE /api/products/[id]/image redacts cost fields for Shopkeeper and alerts Owner', async () => {
+  it('DELETE /api/products/[id]/image redacts cost fields for Shopkeeper and coalesces into 1 Owner digest row with create & edit events', async () => {
     // Seed a dummy image URL on product so removeProductImage runs its full alert path
     await runWithTursoExecution({ client, db }, async () => {
       await db
@@ -485,18 +529,123 @@ describe('Per-Shop Visibility & Shopkeeper Anti-Fraud Controls', () => {
     assert.equal(delRes.json.product.purchasePricePaisa, undefined, 'Cost must be redacted on image DELETE');
     assert.equal(delRes.json.product.weightedAverageCostPaisa, undefined, 'WAC must be redacted on image DELETE');
 
+    // Shopkeeper creates a brand-new product -> should ALSO coalesce into the same single unread digest row
+    const createRes = await sk1Client.request('POST', '/api/products', {
+      body: {
+        name: 'Shopkeeper Pocket Balm',
+        sku: 'LHR-BALM-01',
+        unit: 'Piece',
+        purchasePricePkr: '150.00',
+        sellingPricePkr: '300.00',
+        openingQty: 4,
+      },
+    });
+    assert.equal(createRes.status, 201, createRes.text);
+
     await runWithTursoExecution({ client, db }, async () => {
-      const ownerNotifs = await db
+      const digestKey = `sk-prod-digest:shop-${shop1Id}`;
+      const digestRows = await db
         .select()
         .from(notifications)
-        .where(eq(notifications.recipientUserId, ownerUserId))
-        .orderBy(desc(notifications.id));
-      const imgNotif = ownerNotifs.find(
-        (n) =>
-          n.title.includes('Shopkeeper Removed Image') &&
-          n.title.includes('Lahore Liberty Branch')
+        .where(eq(notifications.deduplicationKey, digestKey));
+      assert.equal(
+        digestRows.length,
+        1,
+        'Multiple non-critical shopkeeper product changes MUST coalesce into exactly 1 digest row per branch'
       );
-      assert.ok(imgNotif, 'Expected Owner notification when Shopkeeper removes a product image');
+      const digest = digestRows[0]!;
+      assert.equal(digest.recipientUserId, ownerUserId);
+      assert.equal(digest.isRead, false);
+      assert.ok(digest.title.includes('Lahore Liberty Branch'));
+      assert.ok(digest.title.includes('1 new') && digest.title.includes('1 edit') && digest.title.includes('1 image removal'));
+
+      const meta = (digest.metadataJson ?? {}) as Record<string, any>;
+      assert.equal(meta.digestKind, 'shopkeeper_product_changes');
+      assert.ok(Array.isArray(meta.digestEntries) && meta.digestEntries.length === 3);
+      assert.ok(meta.digestEntries.some((e: any) => e.eventKind === 'PRODUCT_CREATED' && e.productName === 'Shopkeeper Pocket Balm'));
+      assert.ok(meta.digestEntries.some((e: any) => e.eventKind === 'IMAGE_REMOVED'));
+      assert.ok(
+        meta.digestEntries.some(
+          (e: any) =>
+            e.eventKind === 'PRODUCT_EDITED' &&
+            Array.isArray(e.diffs) &&
+            e.diffs.some((d: any) => d.field === 'name' && d.after === 'Hydra Serum 30ml')
+        )
+      );
+    });
+  });
+
+  it('Auth security: rejects duplicate/case-insensitive emails, cross-collisions, branch contact email logins, and wrong-email logins', async () => {
+    // 1. Branch contact email (shops.email) MUST NOT allow login
+    const branchEmailLogin = await unauthClient.request('POST', '/api/auth/login', {
+      body: { identifier: 'f7@velacore.pk', password: skPassword },
+    });
+    assert.equal(branchEmailLogin.status, 401, 'Branch contact email must never log in');
+
+    // 2. Wrong email with valid owner password MUST fail
+    const wrongEmailLogin = await unauthClient.request('POST', '/api/auth/login', {
+      body: { identifier: 'wrong.email@velacore.pk', password: ownerPassword },
+    });
+    assert.equal(wrongEmailLogin.status, 401, 'Wrong email with valid password must never log in');
+
+    // 3. Duplicate case-insensitive email on shopkeeper creation MUST be rejected
+    const dupEmailRes = await ownerClient.request('POST', '/api/owner/sellers', {
+      body: {
+        fullName: 'Duplicate Email User',
+        username: 'dup_email_user',
+        email: 'OWNER.AF@VELACORE.PK',
+        password: skPassword,
+        assignedShopId: shop2Id,
+      },
+    });
+    assert.equal(dupEmailRes.status, 409, dupEmailRes.text);
+    assert.equal(dupEmailRes.json.error?.code, 'DUPLICATE_ACCOUNT');
+
+    // 4. Cross-collision: creating a shopkeeper whose email matches an existing username MUST be rejected
+    const crossColRes = await ownerClient.request('POST', '/api/owner/sellers', {
+      body: {
+        fullName: 'Cross Collision User',
+        username: 'cross_user',
+        email: 'USMAN_LIBERTY',
+        password: skPassword,
+        assignedShopId: shop2Id,
+      },
+    });
+    assert.ok(crossColRes.status === 400 || crossColRes.status === 409, crossColRes.text);
+
+    // 5. Creating a shopkeeper with a valid unique email works, and case-insensitive duplicate fails
+    const validEmailRes = await ownerClient.request('POST', '/api/owner/sellers', {
+      body: {
+        fullName: 'Sara F7 Keeper',
+        username: 'sara_f7',
+        email: 'Sara.F7@VelaCore.pk',
+        password: skPassword,
+        assignedShopId: shop2Id,
+      },
+    });
+    assert.equal(validEmailRes.status, 201, validEmailRes.text);
+    assert.equal(validEmailRes.json.seller.email, 'sara.f7@velacore.pk');
+
+    const dupSellerEmailRes = await ownerClient.request('POST', '/api/owner/sellers', {
+      body: {
+        fullName: 'Another F7 Keeper',
+        username: 'another_f7',
+        email: 'sara.f7@velacore.pk',
+        password: skPassword,
+        assignedShopId: shop2Id,
+      },
+    });
+    assert.equal(dupSellerEmailRes.status, 409, dupSellerEmailRes.text);
+    assert.equal(dupSellerEmailRes.json.error?.code, 'DUPLICATE_ACCOUNT');
+  });
+
+  it('ensureLegacyStockBatches caches results for 60s per DB reference to avoid repeated full scans', async () => {
+    resetLegacyStockBatchThrottle();
+    await runWithTursoExecution({ client, db }, async () => {
+      const first = await ensureLegacyStockBatches();
+      const second = await ensureLegacyStockBatches();
+      assert.equal(typeof first, 'number');
+      assert.equal(second, 0, 'Immediate repeat call within 60s TTL should return 0 from cache');
     });
   });
 });
