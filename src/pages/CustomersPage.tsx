@@ -706,10 +706,10 @@ export const CustomersPage: React.FC<{ onNavigate: (path: string) => void }> = (
 
       {/* Add / Edit Customer Modal */}
       {modalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 overflow-y-auto">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-3 sm:p-4">
           <form
             onSubmit={handleSaveCustomer}
-            className="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-6 space-y-4 shadow-xl my-6"
+            className="w-full max-w-lg max-h-[90dvh] overflow-y-auto rounded-xl border border-slate-200 bg-white p-4 sm:p-6 space-y-4 shadow-xl"
           >
             <div className="flex items-center justify-between border-b border-slate-200 pb-3">
               <h3 className="font-display text-base font-semibold text-slate-900">
@@ -870,8 +870,8 @@ export const CustomersPage: React.FC<{ onNavigate: (path: string) => void }> = (
 
       {/* Activate / Deactivate Confirmation Modal */}
       {statusTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
-          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 space-y-4 shadow-xl">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-3 sm:p-4">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-xl border border-slate-200 bg-white p-4 sm:p-6 space-y-4 shadow-xl">
             <h3 className="font-display text-base font-semibold text-slate-900">
               {statusTarget.nextStatus === 'inactive'
                 ? 'Deactivate Customer?'
@@ -914,10 +914,10 @@ export const CustomersPage: React.FC<{ onNavigate: (path: string) => void }> = (
 
       {/* Duplicate Customer Merge Modal (Owner Only) */}
       {mergeOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 overflow-y-auto">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-3 sm:p-4">
           <form
             onSubmit={handleMergeSubmit}
-            className="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-6 space-y-4 shadow-xl my-6"
+            className="w-full max-w-lg max-h-[90dvh] overflow-y-auto rounded-xl border border-slate-200 bg-white p-4 sm:p-6 space-y-4 shadow-xl"
           >
             <div className="flex items-center justify-between border-b border-slate-200 pb-3">
               <div className="flex items-center gap-2">

@@ -110,7 +110,7 @@ export const TargetShopBanner: React.FC<{
         required
         value={overrideShopId}
         onChange={(e) => setOverrideShopId(e.target.value ? Number(e.target.value) : '')}
-        className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-900 focus:border-blue-600 focus:outline-none min-w-[210px]"
+        className="w-full sm:w-auto sm:min-w-[210px] max-w-full rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-900 focus:border-blue-600 focus:outline-none"
       >
         <option value="">-- Choose Active Shop --</option>
         {activeShops.map((s) => (

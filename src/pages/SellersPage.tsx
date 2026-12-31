@@ -573,10 +573,10 @@ export const SellersPage: React.FC = () => {
 
       {/* Edit Shopkeeper Modal */}
       {editTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-3 sm:p-4">
           <form
             onSubmit={handleSaveEdit}
-            className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 space-y-4 shadow-lg"
+            className="w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-xl border border-slate-200 bg-white p-4 sm:p-6 space-y-4 shadow-lg"
           >
             <div className="flex items-start justify-between">
               <div>
@@ -653,10 +653,10 @@ export const SellersPage: React.FC = () => {
 
       {/* Password Reset Entry Modal (triggers OwnerPasswordConfirmModal) */}
       {resetTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-3 sm:p-4">
           <form
             onSubmit={handleResetSubmitStep1}
-            className="w-full max-w-sm rounded-xl border border-slate-200 bg-white p-6 space-y-4 shadow-lg"
+            className="w-full max-w-sm max-h-[90dvh] overflow-y-auto rounded-xl border border-slate-200 bg-white p-4 sm:p-6 space-y-4 shadow-lg"
           >
             <h3 className="font-display text-base font-semibold text-slate-900">
               Reset Temporary Password — {resetTarget.fullName}
@@ -709,8 +709,8 @@ export const SellersPage: React.FC = () => {
 
       {/* Detail Modal */}
       {detailTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
-          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 space-y-4 shadow-lg">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-3 sm:p-4">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-xl border border-slate-200 bg-white p-4 sm:p-6 space-y-4 shadow-lg">
             <div className="flex items-start justify-between">
               <div className="flex items-center gap-2.5">
                 <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-blue-50 text-blue-700">

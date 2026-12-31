@@ -347,10 +347,10 @@ export const CategoriesPage: React.FC = () => {
 
       {/* Edit Category Modal */}
       {editing && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-3 sm:p-4">
           <form
             onSubmit={handleUpdate}
-            className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-lg space-y-4"
+            className="w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-xl border border-slate-200 bg-white p-4 sm:p-6 shadow-lg space-y-4"
           >
             <div className="flex items-center justify-between">
               <h3 className="font-display text-base font-semibold text-slate-900">Edit Category</h3>
@@ -405,8 +405,8 @@ export const CategoriesPage: React.FC = () => {
 
       {/* Archive Category Confirmation Modal */}
       {confirmArchive && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
-          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-lg space-y-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-3 sm:p-4">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-xl border border-slate-200 bg-white p-4 sm:p-6 shadow-lg space-y-4">
             <h3 className="font-display text-base font-semibold text-slate-900">
               Archive Category?
             </h3>

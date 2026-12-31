@@ -313,10 +313,11 @@ export const PWAInstallButton: React.FC = () => {
       <button
         type="button"
         onClick={install}
-        className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-100 transition-colors whitespace-nowrap shrink-0"
+        className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-2.5 sm:px-3 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-100 transition-colors whitespace-nowrap shrink-0"
       >
         <Download className="h-3.5 w-3.5" />
-        Install App
+        <span className="sm:hidden">Install</span>
+        <span className="hidden sm:inline">Install App</span>
       </button>
     );
   }
@@ -327,10 +328,11 @@ export const PWAInstallButton: React.FC = () => {
         <button
           type="button"
           onClick={() => setShowIOSGuide(true)}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 sm:px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
         >
           <Download className="h-3.5 w-3.5" />
-          Install App
+          <span className="sm:hidden">Install</span>
+          <span className="hidden sm:inline">Install App</span>
         </button>
         {showIOSGuide && (
           <div
@@ -342,7 +344,7 @@ export const PWAInstallButton: React.FC = () => {
               if (e.key === 'Escape') setShowIOSGuide(false);
             }}
           >
-            <div className="w-full max-w-sm rounded-xl border border-slate-200 bg-white p-6 shadow-lg">
+            <div className="w-full max-w-sm max-h-[90dvh] overflow-y-auto rounded-xl border border-slate-200 bg-white p-5 sm:p-6 shadow-lg">
               <h3 className="font-display text-base font-semibold text-slate-900">
                 Install VelaCore on iOS
               </h3>
@@ -371,7 +373,7 @@ export const OfflineIndicator: React.FC = () => {
   const isOnline = useOnlineStatus();
   if (isOnline) return null;
   return (
-    <div className="no-print fixed bottom-4 left-4 z-50 flex items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-medium text-amber-900 shadow-sm">
+    <div className="no-print fixed bottom-16 lg:bottom-4 left-3 right-3 sm:right-auto sm:left-4 sm:max-w-md z-50 flex items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-medium text-amber-900 shadow-sm">
       <span>Network disconnected — live database operations require connectivity.</span>
     </div>
   );
@@ -705,7 +707,7 @@ export const AppLayout: React.FC<LayoutProps> = ({
 
       {/* Main Content Shell */}
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="no-print sticky top-0 z-30 flex items-center justify-between gap-2 sm:gap-4 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-3 sm:px-6 py-3">
+        <header className="no-print sticky top-0 z-40 flex items-center justify-between gap-2 sm:gap-4 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-3 sm:px-6 py-3">
           <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
             <button
               type="button"
@@ -789,7 +791,16 @@ export const AppLayout: React.FC<LayoutProps> = ({
               ) : (
                 <ShoppingCart className="h-3.5 w-3.5" />
               )}
-              <span>{isNavigating && pendingPath?.endsWith('/pos') ? 'Opening...' : 'New Sale'}</span>
+              <span>
+                {isNavigating && pendingPath?.endsWith('/pos') ? (
+                  'Opening...'
+                ) : (
+                  <>
+                    <span className="max-[400px]:hidden">New&nbsp;</span>
+                    <span>Sale</span>
+                  </>
+                )}
+              </span>
             </button>
           </div>
         </header>

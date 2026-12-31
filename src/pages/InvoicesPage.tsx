@@ -1,9 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { Download, Eye, FileText, Printer, Search } from 'lucide-react';
+import { Download, Eye, FileText, Printer, QrCode, Search } from 'lucide-react';
 import { apiDownload, apiFetch } from '../lib/api.ts';
 import { formatDateTimeKarachi, formatPKR } from '../lib/format.ts';
 import { useAuth } from '../context/AuthContext.tsx';
 import { TableRowsSkeleton } from '../components/Loaders.tsx';
+import { BarcodeScannerModal } from '../components/BarcodeScannerModal.tsx';
+import { extractLookupCodeFromQr } from '../shared/qr.ts';
 
 interface InvoiceRow {
   id: number;
@@ -71,6 +73,7 @@ export const InvoicesPage: React.FC<{
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [downloadingId, setDownloadingId] = useState<number | null>(null);
+  const [showQrScanner, setShowQrScanner] = useState(false);
 
   useEffect(() => {
     if (isOwner) {
@@ -80,18 +83,20 @@ export const InvoicesPage: React.FC<{
     }
   }, [isOwner]);
 
-  const loadInvoices = async () => {
+  const loadInvoices = async (overrideQuery?: string, overridePage?: number) => {
     setLoading(true);
     setError(null);
     try {
+      const effectiveSearch = overrideQuery !== undefined ? overrideQuery : search;
+      const effectivePage = overridePage !== undefined ? overridePage : page;
       const qs = new URLSearchParams({
         preset,
         paymentStatus,
         invoiceStatus,
-        page: String(page),
+        page: String(effectivePage),
         pageSize: '25',
       });
-      if (search.trim()) qs.set('q', search.trim());
+      if (effectiveSearch.trim()) qs.set('q', effectiveSearch.trim());
       if (isOwner && sellerId !== 'all') qs.set('sellerId', sellerId);
       if (preset === 'custom' && startDate && endDate) {
         qs.set('start', startDate);
@@ -197,19 +202,30 @@ export const InvoicesPage: React.FC<{
         onSubmit={handleSearchSubmit}
         className="rounded-xl border border-slate-200 bg-white p-4 flex flex-wrap items-end gap-3"
       >
-        <div className="flex-1 min-w-[210px]">
+        <div className="flex-1 min-w-[240px]">
           <label className="block text-xs font-medium text-slate-600 mb-1">
             Search Invoice, Order or Customer
           </label>
-          <div className="relative">
-            <Search className="h-4 w-4 text-slate-400 absolute left-3 top-2.5" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="INV-..., VEL-..., customer or phone..."
-              className="w-full rounded-lg border border-slate-300 pl-9 pr-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
-            />
+          <div className="flex gap-2">
+            <div className="relative flex-1 min-w-0">
+              <Search className="h-4 w-4 text-slate-400 absolute left-3 top-2.5" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="INV-..., VEL-..., customer or phone..."
+                className="w-full rounded-lg border border-slate-300 pl-9 pr-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowQrScanner(true)}
+              title="Scan invoice or receipt QR code"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3 py-2 text-xs font-medium text-white hover:bg-blue-800 whitespace-nowrap shrink-0"
+            >
+              <QrCode className="h-3.5 w-3.5 shrink-0" />
+              <span>Scan QR</span>
+            </button>
           </div>
         </div>
 
@@ -473,6 +489,132 @@ export const InvoicesPage: React.FC<{
           </div>
         )}
       </div>
+
+      <BarcodeScannerModal
+        open={showQrScanner}
+        onClose={() => setShowQrScanner(false)}
+        title="Scan Invoice / Receipt QR"
+        defaultContinuous={false}
+        showModeToggle={false}
+        hideSessionCount
+        doneLabel="Close"
+        inputPlaceholder="Scan or type invoice # / receipt # / order #..."
+        helperText="Point your camera at the QR code printed on any VelaCore invoice or payment receipt to open it immediately."
+        onSearchFallback={(raw) => {
+          const { code } = extractLookupCodeFromQr(raw);
+          setSearch(code);
+          setPage(1);
+          void loadInvoices(code, 1);
+        }}
+        onScanCode={async (rawCode) => {
+          const { code, kind } = extractLookupCodeFromQr(rawCode);
+          if (!code) {
+            return { status: 'error', code: rawCode, detail: 'Empty QR code payload.' };
+          }
+          const lower = code.toLowerCase();
+
+          const tryFindReceipt = async () => {
+            const receiptRes = await apiFetch<{
+              receipts: Array<{
+                id: number;
+                receiptNumber: string;
+                invoiceNumberSnapshot: string;
+                orderNumberSnapshot: string;
+                customerNameSnapshot: string;
+                amountReceivedPaisa: number;
+              }>;
+            }>(`/api/payment-receipts?pageSize=20&q=${encodeURIComponent(code)}`);
+            const exactReceipt =
+              receiptRes.receipts.find(
+                (r) => r.receiptNumber.toLowerCase() === lower
+              ) || (receiptRes.receipts.length === 1 ? receiptRes.receipts[0] : null);
+            return { exactReceipt, count: receiptRes.receipts.length };
+          };
+
+          if (kind === 'receipt') {
+            const { exactReceipt } = await tryFindReceipt();
+            if (exactReceipt) {
+              const targetPath = isOwner
+                ? `/owner/payment-receipts/${exactReceipt.id}`
+                : `/seller/payment-receipts/${exactReceipt.id}`;
+              window.setTimeout(() => onNavigate(targetPath), 220);
+              return {
+                status: 'added',
+                code,
+                productName: `${exactReceipt.receiptNumber} · ${exactReceipt.invoiceNumberSnapshot}`,
+                detail: `Opening payment receipt for ${exactReceipt.customerNameSnapshot}`,
+                priceLabel: formatPKR(exactReceipt.amountReceivedPaisa),
+              };
+            }
+          }
+
+          const params = new URLSearchParams({
+            preset: 'custom',
+            start: '2020-01-01',
+            end: '2099-12-31',
+            paymentStatus: 'all',
+            invoiceStatus: 'all',
+            page: '1',
+            pageSize: '20',
+            q: code,
+          });
+          const res = await apiFetch<InvoiceListResponse>(`/api/invoices?${params.toString()}`);
+          const exact =
+            res.invoices.find(
+              (inv) =>
+                inv.invoiceNumber.toLowerCase() === lower ||
+                inv.orderNumber.toLowerCase() === lower
+            ) || (res.invoices.length === 1 ? res.invoices[0] : null);
+          if (exact) {
+            const targetPath = isOwner
+              ? `/owner/invoices/${exact.id}`
+              : `/seller/invoices/${exact.id}`;
+            window.setTimeout(() => onNavigate(targetPath), 220);
+            return {
+              status: 'added',
+              code,
+              productName: `${exact.invoiceNumber} · ${exact.orderNumber}`,
+              detail: `Opening invoice for ${exact.customerName}`,
+              priceLabel: formatPKR(exact.grandTotalPaisa),
+            };
+          }
+          if (res.invoices.length > 1) {
+            setSearch(code);
+            setPage(1);
+            setData(res);
+            setShowQrScanner(false);
+            return {
+              status: 'added',
+              code,
+              productName: `${res.invoices.length} invoices found`,
+              detail: `Filtered list by "${code}"`,
+            };
+          }
+
+          if (kind !== 'receipt') {
+            const { exactReceipt } = await tryFindReceipt();
+            if (exactReceipt) {
+              const targetPath = isOwner
+                ? `/owner/payment-receipts/${exactReceipt.id}`
+                : `/seller/payment-receipts/${exactReceipt.id}`;
+              window.setTimeout(() => onNavigate(targetPath), 220);
+              return {
+                status: 'added',
+                code,
+                productName: `${exactReceipt.receiptNumber} · ${exactReceipt.invoiceNumberSnapshot}`,
+                detail: `Opening payment receipt for ${exactReceipt.customerNameSnapshot}`,
+                priceLabel: formatPKR(exactReceipt.amountReceivedPaisa),
+              };
+            }
+          }
+
+          return {
+            status: 'not_found',
+            code,
+            detail: 'No invoice or receipt found matching that QR code in your accessible shop(s).',
+          };
+        }}
+      />
     </div>
   );
 };

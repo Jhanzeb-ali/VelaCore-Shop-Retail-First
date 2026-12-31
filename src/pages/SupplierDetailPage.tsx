@@ -754,10 +754,10 @@ export const SupplierDetailPage: React.FC<{
 
       {/* Edit Supplier Modal */}
       {editOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 overflow-y-auto">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-3 sm:p-4">
           <form
             onSubmit={handleSaveEdit}
-            className="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-6 space-y-4 shadow-lg my-8"
+            className="w-full max-w-lg max-h-[90dvh] overflow-y-auto rounded-xl border border-slate-200 bg-white p-4 sm:p-6 space-y-4 shadow-lg"
           >
             <div className="flex items-center justify-between">
               <h3 className="font-display text-base font-semibold text-slate-900">

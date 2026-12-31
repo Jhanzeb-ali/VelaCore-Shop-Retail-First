@@ -1106,8 +1106,8 @@ export const PurchaseFormPage: React.FC<{
 
       {/* Receive Confirmation Modal */}
       {confirmReceiveOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
-          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 space-y-4 shadow-lg">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-3 sm:p-4">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-xl border border-slate-200 bg-white p-4 sm:p-6 space-y-4 shadow-lg">
             <div className="flex items-center gap-2 text-blue-700">
               <CheckCircle2 className="h-5 w-5" />
               <h3 className="font-display text-base font-semibold text-slate-900">

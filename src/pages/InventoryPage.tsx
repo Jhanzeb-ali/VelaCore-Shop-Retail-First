@@ -920,10 +920,10 @@ export const InventoryPage: React.FC<{
 
       {/* Opening Stock Initialization Modal */}
       {openingTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-3 sm:p-4">
           <form
             onSubmit={handleOpeningSubmit}
-            className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 space-y-4 shadow-lg"
+            className="w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-xl border border-slate-200 bg-white p-4 sm:p-6 space-y-4 shadow-lg"
           >
             <div>
               <h3 className="font-display text-base font-semibold text-slate-900">

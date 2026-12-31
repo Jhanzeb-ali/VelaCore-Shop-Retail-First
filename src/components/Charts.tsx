@@ -1,6 +1,13 @@
 import React, { useState } from 'react';
 import { formatPKR } from '../lib/format.ts';
 
+function getTooltipPositionClass(idx: number, total: number): string {
+  if (total <= 2) return idx === 0 ? 'left-0' : 'right-0';
+  if (idx <= 1) return 'left-0';
+  if (idx >= total - 2) return 'right-0';
+  return 'left-1/2 -translate-x-1/2';
+}
+
 interface DailyPoint {
   date: string;
   grossPaisa: number;
@@ -51,6 +58,7 @@ export const SalesVsReturnsChart: React.FC<{ data: DailyPoint[] }> = ({ data }) 
               key={point.date}
               onMouseEnter={() => setHoveredIdx(idx)}
               onMouseLeave={() => setHoveredIdx(null)}
+              onClick={() => setHoveredIdx((prev) => (prev === idx ? null : idx))}
               className="relative flex-1 h-full flex items-end justify-center gap-0.5 group cursor-pointer"
             >
               <div
@@ -68,7 +76,12 @@ export const SalesVsReturnsChart: React.FC<{ data: DailyPoint[] }> = ({ data }) 
               </span>
 
               {hoveredIdx === idx && (
-                <div className="absolute -top-2 left-1/2 -translate-x-1/2 -translate-y-full z-20 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs shadow-md pointer-events-none">
+                <div
+                  className={`absolute -top-2 ${getTooltipPositionClass(
+                    idx,
+                    data.length
+                  )} -translate-y-full z-20 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs shadow-md pointer-events-none`}
+                >
                   <div className="font-medium text-slate-900">{point.date}</div>
                   <div className="font-mono text-blue-700 tabular-nums">
                     Gross: {formatPKR(point.grossPaisa)}
@@ -209,6 +222,7 @@ export const SalesTrendChart: React.FC<{
               onMouseLeave={() => setActiveIdx(null)}
               onFocus={() => setActiveIdx(idx)}
               onBlur={() => setActiveIdx(null)}
+              onClick={() => setActiveIdx((prev) => (prev === idx ? null : idx))}
               aria-label={`${point.bucket}: Gross ${formatPKR(point.grossSalesPaisa)}, Returns ${formatPKR(point.returnsPaisa)}, Net ${formatPKR(point.netSalesPaisa)}`}
               className="relative flex-1 min-w-[6px] h-full flex items-end justify-center gap-0.5 rounded-t hover:bg-slate-50/80 focus:outline-none focus:bg-slate-50"
             >
@@ -241,7 +255,12 @@ export const SalesTrendChart: React.FC<{
               )}
 
               {isFocused && (
-                <div className="absolute top-0 left-1/2 -translate-x-1/2 -translate-y-full z-30 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 py-2 text-left text-xs shadow-md pointer-events-none">
+                <div
+                  className={`absolute top-0 ${getTooltipPositionClass(
+                    idx,
+                    series.length
+                  )} -translate-y-full z-30 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 py-2 text-left text-xs shadow-md pointer-events-none`}
+                >
                   <div className="font-mono font-semibold text-slate-900">
                     {granularity === 'weekly' ? `Week of ${point.bucket}` : point.bucket}
                   </div>
@@ -300,6 +319,7 @@ export const OrderVolumeChart: React.FC<{
               onMouseLeave={() => setActiveIdx(null)}
               onFocus={() => setActiveIdx(idx)}
               onBlur={() => setActiveIdx(null)}
+              onClick={() => setActiveIdx((prev) => (prev === idx ? null : idx))}
               aria-label={`${point.bucket}: ${point.orderCount} order(s)`}
               className="relative flex-1 min-w-[5px] h-full flex items-end justify-center focus:outline-none"
             >
@@ -319,7 +339,12 @@ export const OrderVolumeChart: React.FC<{
                 </span>
               )}
               {activeIdx === idx && (
-                <div className="absolute top-0 left-1/2 -translate-x-1/2 -translate-y-full z-20 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs shadow-md pointer-events-none">
+                <div
+                  className={`absolute top-0 ${getTooltipPositionClass(
+                    idx,
+                    series.length
+                  )} -translate-y-full z-20 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs shadow-md pointer-events-none`}
+                >
                   <div className="font-mono font-medium text-slate-900">{point.bucket}</div>
                   <div className="font-mono text-slate-700">{point.orderCount} order(s)</div>
                 </div>
@@ -474,9 +499,9 @@ export const StockMovementTrendChart: React.FC<{
 
   return (
     <div className="space-y-3">
-      <div className="flex items-center justify-between text-xs text-slate-500">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
         <span>Daily Stock Units Flow (PKT)</span>
-        <div className="flex items-center gap-4">
+        <div className="flex flex-wrap items-center gap-4">
           <span className="inline-flex items-center gap-1.5">
             <span className="h-2.5 w-2.5 rounded-sm bg-emerald-600 inline-block" />
             Inbound (+units)
@@ -501,6 +526,7 @@ export const StockMovementTrendChart: React.FC<{
               onMouseLeave={() => setActiveIdx(null)}
               onFocus={() => setActiveIdx(idx)}
               onBlur={() => setActiveIdx(null)}
+              onClick={() => setActiveIdx((prev) => (prev === idx ? null : idx))}
               className="relative flex-1 min-w-[8px] h-full flex items-end justify-center gap-0.5 focus:outline-none"
             >
               {inPct > 0 && (
@@ -515,7 +541,12 @@ export const StockMovementTrendChart: React.FC<{
                 </span>
               )}
               {activeIdx === idx && (
-                <div className="absolute top-0 left-1/2 -translate-x-1/2 -translate-y-full z-20 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs shadow-md pointer-events-none text-left">
+                <div
+                  className={`absolute top-0 ${getTooltipPositionClass(
+                    idx,
+                    data.length
+                  )} -translate-y-full z-20 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs shadow-md pointer-events-none text-left`}
+                >
                   <div className="font-mono font-semibold text-slate-900">{point.date}</div>
                   <div className="font-mono text-emerald-700">+{point.inboundUnits} inbound</div>
                   <div className="font-mono text-amber-700">-{point.outboundUnits} outbound</div>
@@ -630,6 +661,7 @@ export const FinancialTrendChart: React.FC<{
               onMouseLeave={() => setActiveIdx(null)}
               onFocus={() => setActiveIdx(idx)}
               onBlur={() => setActiveIdx(null)}
+              onClick={() => setActiveIdx((prev) => (prev === idx ? null : idx))}
               aria-label={`${point.bucket}: Revenue ${formatPKR(point.netRevenuePaisa)}, COGS ${formatPKR(point.cogsPaisa)}, Expenses ${formatPKR(point.operatingExpensesPaisa)}, Est. Net ${formatPKR(point.netProfitEstimatePaisa)}`}
               className="relative flex-1 min-w-[8px] h-full flex items-end justify-center gap-0.5 rounded-t hover:bg-slate-50/80 focus:outline-none focus:bg-slate-50"
             >
@@ -659,7 +691,12 @@ export const FinancialTrendChart: React.FC<{
               )}
 
               {isFocused && (
-                <div className="absolute top-0 left-1/2 -translate-x-1/2 -translate-y-full z-30 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 py-2 text-left text-xs shadow-md pointer-events-none">
+                <div
+                  className={`absolute top-0 ${getTooltipPositionClass(
+                    idx,
+                    series.length
+                  )} -translate-y-full z-30 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 py-2 text-left text-xs shadow-md pointer-events-none`}
+                >
                   <div className="font-mono font-semibold text-slate-900">
                     {granularity === 'weekly' ? `Week of ${point.bucket}` : point.bucket}
                   </div>

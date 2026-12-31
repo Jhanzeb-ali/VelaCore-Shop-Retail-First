@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { HelpCircle, RefreshCw } from 'lucide-react';
 import { formatPKR } from '../lib/format.ts';
 
@@ -71,20 +71,80 @@ export const PeriodComparisonNote: React.FC<{
   );
 };
 
-export const MetricHelpIcon: React.FC<{ text: string }> = ({ text }) => (
-  <span className="relative group inline-flex items-center ml-1 align-middle">
-    <button
-      type="button"
-      aria-label={text}
-      className="text-slate-400 hover:text-slate-600 focus:outline-none focus:text-blue-700"
+export const MetricHelpIcon: React.FC<{ text: string }> = ({ text }) => {
+  const [open, setOpen] = useState(false);
+  const [align, setAlign] = useState<'center' | 'left' | 'right'>('center');
+  const wrapRef = useRef<HTMLSpanElement | null>(null);
+
+  const updateAlign = () => {
+    const el = wrapRef.current;
+    if (!el || typeof window === 'undefined') return;
+    const rect = el.getBoundingClientRect();
+    const halfWidth = 120;
+    if (rect.left < halfWidth) {
+      setAlign('left');
+    } else if (window.innerWidth - rect.right < halfWidth) {
+      setAlign('right');
+    } else {
+      setAlign('center');
+    }
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    const onOutside = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('mousedown', onOutside);
+    document.addEventListener('keydown', onEsc);
+    return () => {
+      document.removeEventListener('mousedown', onOutside);
+      document.removeEventListener('keydown', onEsc);
+    };
+  }, [open]);
+
+  const alignClass =
+    align === 'left'
+      ? 'left-0'
+      : align === 'right'
+        ? 'right-0'
+        : 'left-1/2 -translate-x-1/2';
+
+  return (
+    <span
+      ref={wrapRef}
+      onMouseEnter={updateAlign}
+      className="relative group inline-flex items-center ml-1 align-middle"
     >
-      <HelpCircle className="h-3.5 w-3.5" />
-    </button>
-    <span className="pointer-events-none invisible group-hover:visible group-focus-within:visible absolute bottom-full left-1/2 -translate-x-1/2 mb-1.5 z-40 w-56 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-[11px] font-normal leading-snug text-slate-700 shadow-md text-left">
-      {text}
+      <button
+        type="button"
+        aria-label={text}
+        aria-expanded={open}
+        onFocus={updateAlign}
+        onClick={(e) => {
+          e.stopPropagation();
+          updateAlign();
+          setOpen((prev) => !prev);
+        }}
+        className="text-slate-400 hover:text-slate-600 focus:outline-none focus:text-blue-700"
+      >
+        <HelpCircle className="h-3.5 w-3.5" />
+      </button>
+      <span
+        className={`pointer-events-none ${
+          open ? 'visible' : 'invisible group-hover:visible group-focus-within:visible'
+        } absolute bottom-full ${alignClass} mb-1.5 z-40 w-56 max-w-[calc(100vw-2rem)] rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-[11px] font-normal leading-snug text-slate-700 shadow-md text-left`}
+      >
+        {text}
+      </span>
     </span>
-  </span>
-);
+  );
+};
 
 export const DatePresetSelector: React.FC<{
   preset: AnalyticsPreset;

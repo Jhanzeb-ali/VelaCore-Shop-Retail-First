@@ -592,11 +592,11 @@ export const ShopsPage: React.FC<{ onNavigate?: (path: string) => void }> = ({ o
           role="dialog"
           aria-modal="true"
           aria-label="Create New Shop Branch"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 overflow-y-auto"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-3 sm:p-4"
         >
           <form
             onSubmit={handleCreateShop}
-            className="w-full max-w-xl rounded-xl border border-slate-200 bg-white p-6 shadow-xl space-y-4 my-8"
+            className="w-full max-w-xl max-h-[90dvh] overflow-y-auto rounded-xl border border-slate-200 bg-white p-4 sm:p-6 shadow-xl space-y-4"
           >
             <div className="flex items-start justify-between">
               <div className="flex items-center gap-2.5">
@@ -853,11 +853,11 @@ export const ShopsPage: React.FC<{ onNavigate?: (path: string) => void }> = ({ o
           role="dialog"
           aria-modal="true"
           aria-label={`Edit ${editTarget.name}`}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-3 sm:p-4"
         >
           <form
             onSubmit={handleSaveEdit}
-            className="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-6 shadow-xl space-y-4"
+            className="w-full max-w-lg max-h-[90dvh] overflow-y-auto rounded-xl border border-slate-200 bg-white p-4 sm:p-6 shadow-xl space-y-4"
           >
             <div className="flex items-start justify-between">
               <div className="flex items-center gap-2">
@@ -975,9 +975,9 @@ export const ShopsPage: React.FC<{ onNavigate?: (path: string) => void }> = ({ o
           role="dialog"
           aria-modal="true"
           aria-label={`Branch Details — ${detailShopSummary.name}`}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 overflow-y-auto"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-3 sm:p-4"
         >
-          <div className="w-full max-w-2xl rounded-xl border border-slate-200 bg-white p-6 shadow-xl space-y-5 my-8">
+          <div className="w-full max-w-2xl max-h-[90dvh] overflow-y-auto rounded-xl border border-slate-200 bg-white p-4 sm:p-6 shadow-xl space-y-5">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-2.5">
                 <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-blue-200 bg-blue-50 text-blue-700 shrink-0">

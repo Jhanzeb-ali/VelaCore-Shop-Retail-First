@@ -1648,8 +1648,8 @@ export const POSPage: React.FC<{
 
       {/* Review Checkout Confirmation Modal */}
       {showReviewModal && (
-        <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
-          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 space-y-4 shadow-xl">
+        <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-3 sm:p-4">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-xl border border-slate-200 bg-white p-4 sm:p-6 space-y-4 shadow-xl">
             <div className="flex items-center justify-between border-b border-slate-200 pb-3">
               <h3 className="font-display text-base font-semibold text-slate-900">
                 Confirm Sale Summary
@@ -1753,10 +1753,10 @@ export const POSPage: React.FC<{
 
       {/* Add Customer Modal */}
       {showNewCustomer && (
-        <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+        <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-3 sm:p-4">
           <form
             onSubmit={handleCreateCustomer}
-            className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 space-y-3.5 shadow-lg"
+            className="w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-xl border border-slate-200 bg-white p-4 sm:p-6 space-y-3.5 shadow-lg"
           >
             <div className="flex items-center justify-between">
               <h3 className="font-display text-base font-semibold text-slate-900">

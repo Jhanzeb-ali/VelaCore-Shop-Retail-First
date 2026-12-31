@@ -84,14 +84,14 @@ export const OwnerPasswordConfirmModal: React.FC<OwnerPasswordConfirmModalProps>
       role="dialog"
       aria-modal="true"
       aria-label={title}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-3 sm:p-4"
       onKeyDown={(e) => {
         if (e.key === 'Escape' && !submitting) onClose();
       }}
     >
       <form
         onSubmit={handleSubmit}
-        className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl space-y-4"
+        className="w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-xl border border-slate-200 bg-white p-4 sm:p-6 shadow-xl space-y-4"
       >
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-start gap-2.5">
